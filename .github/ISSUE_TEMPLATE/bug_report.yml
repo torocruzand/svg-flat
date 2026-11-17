@@ -1,0 +1,35 @@
+name: Bug report
+description: Wrong rendering, parse failure, or API problem (NOT security issues)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security issues** (panics, hangs, memory blow-ups triggered by an SVG) must be reported privately:
+        see [SECURITY.md](https://github.com/torocruzand/svg4rust/blob/main/SECURITY.md).
+  - type: textarea
+    id: svg
+    attributes:
+      label: Minimal SVG
+      description: The smallest SVG that shows the problem.
+      render: xml
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: How you call svg4rust (output size, options).
+      render: rust
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual
+      description: What you expected (a browser screenshot helps) and what you got.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: svg4rust version and Rust version
+      placeholder: "svg4rust 0.1.0, rustc 1.100.0"
