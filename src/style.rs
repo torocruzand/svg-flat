@@ -505,6 +505,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "font-size",
     "font-style",
     "font-weight",
+    "image-rendering",
     "isolation",
     "letter-spacing",
     "marker",

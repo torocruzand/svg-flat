@@ -417,7 +417,6 @@ pub(crate) fn gunzip(data: &[u8], limit: usize) -> Result<Vec<u8>, SvgError> {
 }
 
 /// Decodes a zlib stream.
-#[cfg_attr(not(test), expect(dead_code, reason = "kept for embedded zlib data (PNG) support"))]
 pub(crate) fn unzlib(data: &[u8], limit: usize) -> Result<Vec<u8>, SvgError> {
     let (&cmf, &flg) = data
         .first()

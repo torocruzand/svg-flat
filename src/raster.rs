@@ -15,8 +15,8 @@ use crate::SvgError;
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
-    BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand,
-    SpreadMethod, StrokeCommand, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
+    SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
 };
 use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
@@ -398,6 +398,7 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
         let b = match cmd {
             SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
             SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
+            SceneCommand::Image(i) => Some(image_rect(i).transform(&i.transform)),
             SceneCommand::PushLayer(l) => {
                 let clip = l.clip.as_ref().map(|c| clip_bounds(c, 0));
                 // A mask region limits the layer like a clip does.
@@ -726,6 +727,7 @@ impl Renderer<'_> {
             match cmd {
                 SceneCommand::Fill(f) => self.fill(f)?,
                 SceneCommand::Stroke(s) => self.stroke(s)?,
+                SceneCommand::Image(i) => self.image(i)?,
                 SceneCommand::PushLayer(l) => {
                     let b = bounds.get(push_index).copied().flatten();
                     push_index += 1;
@@ -766,6 +768,27 @@ impl Renderer<'_> {
             &shader,
             f.anti_alias,
         )
+    }
+
+    fn image(&mut self, img: &ImageCommand) -> Result<(), SvgError> {
+        let Some(rect) = self.target_rect() else { return Ok(()) };
+        let Some(inv) = img.transform.invert() else {
+            return Ok(());
+        };
+        let r = image_rect(img);
+        let quad = [
+            Point::new(r.x0, r.y0),
+            Point::new(r.x1, r.y0),
+            Point::new(r.x1, r.y1),
+            Point::new(r.x0, r.y1),
+        ]
+        .map(|p| img.transform.apply(p));
+        let shader = Shader::Image {
+            inv,
+            image: Arc::clone(&img.image),
+            smooth: img.smooth,
+        };
+        self.paint_polys(std::iter::once(&quad[..]), FillRule::NonZero, rect, &shader, true)
     }
 
     fn stroke(&mut self, s: &StrokeCommand) -> Result<(), SvgError> {
@@ -1411,12 +1434,38 @@ enum Shader {
         lut: Arc<[[f32; 4]]>,
         spread: SpreadMethod,
     },
+    Image {
+        /// Device → image pixel space.
+        inv: Transform,
+        image: Arc<Pixmap>,
+        smooth: bool,
+    },
     Pattern {
         /// Device → pattern space.
         inv: Transform,
         tile: Rect,
         tile_px: Arc<TilePixels>,
     },
+}
+
+/// The pixel rectangle of an image command, in image space.
+fn image_rect(i: &ImageCommand) -> Rect {
+    Rect::from_xywh(0.0, 0.0, i.image.width() as f32, i.image.height() as f32)
+}
+
+/// Premultiplied `f32` color of an image pixel (clamped to the edge).
+fn image_texel(img: &Pixmap, x: i64, y: i64) -> [f32; 4] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (x, y) = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+    let o = (y * w as usize + x) * 4;
+    let p = &img.data()[o..o + 4];
+    let a = p[3] as f32 / 255.0;
+    [
+        p[0] as f32 / 255.0 * a,
+        p[1] as f32 / 255.0 * a,
+        p[2] as f32 / 255.0 * a,
+        a,
+    ]
 }
 
 /// A rendered pattern tile: premultiplied `f32` RGBA, `w × h` pixels.
@@ -1455,7 +1504,7 @@ const MAX_CACHED_TILES: usize = 64;
 
 /// Returns `commands` with `extra` prepended to every user→device transform
 /// (draws, clip shapes, mask regions and mask content, recursively).
-fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
+pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
     fn clip(c: &ClipPath, e: &Transform) -> ClipPath {
         ClipPath {
             shapes: c
@@ -1490,6 +1539,10 @@ fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCo
             SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
                 transform: *extra * s.transform,
                 ..s.clone()
+            }),
+            SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
+                transform: *extra * i.transform,
+                ..i.clone()
             }),
             SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
                 clip: l.clip.as_ref().map(|c| clip(c, extra)),
@@ -1625,6 +1678,26 @@ impl Shader {
                 let p = inv.apply(Point::new(x, y));
                 let t = (p - *p0).dot(*d) * inv_len2;
                 lut_lookup(lut, apply_spread(t, *spread))
+            }
+            Shader::Image { inv, image, smooth } => {
+                let p = inv.apply(Point::new(x, y));
+                if !p.is_finite() || image.width() == 0 || image.height() == 0 {
+                    return [0.0; 4];
+                }
+                if !*smooth {
+                    return image_texel(image, p.x.floor() as i64, p.y.floor() as i64);
+                }
+                let (u, v) = (p.x - 0.5, p.y - 0.5);
+                let (x0, y0) = (u.floor(), v.floor());
+                let (fx, fy) = (u - x0, v - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x0 + 1, y0));
+                let (c, d) = (image_texel(image, x0, y0 + 1), image_texel(image, x0 + 1, y0 + 1));
+                [0, 1, 2, 3].map(|k| {
+                    let top = a[k] + (b[k] - a[k]) * fx;
+                    let bot = c[k] + (d[k] - c[k]) * fx;
+                    top + (bot - top) * fy
+                })
             }
             Shader::Pattern { inv, tile, tile_px } => {
                 let p = inv.apply(Point::new(x, y));

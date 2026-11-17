@@ -44,7 +44,7 @@ for cmd in &scene.commands {
 
 | Area | Support |
 |---|---|
-| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch` (`systemLanguage`, `requiredExtensions`), `mask`, `pattern`, `marker`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `text`/`tspan`/`textPath` (through a plug-in glyph outliner; per-glyph `x`/`y`/`dx`/`dy`/`rotate`, `letter-spacing`, `word-spacing`, `xml:space`), `style` |
+| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch` (`systemLanguage`, `requiredExtensions`), `mask`, `pattern`, `marker`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `image` (`data:` URIs: PNG natively, SVG one level deep, other formats through a plug-in `ImageDecoder`), `text`/`tspan`/`textPath` (through a plug-in glyph outliner; per-glyph `x`/`y`/`dx`/`dy`/`rotate`, `letter-spacing`, `word-spacing`, `xml:space`), `style` |
 | Path data | All SVG 1.1 / 2.0 commands, absolute and relative: `M L H V C S Q T A Z`. Arcs become cubic Béziers. Compact number and flag syntax works. Malformed data renders up to the error, as the spec requires (`Path::parse` is the strict version). |
 | Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
@@ -55,7 +55,7 @@ for cmd in &scene.commands {
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Compositing | `mix-blend-mode` (all 16 modes), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** filters, `<image>`, and other CSS pseudo-classes
+**Not supported (yet):** filters, external (non-`data:`) images (by design: nothing is fetched), and other CSS pseudo-classes
 (`:hover`, `:not()`, `:nth-child()`, …; rules using them are skipped).
 
 ## Requirements

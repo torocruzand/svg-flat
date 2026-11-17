@@ -37,10 +37,12 @@ impl VectorScene {
 
     /// Returns `true` if the scene draws nothing.
     pub fn is_empty(&self) -> bool {
-        !self
-            .commands
-            .iter()
-            .any(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
+        !self.commands.iter().any(|c| {
+            matches!(
+                c,
+                SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_)
+            )
+        })
     }
 }
 
@@ -58,6 +60,36 @@ pub enum SceneCommand {
     PushLayer(LayerCommand),
     /// End the most recent layer.
     PopLayer,
+    /// Draw a raster image.
+    Image(ImageCommand),
+}
+
+/// Draws `image`: its pixel grid `(0, 0)–(width, height)` is mapped to
+/// device pixels by `transform`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageCommand {
+    /// Straight-alpha RGBA pixels (shared between uses).
+    pub image: Arc<Pixmap>,
+    /// Image pixel space → device pixels.
+    pub transform: Transform,
+    /// Smooth (bilinear) sampling; `false` for `image-rendering: pixelated`.
+    pub smooth: bool,
+}
+
+/// Decodes embedded raster formats svg4rust does not decode itself (JPEG,
+/// GIF, WebP, …). PNG and SVG `data:` images are always handled natively.
+pub trait ImageDecoder {
+    /// Decodes `data` of media type `mime` (e.g. `image/jpeg`) into a
+    /// straight-alpha RGBA pixmap. Images larger than
+    /// [`MAX_IMAGE_PIXELS`](crate::image::MAX_IMAGE_PIXELS) are discarded.
+    fn decode(&self, mime: &str, data: &[u8]) -> Option<Pixmap>;
+}
+
+/// A decoded `<image>` source.
+#[derive(Clone)]
+enum ImageSource {
+    Raster(Arc<Pixmap>),
+    Svg(Arc<SvgDocument>),
 }
 
 /// Fills `path` (in user space) transformed by `transform` (user → pixels).
@@ -544,6 +576,8 @@ struct Style {
     anti_alias: bool,
     letter_spacing: f32,
     word_spacing: f32,
+    /// `image-rendering` allows smoothing.
+    smooth_images: bool,
 }
 
 impl Style {
@@ -573,6 +607,7 @@ impl Style {
             anti_alias: true,
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            smooth_images: true,
         }
     }
 }
@@ -612,13 +647,17 @@ fn parse_font_size(v: &str, parent: f32) -> Option<f32> {
 const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
 
 fn is_renderable(name: &str) -> bool {
-    SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text")
+    SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text" | "image")
 }
 
 /// A shared, resolved list of gradient stops.
 type StopList = Arc<[GradientStop]>;
 
 struct Builder<'d, 'o> {
+    options: RenderOptions<'o>,
+    /// Nesting of SVG documents rendered as images (only one level allowed).
+    image_depth: usize,
+    image_cache: HashMap<NodeId, Option<ImageSource>>,
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
     commands: Vec<SceneCommand>,
@@ -655,7 +694,22 @@ pub(crate) fn build_scene(
     current_color: Color,
     options: &RenderOptions<'_>,
 ) -> VectorScene {
+    build_scene_at(doc, width, height, current_color, options, 0)
+}
+
+/// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.
+fn build_scene_at(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    current_color: Color,
+    options: &RenderOptions<'_>,
+    image_depth: usize,
+) -> VectorScene {
     let mut b = Builder {
+        options: *options,
+        image_depth,
+        image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
         commands: Vec::new(),
@@ -974,6 +1028,11 @@ impl Builder<'_, '_> {
                 None => {}
             }
         }
+        match p("image-rendering") {
+            Some("pixelated" | "crisp-edges" | "optimizeSpeed") => s.smooth_images = false,
+            Some("auto" | "smooth" | "high-quality" | "optimizeQuality") => s.smooth_images = true,
+            _ => {}
+        }
         match p("shape-rendering") {
             Some("crispEdges" | "optimizeSpeed") => s.anti_alias = false,
             Some("auto" | "geometricPrecision") => s.anti_alias = true,
@@ -1029,6 +1088,8 @@ impl Builder<'_, '_> {
             }
             "use" => self.render_use(id, &style, local, vp, depth),
             "text" => self.render_text(id, &style, local, vp, paint_opacity),
+            "image" if style.visible => self.render_image(id, &style, local, vp),
+            "image" => {}
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
                     let markers = matches!(name, "path" | "line" | "polyline" | "polygon");
@@ -1723,6 +1784,136 @@ impl Builder<'_, '_> {
             .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
         self.clip_stack.pop();
         ClipPath { shapes, clip: nested }
+    }
+
+    /// Decodes (once per element) the `data:` URI of an `<image>`.
+    fn image_source(&mut self, id: NodeId) -> Option<ImageSource> {
+        if let Some(hit) = self.image_cache.get(&id) {
+            return hit.clone();
+        }
+        let doc = self.doc;
+        let limit = doc.options.max_input_bytes;
+        let decoded = doc
+            .href(id)
+            .and_then(|h| crate::image::parse_data_uri(h, limit))
+            .and_then(|uri| {
+                // Charge decoding work to the budget.
+                for _ in 0..uri.data.len() / 4096 {
+                    if !self.spend() {
+                        return None;
+                    }
+                }
+                let png = uri.data.starts_with(b"\x89PNG");
+                if png || uri.mime == "image/png" {
+                    crate::image::decode_png(&uri.data).map(|p| ImageSource::Raster(Arc::new(p)))
+                } else if uri.mime == "image/svg+xml" {
+                    if self.image_depth > 0 {
+                        return None; // SVG images inside SVG images are not rendered
+                    }
+                    SvgDocument::from_bytes_with_options(&uri.data, &doc.options)
+                        .ok()
+                        .map(|d| ImageSource::Svg(Arc::new(d)))
+                } else {
+                    let p = self.options.image_decoder?.decode(&uri.mime, &uri.data)?;
+                    let pixels = p.width() as u64 * p.height() as u64;
+                    (pixels > 0 && pixels <= crate::image::MAX_IMAGE_PIXELS).then(|| ImageSource::Raster(Arc::new(p)))
+                }
+            });
+        self.image_cache.insert(id, decoded.clone());
+        decoded
+    }
+
+    fn render_image(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport) {
+        let Some(source) = self.image_source(id) else { return };
+        let (iw, ih) = match &source {
+            ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
+            ImageSource::Svg(d) => d.size(),
+        };
+        if !(iw > 0.0 && ih > 0.0) {
+            return;
+        }
+        let fs = style.font_size;
+        let x = self.length_attr(id, "x", fs, vp.w).unwrap_or(0.0);
+        let y = self.length_attr(id, "y", fs, vp.h).unwrap_or(0.0);
+        let w = self.length_attr(id, "width", fs, vp.w);
+        let h = self.length_attr(id, "height", fs, vp.h);
+        // Missing / auto sizes follow the intrinsic size and aspect ratio.
+        let (w, h) = match (w, h) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        };
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return;
+        }
+        let ar = self
+            .doc
+            .attr(id, "preserveAspectRatio")
+            .map(AspectRatio::parse)
+            .unwrap_or_default();
+        let vb = ViewBox {
+            x: 0.0,
+            y: 0.0,
+            width: iw,
+            height: ih,
+        };
+        let placement = t * Transform::translate(x, y) * view_box_transform(&vb, ar, w, h);
+        let clip = ar.slice;
+        if clip {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: 1.0,
+                clip: Some(ClipPath {
+                    shapes: vec![ClipShape {
+                        path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
+                        transform: t,
+                        rule: FillRule::NonZero,
+                    }],
+                    clip: None,
+                }),
+                mask: None,
+                blend: BlendMode::Normal,
+            }));
+        }
+        match source {
+            ImageSource::Raster(image) => {
+                if self.draw_budget > 0 {
+                    self.draw_budget -= 1;
+                    self.commands.push(SceneCommand::Image(ImageCommand {
+                        image,
+                        transform: placement,
+                        smooth: style.smooth_images,
+                    }));
+                }
+            }
+            ImageSource::Svg(nested) => {
+                let opts = RenderOptions {
+                    limits: crate::raster::RenderLimits {
+                        max_scene_commands: self.draw_budget,
+                        ..self.options.limits
+                    },
+                    ..self.options
+                };
+                let (pw, ph) = (iw.ceil().max(1.0) as u32, ih.ceil().max(1.0) as u32);
+                let scene = build_scene_at(&nested, pw, ph, self.current_color, &opts, self.image_depth + 1);
+                let scale = Transform::scale(iw / pw as f32, ih / ph as f32);
+                for cmd in crate::raster::prefix_transform(&scene.commands, &(placement * scale)) {
+                    if matches!(
+                        cmd,
+                        SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_)
+                    ) {
+                        if self.draw_budget == 0 || !self.spend() {
+                            continue;
+                        }
+                        self.draw_budget -= 1;
+                    }
+                    self.commands.push(cmd);
+                }
+            }
+        }
+        if clip {
+            self.commands.push(SceneCommand::PopLayer);
+        }
     }
 
     /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.

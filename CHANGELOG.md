@@ -52,6 +52,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   are still shaped whole (kerning kept); adjusted characters are shaped
   individually. Layout is capped at 1M characters per `<text>`.
 
+- `<image>` with `data:` URIs (`SceneCommand::Image`, `ImageCommand`):
+  PNG through a new hardened zero-dependency decoder (`image::decode_png`:
+  every color type and bit depth, palette + `tRNS`, Adam7, CRC checks,
+  4096 × 4096 limit, exact inflate limit), SVG images rendered as vectors
+  one level deep, and other formats through a host `ImageDecoder`
+  (`RenderOptions::image_decoder`). Supports `preserveAspectRatio`,
+  intrinsic sizes and `image-rendering`. Decoding happens once per element
+  and is charged to the builder budget; external images are never fetched.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.

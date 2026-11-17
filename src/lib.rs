@@ -35,6 +35,7 @@ mod color4;
 mod css;
 mod encoding;
 pub mod geometry;
+pub mod image;
 mod inflate;
 mod lexer;
 pub mod path;
@@ -54,9 +55,9 @@ pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
 pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
-    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Mask,
-    MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest,
-    VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, ImageCommand, ImageDecoder, LayerCommand,
+    LinearGradient, Mask, MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand,
+    TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -221,6 +222,8 @@ pub struct RenderOptions<'a> {
     /// every few rows. Set it from another thread to bound render time;
     /// the render then fails with [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
+    /// Optional decoder for embedded image formats other than PNG and SVG.
+    pub image_decoder: Option<&'a dyn ImageDecoder>,
     /// User languages for `systemLanguage` (BCP 47 tags, preferred first).
     /// Defaults to `["en"]`.
     pub languages: &'a [&'a str],
@@ -233,6 +236,7 @@ impl Default for RenderOptions<'_> {
             glyph_outliner: None,
             limits: RenderLimits::default(),
             cancel: None,
+            image_decoder: None,
             languages: &["en"],
         }
     }
@@ -246,6 +250,7 @@ impl fmt::Debug for RenderOptions<'_> {
             .field("limits", &self.limits)
             .field("cancel", &self.cancel)
             .field("languages", &self.languages)
+            .field("image_decoder", &self.image_decoder.is_some())
             .finish()
     }
 }

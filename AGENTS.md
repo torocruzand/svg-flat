@@ -58,6 +58,9 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `src/xml.rs` | Non-recursive XML tokenizer and tree builder (no entity expansion) |
 | `src/encoding.rs` | gzip detection, BOM / UTF-16 / Latin-1 / Windows-1252 decoding |
 | `src/inflate.rs` | Hardened DEFLATE / gzip / zlib decoder |
+| `src/image.rs` | `data:` URIs, base64, hardened PNG decoder |
+| `src/css.rs` | Selector parsing / matching (combinators, attributes, pseudo-classes) |
+| `src/color4.rs` | CSS Color 4 functions (`lab`, `oklch`, `color()`, …) |
 | `src/lexer.rs` | Shared number and list micro-syntax lexer |
 | `src/style.rs` | Colors, paints, lengths, CSS declarations and selectors |
 | `src/transform.rs` | Affine transforms, `viewBox`, `preserveAspectRatio` |
