@@ -52,8 +52,8 @@ pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
 pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
-    ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Paint, RadialGradient,
-    SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
+    ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Mask, MaskKind, Paint,
+    RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -642,11 +642,14 @@ impl SvgDocument {
                     }
                 }
             }
-            if let Some(v) = self.prop(id, "clip-path")
-                && let Some((target, _)) = parse_url(v)
-                && let Some(t) = self.check_ref(target)?
-            {
-                slot.push(t);
+            // clip-path and mask references expand content and may form cycles.
+            for prop in ["clip-path", "mask"] {
+                if let Some(v) = self.prop(id, prop)
+                    && let Some((target, _)) = parse_url(v)
+                    && let Some(t) = self.check_ref(target)?
+                {
+                    slot.push(t);
+                }
             }
             for paint in ["fill", "stroke"] {
                 if let Some(v) = self.prop(id, paint)

@@ -246,3 +246,58 @@ fn fill_edge_budget_skips_monster_paths() {
     let pm = doc.render_rgba_with_options(32, 32, Color::BLACK, &opts).unwrap();
     assert!(pm.data().iter().all(|&b| b == 0), "over-budget fill must be skipped");
 }
+
+#[test]
+fn cyclic_masks_are_rejected() {
+    let svg = r##"<svg><mask id="m"><rect width="1" height="1" mask="url(#m)"/></mask><rect mask="url(#m)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+    let svg = r##"<svg><mask id="a"><g mask="url(#b)"/></mask><mask id="b"><g mask="url(#a)"/></mask></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+}
+
+#[test]
+fn deep_mask_chains_and_mask_floods_are_bounded() {
+    // A chain of masks, each masked by the next (nesting is capped).
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10">"#);
+    for i in 0..60 {
+        let _ = write!(
+            s,
+            r##"<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="10" fill="white" mask="url(#m{})"/></mask>"##,
+            i + 1
+        );
+    }
+    s.push_str(r##"<rect width="10" height="10" mask="url(#m0)"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // Thousands of masked elements, each mask covering the full canvas.
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="white"/></mask>"#,
+    );
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="1" height="1" mask="url(#m)"/>"##,
+            i % 100,
+            i / 100
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+}
+
+#[test]
+fn over_budget_masked_layer_is_hidden_not_revealed() {
+    let svg = r##"<svg viewBox="0 0 10 10"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="10" fill="black"/></mask><rect width="10" height="10" fill="red" mask="url(#m)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_layer_bytes: 64 * 64 * 8, // only the base canvas fits
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
+    assert!(pm.data().iter().all(|&b| b == 0), "a black mask must hide the element");
+}

@@ -558,3 +558,70 @@ fn text_via_glyph_outliner() {
     assert_eq!(px(&pm, 53, 10), [0, 0, 255, 255]); // 'c'
     assert_eq!(px(&pm, 36, 10)[3], 0);
 }
+
+#[test]
+fn luminance_and_alpha_masks() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <mask id="half" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+                <rect width="5" height="10" fill="white"/><rect x="5" width="5" height="10" fill="#808080"/>
+              </mask>
+              <mask id="alpha" style="mask-type: alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+                <rect x="20" width="10" height="10" fill="black" fill-opacity="0.5"/>
+              </mask>
+              <rect width="10" height="10" fill="red" mask="url(#half)"/>
+              <rect x="20" width="10" height="10" fill="blue" mask="url(#alpha)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [255, 0, 0, 255]);
+    // #808080: luminance 128/255 (coefficients sum to 1).
+    assert!(near(px(&pm, 7, 5), [255, 0, 0, 128], 1));
+    // A black but half-transparent alpha mask: 50% coverage.
+    assert!(near(px(&pm, 25, 5), [0, 0, 255, 128], 1));
+    // Black content in a luminance mask hides everything.
+    assert_eq!(px(&pm, 15, 5)[3], 0);
+}
+
+#[test]
+fn mask_bbox_units_and_region() {
+    // Default units: region is -10%..120% of the bbox; content in user space.
+    // maskContentUnits=objectBoundingBox: content in bbox fractions.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+              <mask id="m" maskContentUnits="objectBoundingBox"><rect width="0.5" height="1" fill="white"/></mask>
+              <mask id="r" x="0" y="0" width="0.5" height="1"><rect width="100" height="100" fill="white"/></mask>
+              <rect width="10" height="10" fill="lime" mask="url(#m)"/>
+              <rect x="10" width="10" height="10" fill="blue" mask="url(#r)"/>
+            </svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+    assert_eq!(px(&pm, 12, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 5)[3], 0, "outside the mask region");
+}
+
+#[test]
+fn nested_mask_and_group_mask() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+              <mask id="inner" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="5" fill="white"/></mask>
+              <mask id="outer" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10" mask="url(#inner)"><rect width="5" height="10" fill="white"/></mask>
+              <g mask="url(#outer)"><rect width="10" height="10" fill="red"/></g>
+            </svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 2)[3], 255);
+    assert_eq!(px(&pm, 7, 2)[3], 0);
+    assert_eq!(px(&pm, 2, 7)[3], 0);
+}

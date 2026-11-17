@@ -53,9 +53,9 @@ for cmd in &scene.commands {
 | Paint | Solid colors, linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `href` inheritance, paint fallbacks |
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
-| Compositing | Isolated group opacity, nested clip paths, `clipPathUnits` |
+| Compositing | Isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** filters, masks, patterns, markers, `<image>`,
+**Not supported (yet):** filters, patterns, markers, `<image>`,
 `textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
 lists (only the first value is used).
 

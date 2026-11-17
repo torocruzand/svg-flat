@@ -15,7 +15,8 @@ use crate::SvgError;
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
-    ClipPath, FillCommand, GradientStop, LayerCommand, Paint, SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
+    ClipPath, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand, SpreadMethod,
+    StrokeCommand, VectorScene,
 };
 use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
@@ -392,7 +393,19 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
             SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
             SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
             SceneCommand::PushLayer(l) => {
-                stack.push((out.len(), None, l.clip.as_ref().map(|c| clip_bounds(c, 0))));
+                let clip = l.clip.as_ref().map(|c| clip_bounds(c, 0));
+                // A mask region limits the layer like a clip does.
+                let region = l
+                    .mask
+                    .as_ref()
+                    .and_then(|m| m.region.as_ref())
+                    .map(|r| device_bounds(&r.path, &r.transform));
+                let limit = match (clip, region) {
+                    (Some(a), Some(b)) => Some(a.zip(b).and_then(|(a, b)| a.intersection(&b))),
+                    (a, None) => a,
+                    (None, b) => b,
+                };
+                stack.push((out.len(), None, limit));
                 out.push(None);
                 continue;
             }
@@ -537,7 +550,10 @@ impl Modifiers<'_> {
             if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
                 return 0.0;
             }
-            a *= m[(y - r.y0) * r.w() + (x - r.x0)] as f32 / 255.0;
+            // An empty buffer means "fully hidden" (see push_layer).
+            a *= m
+                .get((y - r.y0) * r.w() + (x - r.x0))
+                .map_or(0.0, |&v| v as f32 / 255.0);
         }
         a
     }
@@ -630,7 +646,7 @@ impl Renderer<'_> {
                     let b = bounds.get(push_index).copied().flatten();
                     push_index += 1;
                     match b {
-                        Some(rect) => self.push_layer(l, rect),
+                        Some(rect) => self.push_layer(l, rect)?,
                         None => skip_depth = 1,
                     }
                 }
@@ -776,30 +792,99 @@ impl Renderer<'_> {
         !self.edges.is_empty()
     }
 
-    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) {
+    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) -> Result<(), SvgError> {
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
-        let clip_bytes = if l.clip.is_some() { rect.area() } else { 0 };
+        let needs_coverage = l.clip.is_some() || l.mask.is_some();
+        let clip_bytes = if needs_coverage { rect.area() } else { 0 };
         let fits = self.real_layers < self.limits.max_layer_depth
             && self.live_bytes.saturating_add(bytes + clip_bytes) <= self.limits.max_layer_bytes;
         if fits {
-            let clip = l.clip.as_ref().map(|c| self.clip_mask(c, rect, 0));
+            let clip = if needs_coverage {
+                Some(self.layer_coverage(l, rect)?)
+            } else {
+                None
+            };
             self.live_bytes += bytes + clip_bytes;
             self.real_layers += 1;
             self.stack.push(Entry::Real(Layer::new(rect, l.opacity, clip)));
         } else {
-            // Over budget: approximate. The clip mask is kept only if it fits.
-            let clip = match &l.clip {
-                Some(c) if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes => {
-                    self.live_bytes += clip_bytes;
-                    Some((rect, self.clip_mask(c, rect, 0)))
-                }
-                _ => None,
+            // Over budget: approximate by applying opacity and coverage to
+            // each child draw. If even the coverage buffer does not fit, a
+            // clipped/masked layer is hidden entirely rather than drawn
+            // unclipped (never reveal content that was meant to be hidden).
+            let clip = if !needs_coverage {
+                None
+            } else if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes {
+                self.live_bytes += clip_bytes;
+                Some((rect, self.layer_coverage(l, rect)?))
+            } else {
+                Some((rect, Vec::new()))
             };
             self.stack.push(Entry::Virtual(VirtualLayer {
                 opacity: sanitize_opacity(l.opacity),
                 clip,
             }));
         }
+        Ok(())
+    }
+
+    /// Combined clip × mask coverage of a layer over `rect`.
+    fn layer_coverage(&mut self, l: &LayerCommand, rect: IRect) -> Result<Vec<u8>, SvgError> {
+        let mut cov = match &l.clip {
+            Some(c) => self.clip_mask(c, rect, 0),
+            None => vec![255; rect.area()],
+        };
+        if let Some(m) = &l.mask {
+            let mv = self.mask_values(m, rect, 0)?;
+            for (c, v) in cov.iter_mut().zip(mv) {
+                *c = ((*c as u32 * v as u32 + 127) / 255) as u8;
+            }
+        }
+        Ok(cov)
+    }
+
+    /// Renders a mask over `rect` and converts it to coverage.
+    fn mask_values(&mut self, mask: &Mask, rect: IRect, depth: usize) -> Result<Vec<u8>, SvgError> {
+        if depth >= MAX_SUBRENDER_NESTING {
+            return Ok(vec![0; rect.area()]);
+        }
+        let Some(layer) = self.render_isolated(&mask.commands, rect)? else {
+            // Could not be rendered within limits: fully masked.
+            return Ok(vec![0; rect.area()]);
+        };
+        let mut out: Vec<u8> = layer
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                let v = match mask.kind {
+                    MaskKind::Luminance => {
+                        (0.2125 * p[0] as f32 + 0.7154 * p[1] as f32 + 0.0721 * p[2] as f32) / U16_SCALE
+                    }
+                    MaskKind::Alpha => p[3] as f32 / U16_SCALE,
+                };
+                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            })
+            .collect();
+        drop(layer);
+        if let Some(region) = &mask.region {
+            let clip = ClipPath {
+                shapes: vec![region.clone()],
+                clip: None,
+            };
+            let r = self.clip_mask(&clip, rect, 0);
+            for (o, c) in out.iter_mut().zip(r) {
+                *o = ((*o as u32 * c as u32 + 127) / 255) as u8;
+            }
+        }
+        if let Some(nested) = &mask.mask {
+            let n = self.mask_values(nested, rect, depth + 1)?;
+            for (o, c) in out.iter_mut().zip(n) {
+                *o = ((*o as u32 * c as u32 + 127) / 255) as u8;
+            }
+        }
+        Ok(out)
     }
 
     fn pop_layer(&mut self) {

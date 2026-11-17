@@ -92,6 +92,33 @@ pub struct LayerCommand {
     pub opacity: f32,
     /// Optional clip.
     pub clip: Option<ClipPath>,
+    /// Optional mask.
+    pub mask: Option<Box<Mask>>,
+}
+
+/// How a mask's rendered content becomes coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MaskKind {
+    /// Luminance of the content (sRGB coefficients 0.2125, 0.7154, 0.0721)
+    /// times its alpha.
+    #[default]
+    Luminance,
+    /// Alpha of the content.
+    Alpha,
+}
+
+/// A mask: content rendered offscreen whose luminance (or alpha) scales
+/// the layer's coverage, restricted to `region`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Mask {
+    /// Luminance or alpha mask.
+    pub kind: MaskKind,
+    /// The mask region (outside it the mask is 0), if any.
+    pub region: Option<ClipShape>,
+    /// Mask content, in the same form as a scene's commands.
+    pub commands: Vec<SceneCommand>,
+    /// A nested mask (from `mask` on the `<mask>` element itself).
+    pub mask: Option<Box<Mask>>,
 }
 
 /// A clip region: the union of `shapes`, intersected with `clip` if present.
@@ -196,6 +223,9 @@ pub struct RadialGradient {
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
 }
+
+/// Maximum nesting of masks (a mask whose content is itself masked …).
+const MAX_MASK_NESTING: usize = 8;
 
 /// Maximum number of distinct resolved gradients kept in the builder cache.
 const MAX_CACHED_GRADIENTS: usize = 4096;
@@ -357,6 +387,8 @@ struct Builder<'d, 'o> {
     commands: Vec<SceneCommand>,
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
+    mask_stack: Vec<NodeId>,
+    current_color: Color,
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
     max_depth: usize,
@@ -380,6 +412,8 @@ pub(crate) fn build_scene(
         commands: Vec::new(),
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
+        mask_stack: Vec::new(),
+        current_color,
         budget: Cell::new(doc.max_expanded()),
         max_depth: doc.max_depth() + 8,
         path_cache: RefCell::new(HashMap::new()),
@@ -416,7 +450,7 @@ impl Builder<'_, '_> {
         let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
         let t = base * self.transform_attr(root);
         let style = self.cascade(&Style::initial(color), root, vp);
-        let Some(pushed) = self.begin_effects(root, &t, vp, false) else {
+        let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
         };
         for child in doc.element_children(root) {
@@ -455,7 +489,14 @@ impl Builder<'_, '_> {
 
     /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
     /// the element is invisible (opacity 0), else whether a layer was pushed.
-    fn begin_effects(&mut self, id: NodeId, t: &Transform, vp: Viewport, fold_opacity: bool) -> Option<bool> {
+    fn begin_effects(
+        &mut self,
+        id: NodeId,
+        t: &Transform,
+        vp: Viewport,
+        fold_opacity: bool,
+        depth: usize,
+    ) -> Option<bool> {
         let opacity = self.doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         if opacity <= 0.0 {
             return None;
@@ -467,11 +508,19 @@ impl Builder<'_, '_> {
             .and_then(|(target, _)| self.doc.resolve_fragment(target))
             .filter(|&c| self.doc.name(c) == "clipPath")
             .map(|c| self.build_clip(c, id, t, vp));
+        let mask = self
+            .doc
+            .prop(id, "mask")
+            .and_then(parse_url)
+            .and_then(|(target, _)| self.doc.resolve_fragment(target))
+            .filter(|&m| self.doc.name(m) == "mask")
+            .map(|m| Box::new(self.build_mask(m, id, t, vp, depth)));
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
-        if clip.is_some() || layer_opacity < 1.0 {
+        if clip.is_some() || mask.is_some() || layer_opacity < 1.0 {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: layer_opacity,
                 clip,
+                mask,
             }));
             Some(true)
         } else {
@@ -603,7 +652,7 @@ impl Builder<'_, '_> {
         let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         // A shape with a single paint can fold its opacity into the paint.
         let fold = is_shape && !(has_fill && has_stroke);
-        let Some(pushed) = self.begin_effects(id, &local, vp, fold) else {
+        let Some(pushed) = self.begin_effects(id, &local, vp, fold, depth) else {
             return;
         };
         let paint_opacity = if fold { opacity } else { 1.0 };
@@ -664,6 +713,7 @@ impl Builder<'_, '_> {
                     }],
                     clip: None,
                 }),
+                mask: None,
             }));
             pushed = true;
         }
@@ -1132,6 +1182,83 @@ impl Builder<'_, '_> {
             .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
         self.clip_stack.pop();
         ClipPath { shapes, clip: nested }
+    }
+
+    /// Resolves a `<mask>` for the element `referencing` (whose user space
+    /// maps to device space by `t`). Invalid or cyclic masks yield an empty
+    /// mask, which hides the element, as browsers do.
+    fn build_mask(&mut self, mask_id: NodeId, referencing: NodeId, t: &Transform, vp: Viewport, depth: usize) -> Mask {
+        if self.mask_stack.contains(&mask_id) || self.mask_stack.len() >= MAX_MASK_NESTING || !self.spend() {
+            return Mask::default();
+        }
+        let doc = self.doc;
+        let bbox_units = doc.attr(mask_id, "maskUnits").map(str::trim) != Some("userSpaceOnUse");
+        let content_bbox = doc.attr(mask_id, "maskContentUnits").map(str::trim) == Some("objectBoundingBox");
+        let bbox = if bbox_units || content_bbox {
+            match self.node_bbox(referencing, vp, depth) {
+                Some(b) if b.width() > 0.0 && b.height() > 0.0 => Some(b),
+                _ => return Mask::default(),
+            }
+        } else {
+            None
+        };
+        // Mask region (default -10% -10% 120% 120% of the bounding box).
+        let coord = |name: &str, default: f32, reference: f32| -> f32 {
+            let l = doc
+                .attr(mask_id, name)
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(default, crate::style::Unit::Percent));
+            if bbox_units {
+                l.resolve(16.0, 1.0)
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let (mut x, mut y) = (coord("x", -10.0, vp.w), coord("y", -10.0, vp.h));
+        let (mut w, mut h) = (coord("width", 120.0, vp.w), coord("height", 120.0, vp.h));
+        if bbox_units && let Some(b) = bbox {
+            x = b.x0 + x * b.width();
+            y = b.y0 + y * b.height();
+            w *= b.width();
+            h *= b.height();
+        }
+        if !(w > 0.0 && h > 0.0) {
+            return Mask::default();
+        }
+        let region = ClipShape {
+            path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
+            transform: *t,
+            rule: FillRule::NonZero,
+        };
+        let kind = match doc.prop(mask_id, "mask-type").map(str::trim) {
+            Some("alpha") => MaskKind::Alpha,
+            _ => MaskKind::Luminance,
+        };
+        let content_t = match (content_bbox, bbox) {
+            (true, Some(b)) => *t * Transform::from_bbox(b),
+            _ => *t,
+        };
+
+        self.mask_stack.push(mask_id);
+        let saved = core::mem::take(&mut self.commands);
+        let style = self.cascade(&Style::initial(self.current_color), mask_id, vp);
+        for child in doc.element_children(mask_id) {
+            self.render_node(child, &style, content_t, vp, depth + 1);
+        }
+        let commands = core::mem::replace(&mut self.commands, saved);
+        let nested = doc
+            .prop(mask_id, "mask")
+            .and_then(parse_url)
+            .and_then(|(target, _)| doc.resolve_fragment(target))
+            .filter(|&m| doc.name(m) == "mask")
+            .map(|m| Box::new(self.build_mask(m, referencing, t, vp, depth)));
+        self.mask_stack.pop();
+        Mask {
+            kind,
+            region: Some(region),
+            commands,
+            mask: nested,
+        }
     }
 
     fn push_clip_geometry(&self, id: NodeId, style: &Style, t: Transform, vp: Viewport, out: &mut Vec<ClipShape>) {

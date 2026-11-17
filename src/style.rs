@@ -599,6 +599,8 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "font-size",
     "font-style",
     "font-weight",
+    "mask",
+    "mask-type",
     "opacity",
     "stop-color",
     "stop-opacity",
@@ -769,6 +771,14 @@ pub const NAMED_COLORS: &[(&str, u32)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_attrs_sorted() {
+        // `presentation_name` relies on binary search.
+        for w in PRESENTATION_ATTRS.windows(2) {
+            assert!(w[0] < w[1], "{} !< {}", w[0], w[1]);
+        }
+    }
 
     #[test]
     fn named_colors_table() {

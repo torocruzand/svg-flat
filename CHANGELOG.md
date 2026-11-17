@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (phase 3: rendering features)
+- `<mask>`: luminance and alpha (`mask-type`) masks, `maskUnits`,
+  `maskContentUnits`, mask regions and nested masks (`Mask`, `MaskKind`,
+  `LayerCommand::mask`). Cyclic masks are rejected; over-budget masked
+  layers are hidden rather than revealed.
+
 ### Security
 - Curves are culled against the visible area before flattening; huge
   off-screen control points no longer cause unbounded subdivision.
