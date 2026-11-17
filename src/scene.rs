@@ -631,6 +631,7 @@ struct Builder<'d, 'o> {
     current_color: Color,
     /// Root viewport size (for `transform-origin` percentages).
     root_size: (f32, f32),
+    languages: &'o [&'o str],
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
     /// Remaining fill/stroke commands that may be emitted.
@@ -663,6 +664,7 @@ pub(crate) fn build_scene(
         pattern_cache: HashMap::new(),
         current_color,
         root_size: doc.view_box().map_or(doc.size(), |v| (v.width, v.height)),
+        languages: options.languages,
         budget: Cell::new(doc.max_expanded()),
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
@@ -708,6 +710,28 @@ impl Builder<'_, '_> {
         }
         if pushed {
             self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    /// Evaluates conditional processing attributes (`requiredExtensions`,
+    /// `systemLanguage`; `requiredFeatures` is obsolete and always true).
+    fn conditions_pass(&self, id: NodeId) -> bool {
+        let doc = self.doc;
+        // svg4rust implements no extensions: any listed (or an empty list) fails.
+        if doc.attr(id, "requiredExtensions").is_some() {
+            return false;
+        }
+        match doc.attr(id, "systemLanguage") {
+            None => true,
+            Some(list) => list.split(',').map(str::trim).filter(|l| !l.is_empty()).any(|lang| {
+                self.languages.iter().any(|user| {
+                    // "en" matches "en" and "en-US"; "en-US" matches only itself.
+                    let (lang, user) = (lang.to_ascii_lowercase(), user.to_ascii_lowercase());
+                    user == lang
+                        || user.strip_prefix(lang.as_str()).is_some_and(|r| r.starts_with('-'))
+                        || lang.strip_prefix(user.as_str()).is_some_and(|r| r.starts_with('-'))
+                })
+            }),
         }
     }
 
@@ -944,7 +968,7 @@ impl Builder<'_, '_> {
         self.cur_depth = depth;
         let doc = self.doc;
         let name = doc.name(id);
-        if !is_renderable(name) || doc.prop(id, "display") == Some("none") {
+        if !is_renderable(name) || doc.prop(id, "display") == Some("none") || !self.conditions_pass(id) {
             return;
         }
         let style = self.cascade(parent, id, vp);
@@ -968,7 +992,10 @@ impl Builder<'_, '_> {
                 }
             }
             "switch" => {
-                if let Some(child) = doc.element_children(id).find(|&c| is_renderable(doc.name(c))) {
+                // The first direct child whose conditions pass is rendered.
+                if let Some(child) = doc.element_children(id).find(|&c| {
+                    is_renderable(doc.name(c)) && doc.prop(c, "display") != Some("none") && self.conditions_pass(c)
+                }) {
                     self.render_node(child, &style, local, vp, depth + 1);
                 }
             }

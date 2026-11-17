@@ -42,6 +42,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `xyz-d65`), with hue units and `none` components; results are clamped
   to sRGB.
 
+- Conditional processing: `systemLanguage` (matched against the new
+  `RenderOptions::languages`, default `["en"]`) and `requiredExtensions`
+  on any element, and `<switch>` renders its first passing child.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.

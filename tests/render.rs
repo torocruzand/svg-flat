@@ -932,3 +932,30 @@ fn css_transform_property_and_origin() {
     assert_eq!(px(&pm, 9, 9), [0, 0, 255, 255]);
     assert_eq!(px(&pm, 1, 1)[3], 0);
 }
+
+#[test]
+fn switch_and_conditional_processing() {
+    let svg = format!(
+        r##"<svg {SVG} width="3" height="1">
+          <switch>
+            <rect width="1" height="1" fill="red" requiredExtensions="http://example.org/ext"/>
+            <rect width="1" height="1" fill="blue" systemLanguage="fr, de"/>
+            <rect width="1" height="1" fill="lime" systemLanguage="en"/>
+            <rect width="1" height="1" fill="black"/>
+          </switch>
+          <rect x="1" width="1" height="1" fill="red" systemLanguage="ja"/>
+          <rect x="2" width="1" height="1" fill="blue" systemLanguage="en-GB, ja"/>
+        </svg>"##
+    );
+    let doc = SvgDocument::parse(&svg).unwrap();
+    let pm = doc.render_rgba(3, 1, Color::BLACK);
+    assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 1, 0)[3], 0, "systemLanguage applies outside <switch> too");
+    assert_eq!(px(&pm, 2, 0), [0, 0, 255, 255], "user 'en' matches 'en-GB'");
+    let fr = RenderOptions {
+        languages: &["fr-CA"],
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(3, 1, Color::BLACK, &fr).unwrap();
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "fr-CA matches 'fr'");
+}

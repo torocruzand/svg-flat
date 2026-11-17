@@ -221,6 +221,9 @@ pub struct RenderOptions<'a> {
     /// every few rows. Set it from another thread to bound render time;
     /// the render then fails with [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
+    /// User languages for `systemLanguage` (BCP 47 tags, preferred first).
+    /// Defaults to `["en"]`.
+    pub languages: &'a [&'a str],
 }
 
 impl Default for RenderOptions<'_> {
@@ -230,6 +233,7 @@ impl Default for RenderOptions<'_> {
             glyph_outliner: None,
             limits: RenderLimits::default(),
             cancel: None,
+            languages: &["en"],
         }
     }
 }
@@ -241,6 +245,7 @@ impl fmt::Debug for RenderOptions<'_> {
             .field("glyph_outliner", &self.glyph_outliner.is_some())
             .field("limits", &self.limits)
             .field("cancel", &self.cancel)
+            .field("languages", &self.languages)
             .finish()
     }
 }
