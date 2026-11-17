@@ -19,7 +19,7 @@ fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
 }
 
 fn alpha_sum(pm: &svg4rust::Pixmap) -> f64 {
-    pm.data().chunks_exact(4).map(|p| p[3] as f64 / 255.0).sum()
+    pm.data().as_chunks::<4>().0.iter().map(|p| p[3] as f64 / 255.0).sum()
 }
 
 const SVG: &str = r##"xmlns="http://www.w3.org/2000/svg""##;
@@ -467,8 +467,11 @@ fn feather_style_icon_renders() {
     let cov = alpha_sum(&pm);
     assert!(cov > 150.0 && cov < 800.0, "{cov}");
     // Every visible pixel uses the injected color.
-    for p in pm.data().chunks_exact(4).filter(|p| p[3] > 32) {
-        assert!(near([p[0], p[1], p[2], 0], [0, 128, 255, 0], 2));
+    // (Compared premultiplied: storage is premultiplied 8-bit, so straight
+    // color carries rounding error proportional to 1/alpha.)
+    for p in pm.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 0) {
+        let pre = |c: u8, k: u32| ((c as u32 * p[3] as u32 + 127) / 255).abs_diff(k * p[3] as u32 / 255);
+        assert!(pre(p[0], 0) <= 1 && pre(p[1], 128) <= 1 && pre(p[2], 255) <= 1, "{p:?}");
     }
     // Center of the circle is empty.
     assert_eq!(px(&pm, 20, 30)[3], 0);
