@@ -699,3 +699,68 @@ fn pattern_opacity_and_fallback() {
     // A pattern with a zero-size tile disables rendering (no fallback, per spec).
     assert_eq!(px(&pm, 1, 0)[3], 0);
 }
+
+#[test]
+fn markers_start_mid_end_and_orient() {
+    // Markers are 2x2 squares centred on the vertex (refX/refY = 1),
+    // markerUnits=userSpaceOnUse so stroke width does not scale them.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="30">
+              <marker id="s" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="red"/></marker>
+              <marker id="m" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="lime"/></marker>
+              <marker id="e" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="blue"/></marker>
+              <polyline points="5,5 15,5 15,15" fill="none" stroke="none" marker-start="url(#s)" marker-mid="url(#m)" marker-end="url(#e)"/>
+            </svg>"##
+        ),
+        30,
+        30,
+    );
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 15), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+}
+
+#[test]
+fn marker_auto_orientation_and_stroke_width_units() {
+    // An "arrow" 4 long, 2 wide, starting at the vertex and pointing along the path.
+    let marker = r##"<marker id="a" orient="auto" markerWidth="4" markerHeight="2" refX="0" refY="1"><rect width="4" height="2" fill="red"/></marker>"##;
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="30">{marker}
+              <line x1="2" y1="2" x2="10" y2="2" stroke="none" marker-end="url(#a)"/>
+              <line x1="20" y1="2" x2="20" y2="10" stroke="none" marker-end="url(#a)"/>
+              <line x1="2" y1="20" x2="10" y2="20" stroke="black" stroke-width="2" stroke-opacity="0" marker-end="url(#a)"/>
+            </svg>"##
+        ),
+        30,
+        30,
+    );
+    // Horizontal: arrow extends right of (10,2).
+    assert_eq!(px(&pm, 12, 2)[3], 255);
+    assert_eq!(px(&pm, 8, 2)[3], 0);
+    // Vertical: arrow extends below (20,10).
+    assert_eq!(px(&pm, 20, 12)[3], 255);
+    assert_eq!(px(&pm, 22, 12)[3], 0);
+    // markerUnits=strokeWidth (default) with stroke-width 2: arrow is 8 long.
+    assert_eq!(px(&pm, 17, 20)[3], 255);
+    assert_eq!(px(&pm, 19, 20)[3], 0);
+}
+
+#[test]
+fn marker_auto_start_reverse_and_closed_path() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+              <marker id="a" orient="auto-start-reverse" markerUnits="userSpaceOnUse" markerWidth="4" markerHeight="2" refY="1"><rect width="4" height="2" fill="red"/></marker>
+              <line x1="10" y1="5" x2="20" y2="5" stroke="none" marker-start="url(#a)" marker-end="url(#a)"/>
+            </svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 8, 5)[3], 255, "start marker reversed to point left");
+    assert_eq!(px(&pm, 12, 5)[3], 0);
+    assert_eq!(px(&pm, 22, 5)[3], 255);
+}

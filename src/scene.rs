@@ -244,6 +244,126 @@ pub struct RadialGradient {
     pub opacity: f32,
 }
 
+/// Maximum nesting of markers (a marker whose content has markers …).
+const MAX_MARKER_NESTING: usize = 4;
+
+/// A path vertex where a marker may be placed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarkerVertex {
+    point: Point,
+    /// Orientation for `orient="auto"`, in degrees.
+    angle: f32,
+}
+
+fn direction_angle(d: Point) -> f32 {
+    d.y.atan2(d.x).to_degrees()
+}
+
+/// Bisector angle of incoming and outgoing directions (SVG marker orient).
+fn bisect(d_in: Option<Point>, d_out: Option<Point>) -> f32 {
+    match (d_in.and_then(Point::normalize), d_out.and_then(Point::normalize)) {
+        (Some(a), Some(b)) => match (a + b).normalize() {
+            Some(m) => direction_angle(m),
+            None => direction_angle(a),
+        },
+        (Some(a), None) | (None, Some(a)) => direction_angle(a),
+        (None, None) => 0.0,
+    }
+}
+
+/// Start and end tangents of a segment from `p0` (falling back through
+/// control points for degenerate curves).
+fn tangents(p0: Point, seg: &crate::path::PathSegment) -> (Point, Point, Point) {
+    use crate::path::PathSegment as S;
+    let pick = |cands: &[Point]| cands.iter().copied().find(|d| d.length() > 1e-9).unwrap_or_default();
+    match *seg {
+        S::MoveTo(p) | S::LineTo(p) => (p, p - p0, p - p0),
+        S::QuadTo(c, p) => (p, pick(&[c - p0, p - p0]), pick(&[p - c, p - p0])),
+        S::CubicTo(c1, c2, p) => (p, pick(&[c1 - p0, c2 - p0, p - p0]), pick(&[p - c2, p - c1, p - p0])),
+        S::Close => (p0, Point::default(), Point::default()),
+    }
+}
+
+/// Marker vertices of a path, in order (first = start, last = end).
+///
+/// Every segment end is a vertex; its `auto` orientation bisects the
+/// incoming and outgoing tangents. A closed subpath's start vertex uses the
+/// closing segment as its incoming direction.
+fn marker_vertices(path: &Path) -> Vec<MarkerVertex> {
+    use crate::path::PathSegment as S;
+    let mut out: Vec<MarkerVertex> = Vec::new();
+    let (mut cur, mut start) = (Point::default(), Point::default());
+    let mut first_index = 0usize;
+    let mut first_out: Option<Point> = None;
+    let mut last_in: Option<Point> = None;
+    let add_segment = |out: &mut Vec<MarkerVertex>,
+                       end: Point,
+                       t0: Point,
+                       t1: Point,
+                       last_in: &mut Option<Point>,
+                       first_out: &mut Option<Point>| {
+        if let Some(last) = out.last_mut() {
+            last.angle = bisect(*last_in, Some(t0));
+        }
+        first_out.get_or_insert(t0);
+        out.push(MarkerVertex {
+            point: end,
+            angle: direction_angle(t1),
+        });
+        *last_in = Some(t1);
+    };
+    for seg in path.segments() {
+        match *seg {
+            S::MoveTo(p) => {
+                out.push(MarkerVertex { point: p, angle: 0.0 });
+                first_index = out.len() - 1;
+                first_out = None;
+                last_in = None;
+                cur = p;
+                start = p;
+            }
+            S::Close => {
+                let d = start - cur;
+                if d.length() > 1e-9 {
+                    add_segment(&mut out, start, d, d, &mut last_in, &mut first_out);
+                }
+                let angle = bisect(last_in, first_out);
+                if let Some(last) = out.last_mut() {
+                    last.angle = angle;
+                }
+                if let Some(first) = out.get_mut(first_index) {
+                    first.angle = angle;
+                }
+                cur = start;
+                last_in = None;
+            }
+            _ => {
+                let (end, t0, t1) = tangents(cur, seg);
+                add_segment(&mut out, end, t0, t1, &mut last_in, &mut first_out);
+                cur = end;
+            }
+        }
+    }
+    out
+}
+
+/// Parses a CSS angle (`45`, `45deg`, `0.5turn`, `1rad`, `50grad`) into degrees.
+fn parse_angle(s: &str) -> Option<f32> {
+    let s = s.trim();
+    let (num, factor) = if let Some(v) = s.strip_suffix("deg") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix("grad") {
+        (v, 0.9)
+    } else if let Some(v) = s.strip_suffix("rad") {
+        (v, 180.0 / std::f32::consts::PI)
+    } else if let Some(v) = s.strip_suffix("turn") {
+        (v, 360.0)
+    } else {
+        (s, 1.0)
+    };
+    parse_single_number(num).map(|n| n * factor).filter(|v| v.is_finite())
+}
+
 /// Maximum nesting of patterns (a pattern whose content uses a pattern …).
 const MAX_PATTERN_NESTING: usize = 4;
 
@@ -335,6 +455,8 @@ struct Style {
     font_weight: u16,
     italic: bool,
     anchor: Anchor,
+    /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
+    markers: [Option<Arc<str>>; 3],
 }
 
 impl Style {
@@ -359,6 +481,7 @@ impl Style {
             font_weight: 400,
             italic: false,
             anchor: Anchor::Start,
+            markers: [None, None, None],
         }
     }
 }
@@ -411,6 +534,7 @@ struct Builder<'d, 'o> {
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
     mask_stack: Vec<NodeId>,
+    marker_stack: Vec<NodeId>,
     pattern_stack: Vec<NodeId>,
     /// Depth of the element most recently entered (used to bound recursion
     /// for content rendered from paint servers).
@@ -444,6 +568,7 @@ pub(crate) fn build_scene(
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
         mask_stack: Vec::new(),
+        marker_stack: Vec::new(),
         pattern_stack: Vec::new(),
         cur_depth: 0,
         pattern_cache: HashMap::new(),
@@ -666,6 +791,16 @@ impl Builder<'_, '_> {
             Some("end") => s.anchor = Anchor::End,
             _ => {}
         }
+        let marker_value = |v: &str| -> Option<Arc<str>> { parse_url(v).map(|(target, _)| Arc::from(target)) };
+        if let Some(v) = p("marker") {
+            let m = marker_value(v);
+            s.markers = [m.clone(), m.clone(), m];
+        }
+        for (i, name) in ["marker-start", "marker-mid", "marker-end"].into_iter().enumerate() {
+            if let Some(v) = p(name) {
+                s.markers[i] = marker_value(v);
+            }
+        }
         s
     }
 
@@ -716,6 +851,9 @@ impl Builder<'_, '_> {
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
                     self.emit_path(&path, &style, local, vp, paint_opacity);
+                    if matches!(name, "path" | "line" | "polyline" | "polygon") && style.visible {
+                        self.render_markers(&path, &style, local, vp, depth);
+                    }
                 }
             }
         }
@@ -1342,6 +1480,126 @@ impl Builder<'_, '_> {
             .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
         self.clip_stack.pop();
         ClipPath { shapes, clip: nested }
+    }
+
+    /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.
+    fn render_markers(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, depth: usize) {
+        if style.markers.iter().all(Option::is_none) {
+            return;
+        }
+        let vertices = marker_vertices(path);
+        let n = vertices.len();
+        for (i, v) in vertices.iter().enumerate() {
+            let slot = if i == 0 {
+                0
+            } else if i + 1 == n {
+                2
+            } else {
+                1
+            };
+            let Some(target) = style.markers[slot].as_deref() else {
+                continue;
+            };
+            let Some(marker) = self
+                .doc
+                .resolve_fragment(target)
+                .filter(|&m| self.doc.name(m) == "marker")
+            else {
+                continue;
+            };
+            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, t, vp, depth) {
+                return; // budget exhausted or recursion
+            }
+        }
+    }
+
+    /// Draws one marker instance. Returns `false` when drawing must stop.
+    #[expect(clippy::too_many_arguments, reason = "plain geometric inputs")]
+    fn draw_marker(
+        &mut self,
+        marker: NodeId,
+        v: &MarkerVertex,
+        is_start: bool,
+        stroke_width: f32,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    ) -> bool {
+        if self.marker_stack.contains(&marker) || self.marker_stack.len() >= MAX_MARKER_NESTING || !self.spend() {
+            return false;
+        }
+        let doc = self.doc;
+        if doc.prop(marker, "display") == Some("none") {
+            return true;
+        }
+        let num = |name: &str, default: f32| {
+            doc.attr(marker, name)
+                .and_then(Length::parse)
+                .map_or(default, |l| l.resolve(16.0, 1.0))
+        };
+        let (mw, mh) = (num("markerWidth", 3.0), num("markerHeight", 3.0));
+        if !(mw > 0.0 && mh > 0.0) {
+            return true;
+        }
+        let scale = if doc.attr(marker, "markerUnits").map(str::trim) == Some("userSpaceOnUse") {
+            1.0
+        } else {
+            stroke_width
+        };
+        let angle = match doc.attr(marker, "orient").map(str::trim) {
+            Some("auto") => v.angle,
+            Some("auto-start-reverse") if is_start => v.angle + 180.0,
+            Some("auto-start-reverse") => v.angle,
+            Some(a) => parse_angle(a).unwrap_or(0.0),
+            None => 0.0,
+        };
+        let vb = doc.attr(marker, "viewBox").and_then(ViewBox::parse);
+        let content = match vb {
+            Some(vb) => {
+                let ar = doc
+                    .attr(marker, "preserveAspectRatio")
+                    .map(AspectRatio::parse)
+                    .unwrap_or_default();
+                view_box_transform(&vb, ar, mw, mh)
+            }
+            None => Transform::IDENTITY,
+        };
+        let r = content.apply(Point::new(num("refX", 0.0), num("refY", 0.0)));
+        let viewport = t
+            * Transform::translate(v.point.x, v.point.y)
+            * Transform::rotate(angle)
+            * Transform::scale(scale, scale)
+            * Transform::translate(-r.x, -r.y);
+        let clip = !matches!(doc.attr(marker, "overflow").map(str::trim), Some("visible" | "auto"));
+        if clip {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: 1.0,
+                clip: Some(ClipPath {
+                    shapes: vec![ClipShape {
+                        path: Arc::new(Path::rect(0.0, 0.0, mw, mh, 0.0, 0.0)),
+                        transform: viewport,
+                        rule: FillRule::NonZero,
+                    }],
+                    clip: None,
+                }),
+                mask: None,
+            }));
+        }
+        self.marker_stack.push(marker);
+        let mstyle = self.cascade(&Style::initial(self.current_color), marker, vp);
+        let inner = viewport * content;
+        let mvp = vb.map_or(Viewport { w: mw, h: mh }, |vb| Viewport {
+            w: vb.width,
+            h: vb.height,
+        });
+        for child in doc.element_children(marker) {
+            self.render_node(child, &mstyle, inner, mvp, depth + 1);
+        }
+        self.marker_stack.pop();
+        if clip {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+        true
     }
 
     /// Resolves a `<mask>` for the element `referencing` (whose user space

@@ -86,6 +86,8 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` |
 | Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
 | Output size | `raster::MAX_PIXELS` |
+| Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` |
+| Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |
 | Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |
 
 A new feature that iterates over input **must** hook into one of these, or

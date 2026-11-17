@@ -356,6 +356,25 @@ fn pattern_chains_tiny_tiles_and_floods_are_bounded() {
 }
 
 #[test]
+fn cyclic_markers_are_rejected_and_marker_floods_bounded() {
+    let svg = r##"<svg><marker id="m"><path d="M0 0L1 1" marker-end="url(#m)"/></marker><path d="M0 0L1 1" marker-end="url(#m)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+
+    // A marker with 200 shapes on a polyline with 50k vertices.
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><marker id="m" markerWidth="10" markerHeight="10">"#);
+    for i in 0..200 {
+        let _ = write!(s, r#"<circle cx="{}" cy="{}" r="1"/>"#, i % 10, i / 20);
+    }
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    for i in 0..50_000 {
+        let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(256, 256, Color::BLACK));
+}
+
+#[test]
 fn scene_command_budget_caps_amplification() {
     let mut s = String::from(r#"<svg viewBox="0 0 10 10"><defs><rect id="r" width="1" height="1"/></defs>"#);
     s.push_str(&r##"<use href="#r"/>"##.repeat(1000));

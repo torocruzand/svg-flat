@@ -643,7 +643,14 @@ impl SvgDocument {
                 }
             }
             // clip-path and mask references expand content and may form cycles.
-            for prop in ["clip-path", "mask"] {
+            for prop in [
+                "clip-path",
+                "mask",
+                "marker",
+                "marker-start",
+                "marker-mid",
+                "marker-end",
+            ] {
                 if let Some(v) = self.prop(id, prop)
                     && let Some((target, _)) = parse_url(v)
                     && let Some(t) = self.check_ref(target)?

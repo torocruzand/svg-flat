@@ -44,7 +44,7 @@ for cmd in &scene.commands {
 
 | Area | Support |
 |---|---|
-| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `text`/`tspan` (through a plug-in glyph outliner), `style` |
+| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch`, `mask`, `pattern`, `marker`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `text`/`tspan` (through a plug-in glyph outliner), `style` |
 | Path data | All SVG 1.1 / 2.0 commands, absolute and relative: `M L H V C S Q T A Z`. Arcs become cubic Béziers. Compact number and flag syntax works. Malformed data renders up to the error, as the spec requires (`Path::parse` is the strict version). |
 | Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
@@ -55,7 +55,7 @@ for cmd in &scene.commands {
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Compositing | Isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** filters, markers, `<image>`,
+**Not supported (yet):** filters, `<image>`,
 `textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
 lists (only the first value is used).
 

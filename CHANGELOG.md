@@ -18,6 +18,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   content and tiles are cached; pattern cycles are rejected and nesting is
   capped.
 
+- Markers: `marker-start`, `marker-mid`, `marker-end` and the `marker`
+  shorthand on paths, lines, polylines and polygons, with `orient`
+  (`auto`, `auto-start-reverse`, angles), `markerUnits`, `refX`/`refY`,
+  `markerWidth`/`markerHeight`, `viewBox` and overflow clipping. Marker
+  cycles are rejected and nesting is capped.
+
+### Security (phase 3)
+- `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
+  commands, bounding amplification such as markers on every vertex.
+
 ### Changed (phase 3)
 - `Paint` and `SceneCommand` are `#[non_exhaustive]`.
 
