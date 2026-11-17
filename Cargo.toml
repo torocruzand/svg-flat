@@ -1,8 +1,8 @@
 [package]
 name = "svg4rust"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.75"
+edition = "2024"
+rust-version = "1.100"
 description = "Zero-dependency, 100% safe Rust SVG parser, vector scene emitter and anti-aliased software rasterizer."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/torocruzand/svg4rust"
@@ -20,3 +20,31 @@ exclude = [".github/"]
 
 [profile.test]
 opt-level = 2
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+unused_qualifications = "warn"
+trivial_casts = "warn"
+
+[lints.clippy]
+# Robustness: library code must never panic on input.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+# Hygiene.
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "warn"
+mem_forget = "deny"
+large_stack_arrays = "warn"
+large_types_passed_by_value = "warn"
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+semicolon_if_nothing_returned = "warn"
+manual_let_else = "warn"
