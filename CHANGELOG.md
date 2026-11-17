@@ -46,6 +46,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RenderOptions::languages`, default `["en"]`) and `requiredExtensions`
   on any element, and `<switch>` renders its first passing child.
 
+- Text layout: per-glyph `x`/`y`/`dx`/`dy`/`rotate` lists,
+  `letter-spacing`, `word-spacing`, `xml:space="preserve"` and
+  `<textPath>` (`href` or `path`, `startOffset`, `text-anchor`). Plain runs
+  are still shaped whole (kerning kept); adjusted characters are shaped
+  individually. Layout is capped at 1M characters per `<text>`.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.

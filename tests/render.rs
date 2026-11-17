@@ -959,3 +959,71 @@ fn switch_and_conditional_processing() {
     let pm = doc.render_rgba_with_options(3, 1, Color::BLACK, &fr).unwrap();
     assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "fr-CA matches 'fr'");
 }
+
+/// Glyph boxes 5 wide (advance 5) for every character, 10 tall.
+fn box_opts() -> RenderOptions<'static> {
+    RenderOptions {
+        glyph_outliner: Some(&BoxOutliner),
+        ..RenderOptions::default()
+    }
+}
+
+#[test]
+fn text_per_glyph_lists_and_spacing() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="40">
+          <text x="10 30 50" y="15" font-size="10" fill="red">abcd</text>
+          <text x="10" y="35" dx="0 5" font-size="10" letter-spacing="2" fill="blue">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &box_opts())
+        .unwrap();
+    // a at 10, b at 30, c at 50, d follows c at 55.
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 31, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 51, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 56, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 21, 10)[3], 0);
+    // a at 10; b at 10 + 5 (advance) + 2 (letter-spacing) + 5 (dx) = 22.
+    assert_eq!(px(&pm, 11, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 16, 30)[3], 0);
+    assert_eq!(px(&pm, 23, 30), [0, 0, 255, 255]);
+}
+
+#[test]
+fn text_rotate_and_text_path() {
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} width="60" height="60">
+          <path id="down" d="M 40 0 V 60"/>
+          <text font-size="10" fill="lime"><textPath href="#down" startOffset="20">a</textPath></text>
+          <text x="10" y="50" rotate="90" font-size="10" fill="red">a</text>
+        </svg>"##
+    ))
+    .unwrap();
+    let pm = doc.render_rgba_with_options(60, 60, Color::BLACK, &box_opts()).unwrap();
+    // Along a downward path glyphs turn 90° clockwise: the 10-tall box
+    // (which sits above the baseline) now extends to the right of x=40,
+    // centred on arc length 20 + 2.5.
+    assert_eq!(px(&pm, 45, 22), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 35, 22)[3], 0);
+    // rotate=90 turns the box clockwise around the pen at (10, 50): it
+    // ends up right of the pen and just below the baseline.
+    assert_eq!(px(&pm, 15, 52), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 12, 45)[3], 0);
+}
+
+#[test]
+fn text_preserve_whitespace() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="20"><text x="0" y="15" font-size="10" xml:space="preserve">  a</text></svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 20, Color::BLACK, &box_opts())
+        .unwrap();
+    // Two preserved spaces (5 each) before "a".
+    assert_eq!(px(&pm, 2, 10)[3], 0);
+    assert_eq!(px(&pm, 11, 10)[3], 255);
+}

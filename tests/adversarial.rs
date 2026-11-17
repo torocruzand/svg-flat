@@ -434,3 +434,35 @@ fn backtracking_selectors_are_budgeted() {
     let r = timed(|| SvgDocument::parse(&s));
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
 }
+
+struct TinyOutliner;
+
+impl svg4rust::GlyphOutliner for TinyOutliner {
+    fn outline(&self, req: &svg4rust::TextRequest<'_>) -> Option<svg4rust::TextOutline> {
+        let n = req.text.chars().count() as f32;
+        Some(svg4rust::TextOutline {
+            path: svg4rust::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
+            advance: n,
+        })
+    }
+}
+
+#[test]
+fn per_glyph_text_floods_are_bounded() {
+    let n = 100_000;
+    let dx = vec!["0.01"; n].join(" ");
+    let s = format!(
+        r##"<svg viewBox="0 0 100 100"><path id="p" d="M0 0{}"/>
+            <text x="0" y="50" dx="{dx}" rotate="1 2 3">{}</text>
+            <text><textPath href="#p">{}</textPath></text></svg>"##,
+        " l0.002 0.002".repeat(50_000),
+        "x".repeat(n),
+        "y".repeat(n)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions {
+        glyph_outliner: Some(&TinyOutliner),
+        ..RenderOptions::default()
+    };
+    timed(|| doc.render_rgba_with_options(128, 128, Color::BLACK, &opts).unwrap());
+}

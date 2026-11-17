@@ -506,6 +506,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "font-style",
     "font-weight",
     "isolation",
+    "letter-spacing",
     "marker",
     "marker-end",
     "marker-mid",
@@ -531,6 +532,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "transform-origin",
     "vector-effect",
     "visibility",
+    "word-spacing",
 ];
 
 /// All 148 CSS / SVG named colors, sorted by name.
