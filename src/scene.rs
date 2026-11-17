@@ -420,6 +420,8 @@ struct Builder<'d, 'o> {
     current_color: Color,
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
+    /// Remaining fill/stroke commands that may be emitted.
+    draw_budget: usize,
     max_depth: usize,
     /// Parsed geometry of `path` / `polyline` / `polygon` elements, shared
     /// across `<use>` instances.
@@ -447,6 +449,7 @@ pub(crate) fn build_scene(
         pattern_cache: HashMap::new(),
         current_color,
         budget: Cell::new(doc.max_expanded()),
+        draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
         path_cache: RefCell::new(HashMap::new()),
         stop_cache: RefCell::new(HashMap::new()),
@@ -667,7 +670,7 @@ impl Builder<'_, '_> {
     }
 
     fn render_node(&mut self, id: NodeId, parent: &Style, t: Transform, vp: Viewport, depth: usize) {
-        if depth > self.max_depth || !self.spend() {
+        if depth > self.max_depth || self.draw_budget == 0 || !self.spend() {
             return;
         }
         self.cur_depth = depth;
@@ -900,6 +903,10 @@ impl Builder<'_, '_> {
         if style.fill != SpecPaint::None
             && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp)
         {
+            if self.draw_budget == 0 {
+                return;
+            }
+            self.draw_budget -= 1;
             self.commands.push(SceneCommand::Fill(FillCommand {
                 path: Arc::clone(path),
                 transform: t,
@@ -912,6 +919,10 @@ impl Builder<'_, '_> {
             && let Some(paint) =
                 self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
         {
+            if self.draw_budget == 0 {
+                return;
+            }
+            self.draw_budget -= 1;
             self.commands.push(SceneCommand::Stroke(StrokeCommand {
                 path: Arc::clone(path),
                 transform: t,

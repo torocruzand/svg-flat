@@ -354,3 +354,25 @@ fn pattern_chains_tiny_tiles_and_floods_are_bounded() {
     let doc = SvgDocument::parse(&s).unwrap();
     timed(|| doc.render_rgba(512, 512, Color::BLACK));
 }
+
+#[test]
+fn scene_command_budget_caps_amplification() {
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10"><defs><rect id="r" width="1" height="1"/></defs>"#);
+    s.push_str(&r##"<use href="#r"/>"##.repeat(1000));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_scene_commands: 100,
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let scene = doc.flatten_with_options(10, 10, Color::BLACK, &opts);
+    let draws = scene
+        .commands
+        .iter()
+        .filter(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
+        .count();
+    assert_eq!(draws, 100);
+}

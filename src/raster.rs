@@ -153,6 +153,10 @@ pub struct RenderLimits {
     /// (the base canvas included). Layers beyond the budget are approximated
     /// by applying their opacity and clip to each child draw directly.
     pub max_layer_bytes: usize,
+    /// Maximum number of fill and stroke commands the scene builder emits.
+    /// Bounds amplification (markers on every vertex, `<use>` fan-out); the
+    /// rest of the document is dropped once it is reached.
+    pub max_scene_commands: usize,
 }
 
 impl Default for RenderLimits {
@@ -161,6 +165,7 @@ impl Default for RenderLimits {
             max_path_edges: 4_000_000,
             max_layer_depth: 64,
             max_layer_bytes: 1 << 30,
+            max_scene_commands: 1_000_000,
         }
     }
 }
