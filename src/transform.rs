@@ -1,0 +1,388 @@
+//! 2D affine transforms and the SVG `transform` attribute parser.
+
+use crate::geometry::{Point, Rect};
+use crate::lexer::Lexer;
+use core::ops::Mul;
+
+/// A 2D affine transform.
+///
+/// Maps a point `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`, i.e. the SVG
+/// `matrix(a b c d e f)` convention.
+///
+/// Multiplication composes like matrices: `(A * B).apply(p) == A.apply(B.apply(p))`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    /// Horizontal scale / x-axis x component.
+    pub a: f32,
+    /// x-axis y component.
+    pub b: f32,
+    /// y-axis x component.
+    pub c: f32,
+    /// Vertical scale / y-axis y component.
+    pub d: f32,
+    /// Horizontal translation.
+    pub e: f32,
+    /// Vertical translation.
+    pub f: f32,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    /// The identity transform.
+    pub const IDENTITY: Transform = Transform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    /// Creates a transform from its six matrix components.
+    pub const fn new(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
+        Transform { a, b, c, d, e, f }
+    }
+
+    /// A translation.
+    pub const fn translate(tx: f32, ty: f32) -> Self {
+        Transform::new(1.0, 0.0, 0.0, 1.0, tx, ty)
+    }
+
+    /// A (possibly non-uniform) scale.
+    pub const fn scale(sx: f32, sy: f32) -> Self {
+        Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
+    }
+
+    /// A rotation by `degrees` (clockwise in the y-down SVG coordinate system).
+    pub fn rotate(degrees: f32) -> Self {
+        let r = (degrees as f64).to_radians();
+        let (s, c) = r.sin_cos();
+        Transform::new(c as f32, s as f32, -s as f32, c as f32, 0.0, 0.0)
+    }
+
+    /// A rotation by `degrees` around the point `(cx, cy)`.
+    pub fn rotate_around(degrees: f32, cx: f32, cy: f32) -> Self {
+        Transform::translate(cx, cy) * Transform::rotate(degrees) * Transform::translate(-cx, -cy)
+    }
+
+    /// A horizontal skew by `degrees`.
+    pub fn skew_x(degrees: f32) -> Self {
+        let t = (degrees as f64).to_radians().tan() as f32;
+        Transform::new(1.0, 0.0, t, 1.0, 0.0, 0.0)
+    }
+
+    /// A vertical skew by `degrees`.
+    pub fn skew_y(degrees: f32) -> Self {
+        let t = (degrees as f64).to_radians().tan() as f32;
+        Transform::new(1.0, t, 0.0, 1.0, 0.0, 0.0)
+    }
+
+    /// Maps the unit square onto `rect` (used for `objectBoundingBox` units).
+    pub fn from_bbox(rect: Rect) -> Self {
+        Transform::new(rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0)
+    }
+
+    /// Applies the transform to a point.
+    #[inline]
+    pub fn apply(&self, p: Point) -> Point {
+        Point::new(
+            self.a * p.x + self.c * p.y + self.e,
+            self.b * p.x + self.d * p.y + self.f,
+        )
+    }
+
+    /// Applies only the linear part (no translation) to a vector.
+    #[inline]
+    pub fn apply_vector(&self, v: Point) -> Point {
+        Point::new(self.a * v.x + self.c * v.y, self.b * v.x + self.d * v.y)
+    }
+
+    /// The determinant of the linear part.
+    pub fn determinant(&self) -> f32 {
+        self.a * self.d - self.b * self.c
+    }
+
+    /// Returns `true` if this is (numerically) the identity.
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// Returns `true` if all components are finite and the transform is invertible.
+    pub fn is_valid(&self) -> bool {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+            .iter()
+            .all(|v| v.is_finite())
+            && self.determinant().abs() > f32::EPSILON * 1e-6
+    }
+
+    /// The inverse transform, or `None` if the transform is singular.
+    pub fn invert(&self) -> Option<Transform> {
+        let det = self.a as f64 * self.d as f64 - self.b as f64 * self.c as f64;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let (a, b, c, d, e, f) = (
+            self.a as f64,
+            self.b as f64,
+            self.c as f64,
+            self.d as f64,
+            self.e as f64,
+            self.f as f64,
+        );
+        let t = Transform::new(
+            (d * inv) as f32,
+            (-b * inv) as f32,
+            (-c * inv) as f32,
+            (a * inv) as f32,
+            ((c * f - d * e) * inv) as f32,
+            ((b * e - a * f) * inv) as f32,
+        );
+        if [t.a, t.b, t.c, t.d, t.e, t.f].iter().all(|v| v.is_finite()) {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    /// An upper bound of how much the transform scales lengths
+    /// (the largest axis scale). Used to convert device-space flattening
+    /// tolerances into user space.
+    pub fn max_scale(&self) -> f32 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        sx.max(sy)
+    }
+
+    /// Parses an SVG `transform` attribute value. Returns `None` if the
+    /// value is malformed (per SVG, a malformed attribute is ignored).
+    pub fn parse(s: &str) -> Option<Transform> {
+        let mut lex = Lexer::new(s);
+        let mut result = Transform::IDENTITY;
+        loop {
+            lex.skip_ws_comma();
+            if lex.at_end() {
+                break;
+            }
+            let name = lex.ident();
+            if name.is_empty() {
+                return None;
+            }
+            lex.skip_ws();
+            if lex.peek() != Some(b'(') {
+                return None;
+            }
+            lex.bump();
+            let mut args = [0f32; 6];
+            let mut n = 0;
+            lex.skip_ws();
+            while lex.peek() != Some(b')') {
+                let v = lex.number()?;
+                if n >= 6 {
+                    return None;
+                }
+                args[n] = v;
+                n += 1;
+                lex.skip_ws_comma();
+            }
+            lex.bump();
+            let t = match (name, n) {
+                ("matrix", 6) => Transform::new(args[0], args[1], args[2], args[3], args[4], args[5]),
+                ("translate", 1) => Transform::translate(args[0], 0.0),
+                ("translate", 2) => Transform::translate(args[0], args[1]),
+                ("scale", 1) => Transform::scale(args[0], args[0]),
+                ("scale", 2) => Transform::scale(args[0], args[1]),
+                ("rotate", 1) => Transform::rotate(args[0]),
+                ("rotate", 3) => Transform::rotate_around(args[0], args[1], args[2]),
+                ("skewX", 1) => Transform::skew_x(args[0]),
+                ("skewY", 1) => Transform::skew_y(args[0]),
+                _ => return None,
+            };
+            result = result * t;
+        }
+        Some(result)
+    }
+}
+
+impl Mul for Transform {
+    type Output = Transform;
+
+    fn mul(self, r: Transform) -> Transform {
+        Transform {
+            a: self.a * r.a + self.c * r.b,
+            b: self.b * r.a + self.d * r.b,
+            c: self.a * r.c + self.c * r.d,
+            d: self.b * r.c + self.d * r.d,
+            e: self.a * r.e + self.c * r.f + self.e,
+            f: self.b * r.e + self.d * r.f + self.f,
+        }
+    }
+}
+
+/// An SVG `viewBox`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewBox {
+    /// Minimum x.
+    pub x: f32,
+    /// Minimum y.
+    pub y: f32,
+    /// Width (> 0).
+    pub width: f32,
+    /// Height (> 0).
+    pub height: f32,
+}
+
+impl ViewBox {
+    /// Parses `min-x min-y width height`; width and height must be positive.
+    pub fn parse(s: &str) -> Option<ViewBox> {
+        let v = crate::lexer::parse_number_list(s);
+        if v.len() != 4 || v[2] <= 0.0 || v[3] <= 0.0 {
+            return None;
+        }
+        Some(ViewBox {
+            x: v[0],
+            y: v[1],
+            width: v[2],
+            height: v[3],
+        })
+    }
+}
+
+/// Alignment part of `preserveAspectRatio`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[allow(missing_docs)]
+pub enum Align {
+    /// Non-uniform scaling to fill the viewport.
+    None,
+    XMinYMin,
+    XMidYMin,
+    XMaxYMin,
+    XMinYMid,
+    #[default]
+    XMidYMid,
+    XMaxYMid,
+    XMinYMax,
+    XMidYMax,
+    XMaxYMax,
+}
+
+/// A parsed `preserveAspectRatio` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct AspectRatio {
+    /// Alignment.
+    pub align: Align,
+    /// `slice` (cover) instead of `meet` (contain).
+    pub slice: bool,
+}
+
+impl AspectRatio {
+    /// Parses a `preserveAspectRatio` value; malformed input yields the default (`xMidYMid meet`).
+    pub fn parse(s: &str) -> AspectRatio {
+        let mut it = s.split_ascii_whitespace();
+        let mut first = it.next();
+        if first == Some("defer") {
+            first = it.next();
+        }
+        let align = match first {
+            Some("none") => Align::None,
+            Some("xMinYMin") => Align::XMinYMin,
+            Some("xMidYMin") => Align::XMidYMin,
+            Some("xMaxYMin") => Align::XMaxYMin,
+            Some("xMinYMid") => Align::XMinYMid,
+            Some("xMidYMid") => Align::XMidYMid,
+            Some("xMaxYMid") => Align::XMaxYMid,
+            Some("xMinYMax") => Align::XMinYMax,
+            Some("xMidYMax") => Align::XMidYMax,
+            Some("xMaxYMax") => Align::XMaxYMax,
+            _ => return AspectRatio::default(),
+        };
+        let slice = it.next() == Some("slice");
+        AspectRatio { align, slice }
+    }
+}
+
+/// Computes the transform mapping `vb` into a `width` × `height` viewport.
+pub fn view_box_transform(vb: &ViewBox, ar: AspectRatio, width: f32, height: f32) -> Transform {
+    let sx = width / vb.width;
+    let sy = height / vb.height;
+    if ar.align == Align::None {
+        return Transform::scale(sx, sy) * Transform::translate(-vb.x, -vb.y);
+    }
+    let s = if ar.slice { sx.max(sy) } else { sx.min(sy) };
+    let (fx, fy) = match ar.align {
+        Align::None | Align::XMinYMin => (0.0, 0.0),
+        Align::XMidYMin => (0.5, 0.0),
+        Align::XMaxYMin => (1.0, 0.0),
+        Align::XMinYMid => (0.0, 0.5),
+        Align::XMidYMid => (0.5, 0.5),
+        Align::XMaxYMid => (1.0, 0.5),
+        Align::XMinYMax => (0.0, 1.0),
+        Align::XMidYMax => (0.5, 1.0),
+        Align::XMaxYMax => (1.0, 1.0),
+    };
+    let tx = (width - vb.width * s) * fx;
+    let ty = (height - vb.height * s) * fy;
+    Transform::translate(tx, ty) * Transform::scale(s, s) * Transform::translate(-vb.x, -vb.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    #[test]
+    fn parse_and_apply() {
+        let t = Transform::parse("translate(10, 20) scale(2)").unwrap();
+        assert!(close(t.apply(Point::new(1.0, 1.0)), Point::new(12.0, 22.0)));
+        let r = Transform::parse("rotate(90)").unwrap();
+        assert!(close(r.apply(Point::new(1.0, 0.0)), Point::new(0.0, 1.0)));
+        let r = Transform::parse("rotate(180 5 5)").unwrap();
+        assert!(close(r.apply(Point::new(0.0, 0.0)), Point::new(10.0, 10.0)));
+        let m = Transform::parse("matrix(1,0,0,1,3,4)").unwrap();
+        assert!(close(m.apply(Point::new(0.0, 0.0)), Point::new(3.0, 4.0)));
+        let s = Transform::parse("skewX(45)").unwrap();
+        assert!(close(s.apply(Point::new(0.0, 1.0)), Point::new(1.0, 1.0)));
+        let s = Transform::parse("skewY(45)").unwrap();
+        assert!(close(s.apply(Point::new(1.0, 0.0)), Point::new(1.0, 1.0)));
+        assert_eq!(Transform::parse(""), Some(Transform::IDENTITY));
+    }
+
+    #[test]
+    fn malformed() {
+        assert!(Transform::parse("translate(1").is_none());
+        assert!(Transform::parse("bogus(1)").is_none());
+        assert!(Transform::parse("scale(1,2,3)").is_none());
+        assert!(Transform::parse("matrix(1 2 3 4 5 6 7)").is_none());
+    }
+
+    #[test]
+    fn view_box_mapping() {
+        let vb = ViewBox::parse("0 0 10 20").unwrap();
+        let t = view_box_transform(&vb, AspectRatio::default(), 100.0, 100.0);
+        // meet: scale 5, centered horizontally (25px margin).
+        assert!(close(t.apply(Point::new(0.0, 0.0)), Point::new(25.0, 0.0)));
+        assert!(close(t.apply(Point::new(10.0, 20.0)), Point::new(75.0, 100.0)));
+        let t = view_box_transform(&vb, AspectRatio::parse("xMinYMin slice"), 100.0, 100.0);
+        assert!(close(t.apply(Point::new(10.0, 20.0)), Point::new(100.0, 200.0)));
+        let t = view_box_transform(&vb, AspectRatio::parse("none"), 100.0, 100.0);
+        assert!(close(t.apply(Point::new(10.0, 20.0)), Point::new(100.0, 100.0)));
+        assert!(ViewBox::parse("0 0 -1 5").is_none());
+    }
+
+    #[test]
+    fn inverse() {
+        let t = Transform::parse("translate(3 4) rotate(30) scale(2 3) skewX(10)").unwrap();
+        let i = t.invert().unwrap();
+        let p = Point::new(7.0, -2.0);
+        assert!(close(i.apply(t.apply(p)), p));
+        assert!(Transform::scale(0.0, 1.0).invert().is_none());
+    }
+}

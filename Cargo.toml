@@ -1,0 +1,22 @@
+[package]
+name = "svg4rust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Zero-dependency, 100% safe Rust SVG parser, vector scene emitter and anti-aliased software rasterizer."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/torocruzand/svg4rust"
+documentation = "https://docs.rs/svg4rust"
+readme = "README.md"
+keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
+categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
+exclude = [".github/"]
+
+[dependencies]
+# Intentionally empty: svg4rust is built on `std` only.
+
+[dev-dependencies]
+# Intentionally empty as well.
+
+[profile.test]
+opt-level = 2

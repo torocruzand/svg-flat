@@ -1,0 +1,362 @@
+//! Basic geometry primitives and adaptive Bézier flattening.
+
+use core::ops::{Add, Mul, Neg, Sub};
+
+/// A 2D point or vector.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Point {
+    /// X coordinate.
+    pub x: f32,
+    /// Y coordinate.
+    pub y: f32,
+}
+
+impl Point {
+    /// Creates a new point.
+    #[inline]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Point { x, y }
+    }
+
+    /// Linear interpolation between `self` and `o`.
+    #[inline]
+    pub fn lerp(self, o: Point, t: f32) -> Point {
+        Point::new(self.x + (o.x - self.x) * t, self.y + (o.y - self.y) * t)
+    }
+
+    /// Dot product.
+    #[inline]
+    pub fn dot(self, o: Point) -> f32 {
+        self.x * o.x + self.y * o.y
+    }
+
+    /// 2D cross product (z component).
+    #[inline]
+    pub fn cross(self, o: Point) -> f32 {
+        self.x * o.y - self.y * o.x
+    }
+
+    /// Vector length.
+    #[inline]
+    pub fn length(self) -> f32 {
+        self.x.hypot(self.y)
+    }
+
+    /// Distance to another point.
+    #[inline]
+    pub fn distance(self, o: Point) -> f32 {
+        (o - self).length()
+    }
+
+    /// Unit vector in the same direction, or `None` for (near) zero vectors.
+    #[inline]
+    pub fn normalize(self) -> Option<Point> {
+        let l = self.length();
+        if l > 1e-12 && l.is_finite() {
+            Some(Point::new(self.x / l, self.y / l))
+        } else {
+            None
+        }
+    }
+
+    /// The vector rotated by +90° (`(-y, x)`).
+    #[inline]
+    pub fn perp(self) -> Point {
+        Point::new(-self.y, self.x)
+    }
+
+    /// Returns `true` if both coordinates are finite.
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+impl Add for Point {
+    type Output = Point;
+    #[inline]
+    fn add(self, o: Point) -> Point {
+        Point::new(self.x + o.x, self.y + o.y)
+    }
+}
+
+impl Sub for Point {
+    type Output = Point;
+    #[inline]
+    fn sub(self, o: Point) -> Point {
+        Point::new(self.x - o.x, self.y - o.y)
+    }
+}
+
+impl Mul<f32> for Point {
+    type Output = Point;
+    #[inline]
+    fn mul(self, s: f32) -> Point {
+        Point::new(self.x * s, self.y * s)
+    }
+}
+
+impl Neg for Point {
+    type Output = Point;
+    #[inline]
+    fn neg(self) -> Point {
+        Point::new(-self.x, -self.y)
+    }
+}
+
+/// An axis-aligned rectangle given by its min and max corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    /// Minimum x.
+    pub x0: f32,
+    /// Minimum y.
+    pub y0: f32,
+    /// Maximum x.
+    pub x1: f32,
+    /// Maximum y.
+    pub y1: f32,
+}
+
+impl Rect {
+    /// Creates a rectangle from origin and size.
+    pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Rect {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+        }
+    }
+
+    /// A degenerate rectangle containing a single point.
+    pub fn from_point(p: Point) -> Self {
+        Rect {
+            x0: p.x,
+            y0: p.y,
+            x1: p.x,
+            y1: p.y,
+        }
+    }
+
+    /// Width.
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    /// Height.
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    /// Grows the rectangle to include `p`.
+    pub fn include(&mut self, p: Point) {
+        self.x0 = self.x0.min(p.x);
+        self.y0 = self.y0.min(p.y);
+        self.x1 = self.x1.max(p.x);
+        self.y1 = self.y1.max(p.y);
+    }
+
+    /// The smallest rectangle containing both rectangles.
+    pub fn union(&self, o: &Rect) -> Rect {
+        Rect {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+
+    /// Bounding box of this rectangle after applying a transform.
+    pub fn transform(&self, t: &crate::Transform) -> Rect {
+        let pts = [
+            Point::new(self.x0, self.y0),
+            Point::new(self.x1, self.y0),
+            Point::new(self.x1, self.y1),
+            Point::new(self.x0, self.y1),
+        ];
+        let mut r = Rect::from_point(t.apply(pts[0]));
+        for p in &pts[1..] {
+            r.include(t.apply(*p));
+        }
+        r
+    }
+}
+
+/// A flattened sequence of points; `closed` marks an implicit segment from
+/// the last point back to the first.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Polyline {
+    /// Vertices.
+    pub points: Vec<Point>,
+    /// Whether the polyline is closed.
+    pub closed: bool,
+}
+
+/// Maximum subdivision depth for adaptive flattening (2^16 segments max).
+const MAX_DEPTH: u32 = 16;
+
+/// Flattens a cubic Bézier into line segments, pushing every point after
+/// `p0` (ending with `p3`) onto `out`.
+///
+/// Uses adaptive De Casteljau subdivision with a flatness criterion that
+/// bounds the distance between the curve and its chord by `tolerance`.
+pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
+    if !(p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite()) {
+        if p3.is_finite() {
+            out.push(p3);
+        }
+        return;
+    }
+    let tol = tolerance.max(1e-4);
+    // 16 * tol^2 threshold on the squared "deviation" (Willcocks' test).
+    let threshold = 16.0 * tol * tol;
+    subdivide_cubic(p0, p1, p2, p3, threshold, MAX_DEPTH, out);
+}
+
+fn subdivide_cubic(p0: Point, p1: Point, p2: Point, p3: Point, threshold: f32, depth: u32, out: &mut Vec<Point>) {
+    let ux = 3.0 * p1.x - 2.0 * p0.x - p3.x;
+    let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y;
+    let vx = 3.0 * p2.x - 2.0 * p3.x - p0.x;
+    let vy = 3.0 * p2.y - 2.0 * p3.y - p0.y;
+    let dev = (ux * ux).max(vx * vx) + (uy * uy).max(vy * vy);
+    if depth == 0 || dev <= threshold || !dev.is_finite() {
+        out.push(p3);
+        return;
+    }
+    let p01 = p0.lerp(p1, 0.5);
+    let p12 = p1.lerp(p2, 0.5);
+    let p23 = p2.lerp(p3, 0.5);
+    let p012 = p01.lerp(p12, 0.5);
+    let p123 = p12.lerp(p23, 0.5);
+    let mid = p012.lerp(p123, 0.5);
+    subdivide_cubic(p0, p01, p012, mid, threshold, depth - 1, out);
+    subdivide_cubic(mid, p123, p23, p3, threshold, depth - 1, out);
+}
+
+/// Flattens a quadratic Bézier (by exact degree elevation to a cubic).
+pub fn flatten_quad(p0: Point, p1: Point, p2: Point, tolerance: f32, out: &mut Vec<Point>) {
+    let (c1, c2) = quad_to_cubic(p0, p1, p2);
+    flatten_cubic(p0, c1, c2, p2, tolerance, out);
+}
+
+/// Returns the two cubic control points equivalent to a quadratic curve.
+#[inline]
+pub fn quad_to_cubic(p0: Point, p1: Point, p2: Point) -> (Point, Point) {
+    (p0 + (p1 - p0) * (2.0 / 3.0), p2 + (p1 - p2) * (2.0 / 3.0))
+}
+
+/// Evaluates a cubic Bézier at `t`.
+#[inline]
+pub fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
+    let mt = 1.0 - t;
+    p0 * (mt * mt * mt) + p1 * (3.0 * mt * mt * t) + p2 * (3.0 * mt * t * t) + p3 * (t * t * t)
+}
+
+/// Parameters in `(0, 1)` where the cubic has an axis-aligned extremum.
+pub fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
+    let mut ts = Vec::with_capacity(4);
+    for (a0, a1, a2, a3) in [(p0.x, p1.x, p2.x, p3.x), (p0.y, p1.y, p2.y, p3.y)] {
+        // Derivative / 3: a t^2 + b t + c
+        let a = -a0 + 3.0 * a1 - 3.0 * a2 + a3;
+        let b = 2.0 * (a0 - 2.0 * a1 + a2);
+        let c = a1 - a0;
+        if a.abs() < 1e-9 {
+            if b.abs() > 1e-9 {
+                ts.push(-c / b);
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 {
+                let sq = disc.sqrt();
+                ts.push((-b + sq) / (2.0 * a));
+                ts.push((-b - sq) / (2.0 * a));
+            }
+        }
+    }
+    ts.retain(|t| *t > 0.0 && *t < 1.0);
+    ts
+}
+
+/// Signed area of a closed polygon (positive for clockwise in y-down space).
+pub fn signed_area(points: &[Point]) -> f32 {
+    let n = points.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut a = 0.0f64;
+    for i in 0..n {
+        let p = points[i];
+        let q = points[(i + 1) % n];
+        a += p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64;
+    }
+    (a * 0.5) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_tolerance_respected() {
+        let (p0, p1, p2, p3) = (
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 100.0),
+            Point::new(100.0, 100.0),
+            Point::new(100.0, 0.0),
+        );
+        for tol in [1.0, 0.25, 0.05] {
+            let mut out = vec![p0];
+            flatten_cubic(p0, p1, p2, p3, tol, &mut out);
+            assert_eq!(*out.last().unwrap(), p3);
+            // Every chord midpoint must be close to the true curve.
+            for w in out.windows(2) {
+                let mid = w[0].lerp(w[1], 0.5);
+                let mut best = f32::MAX;
+                for i in 0..=2000 {
+                    let c = eval_cubic(p0, p1, p2, p3, i as f32 / 2000.0);
+                    best = best.min(c.distance(mid));
+                }
+                assert!(best <= tol * 1.01 + 0.05, "tol {tol} dev {best}");
+            }
+        }
+    }
+
+    #[test]
+    fn straight_cubic_is_one_segment() {
+        let mut out = Vec::new();
+        flatten_cubic(
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(3.0, 0.0),
+            0.1,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn nan_safe() {
+        let mut out = Vec::new();
+        flatten_cubic(
+            Point::new(f32::NAN, 0.0),
+            Point::new(1.0, f32::INFINITY),
+            Point::new(2.0, 0.0),
+            Point::new(3.0, 0.0),
+            0.1,
+            &mut out,
+        );
+        assert_eq!(out, vec![Point::new(3.0, 0.0)]);
+    }
+
+    #[test]
+    fn area() {
+        let sq = [
+            Point::new(0.0, 0.0),
+            Point::new(2.0, 0.0),
+            Point::new(2.0, 2.0),
+            Point::new(0.0, 2.0),
+        ];
+        assert_eq!(signed_area(&sq), 4.0);
+    }
+}

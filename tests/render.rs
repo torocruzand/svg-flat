@@ -1,0 +1,557 @@
+//! Analytic rendering tests: expected pixel values are derived from geometry,
+//! not from previously rendered output.
+
+use svg4rust::{
+    Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOutline, TextRequest,
+};
+
+fn render(svg: &str, w: u32, h: u32) -> svg4rust::Pixmap {
+    SvgDocument::parse(svg).expect("parse").render_rgba(w, h, Color::BLACK)
+}
+
+fn px(pm: &svg4rust::Pixmap, x: u32, y: u32) -> [u8; 4] {
+    let c = pm.pixel(x, y).unwrap();
+    [c.r, c.g, c.b, c.a]
+}
+
+fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| x.abs_diff(*y) <= tol)
+}
+
+fn alpha_sum(pm: &svg4rust::Pixmap) -> f64 {
+    pm.data().chunks_exact(4).map(|p| p[3] as f64 / 255.0).sum()
+}
+
+const SVG: &str = r##"xmlns="http://www.w3.org/2000/svg""##;
+
+#[test]
+fn solid_rect_exact_pixels() {
+    let pm = render(
+        &format!(r##"<svg {SVG} width="10" height="10"><rect x="2" y="2" width="4" height="4" fill="red"/></svg>"##),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 3, 3), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 6, 6), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 1, 3), [0, 0, 0, 0]);
+    assert!((alpha_sum(&pm) - 16.0).abs() < 1e-3);
+}
+
+#[test]
+fn half_pixel_edges_are_antialiased() {
+    let pm = render(
+        &format!(r##"<svg {SVG} width="4" height="4"><rect x="0.5" y="0" width="2" height="4" fill="blue"/></svg>"##),
+        4,
+        4,
+    );
+    assert!(near(px(&pm, 0, 1), [0, 0, 255, 128], 1));
+    assert_eq!(px(&pm, 1, 1), [0, 0, 255, 255]);
+    assert!(near(px(&pm, 2, 1), [0, 0, 255, 128], 1));
+}
+
+#[test]
+fn circle_area_matches_pi_r_squared() {
+    let pm = render(
+        &format!(r##"<svg {SVG} viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>"##),
+        100,
+        100,
+    );
+    let expected = std::f64::consts::PI * 40.0 * 40.0;
+    assert!(
+        (alpha_sum(&pm) - expected).abs() / expected < 0.002,
+        "{}",
+        alpha_sum(&pm)
+    );
+}
+
+#[test]
+fn arc_circle_equals_circle_element() {
+    let a = render(
+        &format!(r##"<svg {SVG} viewBox="0 0 64 64"><path d="M12 32 A20 20 0 1 1 52 32 A20 20 0 1 1 12 32Z"/></svg>"##),
+        64,
+        64,
+    );
+    let b = render(
+        &format!(r##"<svg {SVG} viewBox="0 0 64 64"><circle cx="32" cy="32" r="20"/></svg>"##),
+        64,
+        64,
+    );
+    let max_diff = a
+        .data()
+        .iter()
+        .zip(b.data())
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap();
+    assert!(max_diff <= 6, "max diff {max_diff}");
+}
+
+#[test]
+fn viewbox_scaling_and_aspect() {
+    // viewBox 10x10 into 100x50 with meet => scale 5, centered horizontally.
+    let pm = render(
+        &format!(r##"<svg {SVG} viewBox="0 0 10 10"><rect width="10" height="10" fill="lime"/></svg>"##),
+        100,
+        50,
+    );
+    assert_eq!(px(&pm, 24, 25)[3], 0);
+    assert_eq!(px(&pm, 25, 25), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 74, 25), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 75, 25)[3], 0);
+    let pm = render(
+        &format!(r##"<svg {SVG} viewBox="0 0 10 10" preserveAspectRatio="none"><rect width="10" height="10"/></svg>"##),
+        100,
+        50,
+    );
+    assert!((alpha_sum(&pm) - 5000.0).abs() < 0.5);
+}
+
+#[test]
+fn transforms_place_shapes() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+                <g transform="translate(10 0)"><rect width="2" height="2" fill="red"/></g>
+                <rect width="2" height="2" fill="blue" transform="rotate(90 10 10)"/>
+                <rect width="2" height="2" fill="lime" transform="matrix(1 0 0 1 0 15) scale(2)"/>
+            </svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 11, 1), [255, 0, 0, 255]);
+    // rotate(90 10 10) maps (0,0)-(2,2) to (18..20, 0..2)
+    assert_eq!(px(&pm, 19, 1), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 3, 18), [0, 255, 0, 255]);
+}
+
+#[test]
+fn skew_transform() {
+    let pm = render(
+        &format!(r##"<svg {SVG} width="20" height="10"><rect width="4" height="10" transform="skewX(45)"/></svg>"##),
+        20,
+        10,
+    );
+    // At row y (center y+0.5) the rect spans x in [y+0.5, y+4.5].
+    assert_eq!(px(&pm, 8, 6)[3], 255);
+    assert_eq!(px(&pm, 1, 6)[3], 0);
+    assert!((alpha_sum(&pm) - 40.0).abs() < 0.5);
+}
+
+#[test]
+fn fill_rules() {
+    let d = "M0 0H20V20H0Z M5 5H15V15H5Z";
+    let nz = render(
+        &format!(r##"<svg {SVG} width="20" height="20"><path d="{d}"/></svg>"##),
+        20,
+        20,
+    );
+    let eo = render(
+        &format!(r##"<svg {SVG} width="20" height="20"><path fill-rule="evenodd" d="{d}"/></svg>"##),
+        20,
+        20,
+    );
+    assert_eq!(px(&nz, 10, 10)[3], 255);
+    assert_eq!(px(&eo, 10, 10)[3], 0);
+    assert_eq!(px(&eo, 2, 2)[3], 255);
+}
+
+#[test]
+fn opacity_and_colors() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="4" height="1">
+                <rect x="0" width="1" height="1" fill="#ff0000" fill-opacity="0.5"/>
+                <rect x="1" width="1" height="1" fill="rgba(0,0,255,0.5)"/>
+                <rect x="2" width="1" height="1" style="fill: lime; opacity: 50%"/>
+                <rect x="3" width="1" height="1" fill="#0000ff80"/>
+            </svg>"##
+        ),
+        4,
+        1,
+    );
+    assert!(near(px(&pm, 0, 0), [255, 0, 0, 128], 1));
+    assert!(near(px(&pm, 1, 0), [0, 0, 255, 128], 1));
+    assert!(near(px(&pm, 2, 0), [0, 255, 0, 128], 1));
+    assert!(near(px(&pm, 3, 0), [0, 0, 255, 128], 1));
+}
+
+#[test]
+fn group_opacity_is_isolated() {
+    // Two overlapping opaque rects in a 50% group: the overlap must be 50%,
+    // not 75% (which per-element opacity would produce).
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="3" height="1"><g opacity="0.5">
+                <rect width="2" height="1" fill="red"/><rect x="1" width="2" height="1" fill="blue"/>
+            </g></svg>"##
+        ),
+        3,
+        1,
+    );
+    assert!(near(px(&pm, 1, 0), [0, 0, 255, 128], 1));
+}
+
+#[test]
+fn current_color_injection_and_override() {
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} width="2" height="1"><rect width="1" height="1" fill="currentColor"/>
+           <g color="blue"><rect x="1" width="1" height="1" fill="currentColor"/></g></svg>"##
+    ))
+    .unwrap();
+    let pm = doc.render_rgba(2, 1, Color::rgb(255, 0, 0));
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn display_and_visibility() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="3" height="1">
+                <rect width="1" height="1" display="none"/>
+                <g visibility="hidden"><rect x="1" width="1" height="1"/><rect x="2" width="1" height="1" visibility="visible"/></g>
+            </svg>"##
+        ),
+        3,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0)[3], 0);
+    assert_eq!(px(&pm, 1, 0)[3], 0);
+    assert_eq!(px(&pm, 2, 0)[3], 255);
+}
+
+#[test]
+fn linear_gradient_values() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="100" height="1"><defs><linearGradient id="g">
+                <stop offset="0" stop-color="black"/><stop offset="1" stop-color="white"/>
+            </linearGradient></defs><rect width="100" height="1" fill="url(#g)"/></svg>"##
+        ),
+        100,
+        1,
+    );
+    for x in [0u32, 25, 50, 75, 99] {
+        let expected = ((x as f32 + 0.5) / 100.0 * 255.0) as i32;
+        let got = px(&pm, x, 0)[0] as i32;
+        assert!((got - expected).abs() <= 2, "x={x}: {got} vs {expected}");
+        assert_eq!(px(&pm, x, 0)[3], 255);
+    }
+}
+
+#[test]
+fn gradient_spread_and_user_space() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="1"><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" x2="10" spreadMethod="reflect">
+                <stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/>
+            </linearGradient><rect width="40" height="1" fill="url(#g)"/></svg>"##
+        ),
+        40,
+        1,
+    );
+    // Reflect: x=9.5 near white, x=10.5 near white, x=19.5 near black.
+    assert!(px(&pm, 9, 0)[0] > 230);
+    assert!(px(&pm, 10, 0)[0] > 230);
+    assert!(px(&pm, 19, 0)[0] < 25);
+}
+
+#[test]
+fn radial_gradient_center_and_edge() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="100" height="100"><radialGradient id="r">
+                <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>
+            </radialGradient><rect width="100" height="100" fill="url(#r)"/></svg>"##
+        ),
+        100,
+        100,
+    );
+    let c = px(&pm, 50, 50);
+    assert!(c[0] > 245 && c[2] < 10, "{c:?}");
+    let e = px(&pm, 99, 50);
+    assert!(e[2] > 245 && e[0] < 10, "{e:?}");
+    let corner = px(&pm, 0, 0); // pad beyond r
+    assert_eq!(corner, [0, 0, 255, 255]);
+}
+
+#[test]
+fn gradient_href_inheritance_and_stop_opacity() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="1">
+                <linearGradient id="base"><stop offset="0" stop-color="red" stop-opacity="0.5"/><stop offset="1" stop-color="red" stop-opacity="0.5"/></linearGradient>
+                <linearGradient id="g" href="#base" x2="0.5"/>
+                <rect width="10" height="1" fill="url(#g)"/></svg>"##
+        ),
+        10,
+        1,
+    );
+    assert!(near(px(&pm, 5, 0), [255, 0, 0, 128], 1));
+}
+
+#[test]
+fn missing_paint_reference_uses_fallback() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1"><rect width="1" height="1" fill="url(#nope) lime"/><rect x="1" width="1" height="1" fill="url(#nope)"/></svg>"##
+        ),
+        2,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 1, 0)[3], 0);
+}
+
+#[test]
+fn clip_path_user_space() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10"><clipPath id="c"><rect width="5" height="10"/></clipPath>
+               <rect width="10" height="10" fill="red" clip-path="url(#c)"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}
+
+#[test]
+fn clip_path_bbox_units_and_nested() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+               <clipPath id="outer"><rect y="10" width="20" height="10"/></clipPath>
+               <clipPath id="c" clipPathUnits="objectBoundingBox" clip-path="url(#outer)"><rect width="0.5" height="1"/></clipPath>
+               <rect x="0" y="0" width="20" height="20" fill="blue" clip-path="url(#c)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 5, 15), [0, 0, 255, 255]); // left half, bottom half
+    assert_eq!(px(&pm, 5, 5)[3], 0); // outside nested clip
+    assert_eq!(px(&pm, 15, 15)[3], 0); // outside bbox clip
+}
+
+#[test]
+fn stroke_width_and_caps() {
+    // Horizontal line from x=2 to x=8, width 2 => 6x2 = 12 px with butt caps.
+    let mk = |cap: &str| {
+        render(
+            &format!(
+                r##"<svg {SVG} width="10" height="10"><line x1="2" y1="5" x2="8" y2="5" stroke="black" stroke-width="2" stroke-linecap="{cap}"/></svg>"##
+            ),
+            10,
+            10,
+        )
+    };
+    assert!((alpha_sum(&mk("butt")) - 12.0).abs() < 0.05);
+    assert!((alpha_sum(&mk("square")) - 16.0).abs() < 0.05);
+    let round = alpha_sum(&mk("round"));
+    assert!((round - (12.0 + std::f64::consts::PI)).abs() < 0.1, "{round}");
+}
+
+#[test]
+fn stroke_joins_differ() {
+    let mk = |join: &str| {
+        alpha_sum(&render(
+            &format!(
+                r##"<svg {SVG} width="40" height="40"><polyline points="5,35 20,5 35,35" fill="none" stroke="black" stroke-width="6" stroke-linejoin="{join}"/></svg>"##
+            ),
+            40,
+            40,
+        ))
+    };
+    let (miter, round, bevel) = (mk("miter"), mk("round"), mk("bevel"));
+    assert!(miter > round && round > bevel, "{miter} {round} {bevel}");
+}
+
+#[test]
+fn dash_array_reduces_coverage() {
+    let mk = |dash: &str| {
+        alpha_sum(&render(
+            &format!(
+                r##"<svg {SVG} width="100" height="4"><line x1="0" y1="2" x2="100" y2="2" stroke="black" stroke-width="2" stroke-dasharray="{dash}"/></svg>"##
+            ),
+            100,
+            4,
+        ))
+    };
+    assert!((mk("none") - 200.0).abs() < 0.1);
+    assert!((mk("10 10") - 100.0).abs() < 0.5);
+    assert!((mk("5") - 100.0).abs() < 0.5);
+    assert!((mk("10 30") - 60.0).abs() < 0.5);
+}
+
+#[test]
+fn use_symbol_and_nested_svg() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} xmlns:xlink="http://www.w3.org/1999/xlink" width="30" height="10">
+              <defs><rect id="r" width="5" height="5" fill="red"/>
+                <symbol id="s" viewBox="0 0 1 1"><rect width="1" height="1" fill="blue"/></symbol></defs>
+              <use xlink:href="#r" x="0" y="0"/>
+              <use href="#s" x="10" width="5" height="5"/>
+              <svg x="20" width="5" height="5" viewBox="0 0 10 10"><rect width="20" height="20" fill="lime"/></svg>
+            </svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 2), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 12, 2), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 22, 2), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 22, 7)[3], 0, "nested svg must clip to its viewport");
+}
+
+#[test]
+fn use_inherits_style_from_use_element() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="4" height="4"><defs><rect id="r" width="4" height="4"/></defs><use href="#r" fill="blue"/></svg>"##
+        ),
+        4,
+        4,
+    );
+    assert_eq!(px(&pm, 1, 1), [0, 0, 255, 255]);
+}
+
+#[test]
+fn polygon_polyline_ellipse_rounded_rect() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <polygon points="0,0 10,0 10,10 0,10"/>
+              <ellipse cx="15" cy="5" rx="4" ry="2"/>
+              <rect x="20" width="10" height="10" rx="3"/>
+              <polyline points="31 0 39 0 39 10" fill="black"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5)[3], 255);
+    assert_eq!(px(&pm, 15, 5)[3], 255);
+    assert_eq!(px(&pm, 15, 1)[3], 0);
+    assert!(px(&pm, 20, 0)[3] < 40, "rounded corner");
+    assert_eq!(px(&pm, 25, 5)[3], 255);
+    assert_eq!(px(&pm, 38, 2)[3], 255);
+}
+
+#[test]
+fn css_stylesheet_classes() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1"><style>.a {{ fill: red }} rect.b {{ fill: blue }}</style><rect class="a" width="1" height="1"/><rect class="a b" x="1" width="1" height="1"/></svg>"##
+        ),
+        2,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn feather_style_icon_renders() {
+    // A Feather-like "check-circle" icon.
+    let svg = format!(
+        r##"<svg {SVG} width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>"##
+    );
+    let doc = SvgDocument::parse(&svg).unwrap();
+    let pm = doc.render_rgba(48, 48, Color::rgb(0, 128, 255));
+    let cov = alpha_sum(&pm);
+    assert!(cov > 150.0 && cov < 800.0, "{cov}");
+    // Every visible pixel uses the injected color.
+    for p in pm.data().chunks_exact(4).filter(|p| p[3] > 32) {
+        assert!(near([p[0], p[1], p[2], 0], [0, 128, 255, 0], 2));
+    }
+    // Center of the circle is empty.
+    assert_eq!(px(&pm, 20, 30)[3], 0);
+}
+
+#[test]
+fn material_style_icon_renders() {
+    // Material "home" icon (filled).
+    let svg = format!(r##"<svg {SVG} viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>"##);
+    let pm = SvgDocument::parse(&svg).unwrap().render_rgba(24, 24, Color::BLACK);
+    let expected_area = 0.5 * 20.0 * 9.0 + 14.0 * 8.0 - 4.0 * 6.0; // roof + body - door
+    assert!((alpha_sum(&pm) - expected_area).abs() < 1.5, "{}", alpha_sum(&pm));
+    assert_eq!(px(&pm, 12, 18)[3], 0, "door is open");
+}
+
+#[test]
+fn scene_output_structure() {
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} viewBox="0 0 10 10"><g opacity="0.5"><rect width="10" height="10" fill="red" stroke="blue"/></g></svg>"##
+    ))
+    .unwrap();
+    let scene = doc.flatten(20, 20, Color::BLACK);
+    assert_eq!((scene.width, scene.height), (20, 20));
+    let kinds: Vec<&str> = scene
+        .commands
+        .iter()
+        .map(|c| match c {
+            SceneCommand::Fill(_) => "fill",
+            SceneCommand::Stroke(_) => "stroke",
+            SceneCommand::PushLayer(_) => "push",
+            SceneCommand::PopLayer => "pop",
+        })
+        .collect();
+    assert_eq!(kinds, ["push", "fill", "stroke", "pop"]);
+    if let SceneCommand::Fill(f) = &scene.commands[1] {
+        assert_eq!(f.transform.apply(Point::new(10.0, 10.0)), Point::new(20.0, 20.0));
+        assert_eq!(f.paint, Paint::Solid(Color::rgb(255, 0, 0)));
+    }
+    assert_eq!(scene.render(), doc.render_rgba(20, 20, Color::BLACK));
+}
+
+struct BoxOutliner;
+
+impl GlyphOutliner for BoxOutliner {
+    /// Every character is a `size/2` wide, `size` tall box above the baseline.
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let w = req.font_size / 2.0;
+        let mut path = Path::new();
+        for (i, ch) in req.text.chars().enumerate() {
+            if ch != ' ' {
+                path.extend(&Path::rect(
+                    i as f32 * w,
+                    -req.font_size,
+                    w * 0.8,
+                    req.font_size,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        Some(TextOutline {
+            path,
+            advance: w * req.text.chars().count() as f32,
+        })
+    }
+}
+
+#[test]
+fn text_via_glyph_outliner() {
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} width="100" height="20"><text x="50" y="15" font-size="10" text-anchor="middle" fill="red">  ab
+           <tspan fill="blue">cd</tspan></text></svg>"##
+    ))
+    .unwrap();
+    // Without an outliner text is skipped.
+    assert_eq!(alpha_sum(&doc.render_rgba(100, 20, Color::BLACK)), 0.0);
+    let opts = RenderOptions {
+        glyph_outliner: Some(&BoxOutliner),
+        ..Default::default()
+    };
+    let pm = doc.render_rgba_with_options(100, 20, Color::BLACK, &opts).unwrap();
+    // "ab cd" = 5 chars * 5 = 25 wide, centered at 50 => starts at 37.5.
+    assert_eq!(px(&pm, 39, 10), [255, 0, 0, 255]); // 'a'
+    assert_eq!(px(&pm, 53, 10), [0, 0, 255, 255]); // 'c'
+    assert_eq!(px(&pm, 36, 10)[3], 0);
+}

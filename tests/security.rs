@@ -1,0 +1,221 @@
+//! Malformed, malicious and edge-case input: must return errors, never panic.
+
+use svg4rust::{Color, ParseOptions, SvgDocument, SvgError};
+
+#[test]
+fn cyclic_use_is_rejected() {
+    let direct = r##"<svg><use id="a" href="#a"/></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(direct),
+        Err(SvgError::CyclicReference { .. })
+    ));
+
+    let indirect =
+        r##"<svg><defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(indirect),
+        Err(SvgError::CyclicReference { .. })
+    ));
+
+    let ancestor = r##"<svg><g id="g"><rect width="1" height="1"/><use href="#g"/></g></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(ancestor),
+        Err(SvgError::CyclicReference { .. })
+    ));
+
+    let xlink = r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use id="x" xlink:href="#x"/></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(xlink),
+        Err(SvgError::CyclicReference { .. })
+    ));
+}
+
+#[test]
+fn cyclic_clip_and_gradient_refs_are_rejected() {
+    let clip = r##"<svg><clipPath id="c" clip-path="url(#c)"><rect width="1" height="1"/></clipPath><rect clip-path="url(#c)"/></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(clip),
+        Err(SvgError::CyclicReference { .. })
+    ));
+    let grad =
+        r##"<svg><linearGradient id="a" href="#b"/><linearGradient id="b" href="#a"/><rect fill="url(#a)"/></svg>"##;
+    assert!(matches!(
+        SvgDocument::parse(grad),
+        Err(SvgError::CyclicReference { .. })
+    ));
+}
+
+#[test]
+fn billion_laughs_use_expansion_is_rejected() {
+    // Each level references the previous one 10 times: 10^9 expanded nodes.
+    let mut svg = String::from(r##"<svg><defs><rect id="l0" width="1" height="1"/>"##);
+    for i in 1..=9 {
+        svg.push_str(&format!(r##"<g id="l{i}">"##));
+        for _ in 0..10 {
+            svg.push_str(&format!(r##"<use href="#l{}"/>"##, i - 1));
+        }
+        svg.push_str("</g>");
+    }
+    svg.push_str(r##"</defs><use href="#l9"/></svg>"##);
+    assert!(matches!(SvgDocument::parse(&svg), Err(SvgError::ExpansionLimit { .. })));
+}
+
+#[test]
+fn xml_entity_bomb_is_not_expanded() {
+    let svg = r##"<?xml version="1.0"?>
+<!DOCTYPE svg [
+  <!ENTITY lol "lol">
+  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+]>
+<svg><text>&lol3;</text></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let pm = doc.render_rgba(10, 10, Color::BLACK);
+    assert_eq!(pm.width(), 10);
+}
+
+#[test]
+fn deep_nesting_is_rejected_without_stack_overflow() {
+    let svg = format!("<svg>{}{}</svg>", "<g>".repeat(100_000), "</g>".repeat(100_000));
+    assert!(matches!(SvgDocument::parse(&svg), Err(SvgError::TooDeep { .. })));
+
+    // A long chain of <use> references is also bounded.
+    let mut chain = String::from(r##"<svg><defs><rect id="u0" width="1" height="1"/>"##);
+    for i in 1..2000 {
+        chain.push_str(&format!(r##"<use id="u{i}" href="#u{}"/>"##, i - 1));
+    }
+    chain.push_str(r##"</defs><use href="#u1999"/></svg>"##);
+    assert!(matches!(SvgDocument::parse(&chain), Err(SvgError::TooDeep { .. })));
+}
+
+#[test]
+fn node_limit() {
+    let svg = format!("<svg>{}</svg>", "<rect/>".repeat(1000));
+    let opts = ParseOptions {
+        max_nodes: 500,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_options(&svg, &opts),
+        Err(SvgError::TooManyNodes { limit: 500 })
+    ));
+    let opts = ParseOptions {
+        max_input_bytes: 10,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_options(&svg, &opts),
+        Err(SvgError::InputTooLarge { .. })
+    ));
+}
+
+#[test]
+fn external_references_are_rejected() {
+    for svg in [
+        r##"<svg><use href="other.svg#a"/></svg>"##,
+        r##"<svg><use href="https://evil.example/x.svg#a"/></svg>"##,
+        r##"<svg><rect fill="url(file:///etc/passwd#x)"/></svg>"##,
+        r##"<svg><rect clip-path="url(http://x/y#c)"/></svg>"##,
+        r##"<svg><linearGradient id="g" href="g.svg#z"/></svg>"##,
+    ] {
+        assert!(
+            matches!(SvgDocument::parse(svg), Err(SvgError::ExternalReference { .. })),
+            "{svg}"
+        );
+        let lenient = ParseOptions {
+            reject_external_references: false,
+            ..Default::default()
+        };
+        let doc = SvgDocument::parse_with_options(svg, &lenient).unwrap();
+        let _ = doc.render_rgba(8, 8, Color::BLACK);
+    }
+    // Hyperlinks and missing local fragments are fine.
+    assert!(
+        SvgDocument::parse(r##"<svg><a href="https://example.com"><rect/></a><use href="#missing"/></svg>"##).is_ok()
+    );
+}
+
+#[test]
+fn malformed_documents_return_errors() {
+    for bad in [
+        "",
+        "not xml",
+        "<svg",
+        "<svg><g></svg>",
+        "<svg></svg><svg></svg>",
+        "<svg attr></svg>",
+        "<?xml version='1.0'?>",
+        "<html></html>",
+    ] {
+        assert!(SvgDocument::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn malformed_attributes_never_panic() {
+    let svg = r##"<svg viewBox="0 0 -5 x" width="-10" height="NaN">
+        <path d="M 10 10 L 20 Q Q Q 1e40 1e40 Z z A 1 1 0 2 2 3 3"/>
+        <path d="M0,0 A 1e30 1e-30 400 1 1 1e38 -1e38"/>
+        <rect width="1e38" height="1e38" rx="-5" transform="scale(1e30) rotate(nan)"/>
+        <circle r="-5"/><ellipse rx="0"/><polygon points="1"/><polyline points="1 2 3"/>
+        <line stroke="red" stroke-width="1e30" stroke-dasharray="0.0000001 0.0000001" x2="1e10"/>
+        <rect width="10" height="10" stroke="red" stroke-dasharray="-1 2" stroke-miterlimit="-3"/>
+        <rect width="10" height="10" fill="url(#)" stroke="rgb(1,2" opacity="abc" style=";;:;fill:"/>
+        <linearGradient id="g" x1="nan"><stop offset="5"/><stop offset="-1" stop-color="foo"/></linearGradient>
+        <rect width="10" height="10" fill="url(#g)" transform="matrix(0 0 0 0 0 0)"/>
+        <radialGradient id="r" r="0" fr="-1"/><rect width="5" height="5" fill="url(#r)"/>
+        <clipPath id="c" clipPathUnits="objectBoundingBox"/><g clip-path="url(#c)"><rect width="1" height="1"/></g>
+        <use href="#c"/><use/><svg width="0"/><text>&#0;&#x110000;</text>
+    </svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let pm = doc.render_rgba(32, 32, Color::BLACK);
+    assert_eq!(pm.data().len(), 32 * 32 * 4);
+    let _ = doc.flatten(32, 32, Color::BLACK);
+}
+
+#[test]
+fn invalid_output_sizes() {
+    let doc = SvgDocument::parse("<svg/>").unwrap();
+    assert!(matches!(
+        doc.try_render_rgba(0, 10, Color::BLACK),
+        Err(SvgError::InvalidSize { .. })
+    ));
+    assert!(matches!(
+        doc.try_render_rgba(100_000, 100_000, Color::BLACK),
+        Err(SvgError::InvalidSize { .. })
+    ));
+    assert_eq!(doc.render_rgba(0, 0, Color::BLACK).width(), 0);
+    assert!(doc.flatten(0, 0, Color::BLACK).commands.is_empty());
+}
+
+/// A cheap deterministic fuzz: random mutations of a valid document must
+/// never panic.
+#[test]
+fn mutation_fuzz_never_panics() {
+    let seed_doc = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="blue"/></linearGradient><clipPath id="c"><circle cx="12" cy="12" r="9"/></clipPath></defs><g clip-path="url(#c)" opacity=".8"><path d="M3 3h18v18H3zM12 2a10 10 0 1 0 0 20" stroke-dasharray="2 1" fill="url(#g)"/><use href="#c"/></g></svg>"##;
+    let bytes = seed_doc.as_bytes();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let alphabet = b"<>/=\"' #-.0123456789eMLCAZz(),;:url&";
+    for _ in 0..1500 {
+        let mut m = bytes.to_vec();
+        for _ in 0..(rnd() % 6 + 1) {
+            let pos = (rnd() as usize) % m.len();
+            match rnd() % 3 {
+                0 => m[pos] = alphabet[(rnd() as usize) % alphabet.len()],
+                1 => {
+                    m.remove(pos);
+                }
+                _ => m.insert(pos, alphabet[(rnd() as usize) % alphabet.len()]),
+            }
+        }
+        if let Ok(doc) = SvgDocument::from_bytes(&m) {
+            let _ = doc.render_rgba(16, 16, Color::BLACK);
+        }
+    }
+}

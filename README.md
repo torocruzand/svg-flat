@@ -1,0 +1,125 @@
+# svg4rust
+
+A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
+anti-aliased software rasterizer.
+
+- **Zero dependencies.** `[dependencies]` is empty. The XML tokenizer, CSS
+  color/style resolver, path parser, affine math, Bézier flattening, stroker
+  and rasterizer are all written against `std`.
+- **No unsafe code.** The crate root has `#![forbid(unsafe_code)]`.
+- **Hardened against malicious input.** No entity expansion, cyclic-reference
+  detection, node/depth/expansion limits, rejection of external references,
+  and structured errors (`Result<SvgDocument, SvgError>`) instead of panics.
+- **Two outputs.** A resolved vector draw list for GPU renderers (`vello`,
+  `wgpu`, …), and a built-in CPU rasterizer producing tight `RGBA8` buffers
+  (`softbuffer`, image encoders, …).
+
+```rust
+use svg4rust::{Color, SvgDocument};
+
+let doc = SvgDocument::parse(r#"<svg viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
+</svg>"#)?;
+
+// CPU: straight-alpha RGBA8, 64×64, currentColor = teal.
+let pixmap = doc.render_rgba(64, 64, Color::rgb(0, 128, 128));
+std::fs::write("icon.png", pixmap.encode_png())?;
+
+// GPU: resolved paths, transforms, paints, layers and clips.
+let scene = doc.flatten(64, 64, Color::BLACK);
+for cmd in &scene.commands {
+    // match on SceneCommand::{Fill, Stroke, PushLayer, PopLayer}
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+## Supported features
+
+| Area | Support |
+|---|---|
+| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `text`/`tspan` (through a plug-in glyph outliner), `style` |
+| Path data | All SVG 1.1 / 2.0 commands, absolute and relative: `M L H V C S Q T A Z`. Arcs become cubic Béziers. Compact number and flag syntax works. Malformed data renders up to the error, as the spec requires (`Path::parse` is the strict version). |
+| Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
+| Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
+| Styling | Presentation attributes < `<style>` sheets (tag / `.class` / `#id` compound selectors, ordered by specificity) < inline `style="…"`. Properties: `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, `clip-rule`, `display`, `visibility`, `color`, `font-*`, `text-anchor`, `stop-*` |
+| Colors | `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()` (comma or space syntax, `/ alpha`), `hsl()`, `hsla()`, all 148 named colors, `transparent`, `currentColor` |
+| Paint | Solid colors, linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `href` inheritance, paint fallbacks |
+| Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
+| Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
+| Compositing | Isolated group opacity, nested clip paths, `clipPathUnits` |
+
+**Not supported (yet):** filters, masks, patterns, markers, `<image>`,
+`textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
+lists (only the first value is used).
+
+## Text
+
+svg4rust bundles no font code. To render `<text>`, implement `GlyphOutliner`,
+for example with `cosmic-text`, `rustybuzz` + `ttf-parser`, or your engine's
+font system, and pass it in `RenderOptions`:
+
+```rust
+use svg4rust::{GlyphOutliner, RenderOptions, TextOutline, TextRequest};
+
+struct MyFonts;
+impl GlyphOutliner for MyFonts {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        // Shape `req.text` with `req.font_family`, `req.font_size`, ... and
+        // return outlines with the origin at the start of the baseline (y down).
+        None
+    }
+}
+
+let opts = RenderOptions { glyph_outliner: Some(&MyFonts), ..Default::default() };
+// doc.render_rgba_with_options(w, h, color, &opts) / doc.flatten_with_options(...)
+```
+
+Without an outliner, text is skipped.
+
+## Security model
+
+| Threat | Mitigation |
+|---|---|
+| Entity expansion ("billion laughs" via `<!ENTITY>`) | DOCTYPE is skipped. Only the five predefined entities and numeric references are decoded. |
+| Reference expansion (`<use>` fan-out) | The expanded size of the reference graph is computed exactly (memoized) and capped by `max_expanded_nodes`. |
+| Cycles (`<use>`, `clip-path`, gradient `href`) | Detected at parse time: `SvgError::CyclicReference` |
+| Stack overflow | The XML parser and validator don't recurse. Nesting depth, including through references, is capped by `max_depth`. |
+| External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
+| Huge outputs / allocations | `max_input_bytes`, `max_nodes`, an output cap of `MAX_PIXELS`, and a cap on dash count |
+| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. A mutation fuzz test runs in the suite. |
+
+All limits are configurable through `ParseOptions`.
+
+## Rasterizer
+
+The rasterizer uses 8 vertical sub-scanlines per pixel, with exact (analytic)
+horizontal coverage per span. Fill rules are non-zero and even-odd.
+Compositing is premultiplied `f32` source-over, with isolated layers for group
+opacity and clipping. Output is straight-alpha `RGBA8`. Helpers convert to
+premultiplied RGBA (the `tiny-skia` layout), to `0RGB` `u32` (the `softbuffer`
+format), or to an uncompressed PNG.
+
+```sh
+cargo run --release --example render -- input.svg output.png 512
+```
+
+## Testing
+
+```sh
+cargo test                       # unit, analytic, security/fuzz and golden tests
+cargo clippy --all-targets -- -D warnings
+cargo doc --no-deps
+UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
+```
+
+- **Analytic tests** (`tests/render.rs`) check pixels against values derived
+  from the geometry: exact rect coverage, half-pixel anti-aliasing, πr² circle
+  area, cap areas, gradient ramps, clip regions.
+- **Golden images** (`tests/golden/*.pam`) were rendered by svg4rust itself
+  and checked by eye. They guard against regressions; they are not a
+  comparison with another renderer.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

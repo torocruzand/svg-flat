@@ -1,0 +1,1245 @@
+//! Resolved vector draw list ([`VectorScene`]) and the document → scene builder.
+//!
+//! A scene is a flat list of commands: fills, strokes and layers (for group
+//! opacity and clip paths). All styles, `<use>` references, gradients and
+//! units are resolved; each path carries the full user-space → device-pixel
+//! transform, so GPU renderers can consume it directly.
+
+use crate::geometry::{Point, Rect};
+use crate::lexer::{parse_number_list, parse_single_number};
+use crate::path::Path;
+use crate::raster::{render_scene, Pixmap};
+use crate::stroke::{LineCap, LineJoin, StrokeStyle};
+use crate::style::{parse_color, parse_url, Color, FillRule, Length, SpecPaint};
+use crate::transform::{view_box_transform, AspectRatio, Transform, ViewBox};
+use crate::xml::NodeId;
+use crate::{RenderOptions, SvgDocument};
+
+/// A resolved, renderer-agnostic draw list.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct VectorScene {
+    /// Target width in pixels.
+    pub width: u32,
+    /// Target height in pixels.
+    pub height: u32,
+    /// Draw commands in painter's order.
+    pub commands: Vec<SceneCommand>,
+}
+
+impl VectorScene {
+    /// Rasterizes the scene with the built-in CPU rasterizer.
+    pub fn render(&self) -> Pixmap {
+        render_scene(self, 0.1)
+    }
+
+    /// Returns `true` if the scene draws nothing.
+    pub fn is_empty(&self) -> bool {
+        !self
+            .commands
+            .iter()
+            .any(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
+    }
+}
+
+/// A single draw command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneCommand {
+    /// Fill a path.
+    Fill(FillCommand),
+    /// Stroke a path.
+    Stroke(StrokeCommand),
+    /// Begin an isolated layer; everything until the matching
+    /// [`PopLayer`](SceneCommand::PopLayer) is composited with the layer's
+    /// opacity and clip.
+    PushLayer(LayerCommand),
+    /// End the most recent layer.
+    PopLayer,
+}
+
+/// Fills `path` (in user space) transformed by `transform` (user → pixels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FillCommand {
+    /// Geometry in user space.
+    pub path: Path,
+    /// User space → device pixels.
+    pub transform: Transform,
+    /// Paint (gradients are in user space, see their own `transform`).
+    pub paint: Paint,
+    /// Fill rule.
+    pub rule: FillRule,
+}
+
+/// Strokes `path` (in user space); stroke geometry is in user units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeCommand {
+    /// Geometry in user space.
+    pub path: Path,
+    /// User space → device pixels.
+    pub transform: Transform,
+    /// Paint.
+    pub paint: Paint,
+    /// Stroke parameters in user units.
+    pub style: StrokeStyle,
+}
+
+/// Parameters of an isolated compositing layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerCommand {
+    /// Group opacity (0..=1).
+    pub opacity: f32,
+    /// Optional clip.
+    pub clip: Option<ClipPath>,
+}
+
+/// A clip region: the union of `shapes`, intersected with `clip` if present.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ClipPath {
+    /// Shapes whose union forms the clip region (empty = clip everything).
+    pub shapes: Vec<ClipShape>,
+    /// A nested clip (from `clip-path` on the `<clipPath>` element itself).
+    pub clip: Option<Box<ClipPath>>,
+}
+
+/// One clip shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipShape {
+    /// Geometry in its own user space.
+    pub path: Path,
+    /// User space → device pixels.
+    pub transform: Transform,
+    /// `clip-rule`.
+    pub rule: FillRule,
+}
+
+/// A resolved paint.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    /// A solid color (opacity already folded into alpha).
+    Solid(Color),
+    /// A linear gradient.
+    LinearGradient(LinearGradient),
+    /// A radial gradient.
+    RadialGradient(RadialGradient),
+}
+
+/// Gradient spread method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SpreadMethod {
+    /// Extend the end colors.
+    #[default]
+    Pad,
+    /// Mirror the gradient.
+    Reflect,
+    /// Repeat the gradient.
+    Repeat,
+}
+
+/// A gradient color stop (opacity already folded into alpha).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStop {
+    /// Offset in `0..=1`, non-decreasing across stops.
+    pub offset: f32,
+    /// Color.
+    pub color: Color,
+}
+
+/// A linear gradient. Coordinates are in gradient space; `transform` maps
+/// gradient space to the user space of the painted path (it already
+/// includes `objectBoundingBox` mapping and `gradientTransform`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearGradient {
+    /// Start x.
+    pub x1: f32,
+    /// Start y.
+    pub y1: f32,
+    /// End x.
+    pub x2: f32,
+    /// End y.
+    pub y2: f32,
+    /// Color stops (at least one).
+    pub stops: Vec<GradientStop>,
+    /// Spread method.
+    pub spread: SpreadMethod,
+    /// Gradient space → user space.
+    pub transform: Transform,
+}
+
+/// A (two-point conical) radial gradient; see [`LinearGradient`] for the
+/// coordinate conventions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadialGradient {
+    /// End circle center x.
+    pub cx: f32,
+    /// End circle center y.
+    pub cy: f32,
+    /// End circle radius.
+    pub r: f32,
+    /// Focal (start) circle center x.
+    pub fx: f32,
+    /// Focal (start) circle center y.
+    pub fy: f32,
+    /// Focal circle radius.
+    pub fr: f32,
+    /// Color stops (at least one).
+    pub stops: Vec<GradientStop>,
+    /// Spread method.
+    pub spread: SpreadMethod,
+    /// Gradient space → user space.
+    pub transform: Transform,
+}
+
+/// A request to outline a run of text, passed to a [`GlyphOutliner`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextRequest<'a> {
+    /// The text (whitespace already collapsed).
+    pub text: &'a str,
+    /// The CSS `font-family` value, verbatim (e.g. `"Inter, sans-serif"`).
+    pub font_family: &'a str,
+    /// Font size in user units.
+    pub font_size: f32,
+    /// Numeric font weight (100..=900).
+    pub font_weight: u16,
+    /// Italic / oblique.
+    pub italic: bool,
+}
+
+/// Glyph outlines for a run of text.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TextOutline {
+    /// Outlines in user units, with the origin at the start of the baseline
+    /// and y pointing down.
+    pub path: Path,
+    /// Horizontal advance of the whole run in user units.
+    pub advance: f32,
+}
+
+/// Pluggable text shaping. Implement this with e.g. `cosmic-text`,
+/// `rustybuzz` + `ttf-parser`, or a host engine's font system to render
+/// `<text>` elements without svg4rust bundling any font code.
+pub trait GlyphOutliner {
+    /// Returns outlines for `request`, or `None` if the text can't be shaped.
+    fn outline(&self, request: &TextRequest<'_>) -> Option<TextOutline>;
+}
+
+// ----------------------------------------------------------------------------
+// Builder
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Viewport {
+    w: f32,
+    h: f32,
+}
+
+impl Viewport {
+    fn diag(&self) -> f32 {
+        ((self.w * self.w + self.h * self.h) / 2.0).sqrt()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Debug)]
+struct Style {
+    fill: SpecPaint,
+    fill_opacity: f32,
+    fill_rule: FillRule,
+    stroke: SpecPaint,
+    stroke_width: f32,
+    stroke_opacity: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
+    visible: bool,
+    color: Color,
+    clip_rule: FillRule,
+    font_family: String,
+    font_size: f32,
+    font_weight: u16,
+    italic: bool,
+    anchor: Anchor,
+}
+
+impl Style {
+    fn initial(color: Color) -> Style {
+        Style {
+            fill: SpecPaint::Color(Color::BLACK),
+            fill_opacity: 1.0,
+            fill_rule: FillRule::NonZero,
+            stroke: SpecPaint::None,
+            stroke_width: 1.0,
+            stroke_opacity: 1.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 4.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+            visible: true,
+            color,
+            clip_rule: FillRule::NonZero,
+            font_family: "sans-serif".to_string(),
+            font_size: 16.0,
+            font_weight: 400,
+            italic: false,
+            anchor: Anchor::Start,
+        }
+    }
+}
+
+fn parse_opacity(v: &str) -> Option<f32> {
+    let v = v.trim();
+    let n = if let Some(p) = v.strip_suffix('%') {
+        parse_single_number(p)? / 100.0
+    } else {
+        parse_single_number(v)?
+    };
+    Some(n.clamp(0.0, 1.0))
+}
+
+fn parse_font_size(v: &str, parent: f32) -> Option<f32> {
+    let named = match v.trim() {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "larger" => Some(parent * 1.2),
+        "smaller" => Some(parent / 1.2),
+        _ => None,
+    };
+    let size = named.or_else(|| Length::parse(v).map(|l| l.resolve(parent, parent)))?;
+    if size.is_finite() && size >= 0.0 {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+/// Element names that can be rendered.
+const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
+
+fn is_renderable(name: &str) -> bool {
+    SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text")
+}
+
+struct Builder<'d, 'o> {
+    doc: &'d SvgDocument,
+    outliner: Option<&'o dyn GlyphOutliner>,
+    commands: Vec<SceneCommand>,
+    use_stack: Vec<NodeId>,
+    clip_stack: Vec<NodeId>,
+    budget: usize,
+    max_depth: usize,
+}
+
+pub(crate) fn build_scene(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    current_color: Color,
+    options: &RenderOptions<'_>,
+) -> VectorScene {
+    let mut b = Builder {
+        doc,
+        outliner: options.glyph_outliner,
+        commands: Vec::new(),
+        use_stack: Vec::new(),
+        clip_stack: Vec::new(),
+        budget: doc.max_expanded().saturating_mul(2),
+        max_depth: doc.max_depth() + 8,
+    };
+    if width > 0 && height > 0 {
+        b.render_root(width as f32, height as f32, current_color);
+    }
+    VectorScene {
+        width,
+        height,
+        commands: b.commands,
+    }
+}
+
+impl Builder<'_, '_> {
+    fn render_root(&mut self, w: f32, h: f32, color: Color) {
+        let doc = self.doc;
+        let root = doc.root();
+        let (dw, dh) = doc.size();
+        let vb = doc.view_box().unwrap_or(ViewBox {
+            x: 0.0,
+            y: 0.0,
+            width: dw,
+            height: dh,
+        });
+        let vp = Viewport {
+            w: vb.width,
+            h: vb.height,
+        };
+        if doc.prop(root, "display") == Some("none") {
+            return;
+        }
+        let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
+        let t = base * self.transform_attr(root);
+        let style = self.cascade(&Style::initial(color), root, vp);
+        let pushed = match self.begin_effects(root, &t, vp, false) {
+            Some(p) => p,
+            None => return,
+        };
+        for child in doc.element_children(root) {
+            self.render_node(child, &style, t, vp, 1);
+        }
+        if pushed {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    fn transform_attr(&self, id: NodeId) -> Transform {
+        self.doc
+            .attr(id, "transform")
+            .and_then(Transform::parse)
+            .unwrap_or_default()
+    }
+
+    fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
+        self.doc
+            .attr(id, name)
+            .and_then(Length::parse)
+            .map(|l| l.resolve(font_size, reference))
+            .filter(|v| v.is_finite())
+    }
+
+    /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
+    /// the element is invisible (opacity 0), else whether a layer was pushed.
+    fn begin_effects(&mut self, id: NodeId, t: &Transform, vp: Viewport, fold_opacity: bool) -> Option<bool> {
+        let opacity = self.doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let clip = self
+            .doc
+            .prop(id, "clip-path")
+            .and_then(parse_url)
+            .and_then(|(target, _)| self.doc.resolve_fragment(target))
+            .filter(|&c| self.doc.name(c) == "clipPath")
+            .map(|c| self.build_clip(c, id, t, vp));
+        let layer_opacity = if fold_opacity { 1.0 } else { opacity };
+        if clip.is_some() || layer_opacity < 1.0 {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: layer_opacity,
+                clip,
+            }));
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    fn cascade(&self, parent: &Style, id: NodeId, vp: Viewport) -> Style {
+        let doc = self.doc;
+        let mut s = parent.clone();
+        let p = |name: &str| doc.prop(id, name).map(str::trim).filter(|v| *v != "inherit");
+
+        if let Some(c) = p("color").and_then(parse_color) {
+            s.color = c;
+        }
+        if let Some(fs) = p("font-size").and_then(|v| parse_font_size(v, parent.font_size)) {
+            s.font_size = fs;
+        }
+        if let Some(v) = p("fill").and_then(SpecPaint::parse) {
+            s.fill = v;
+        }
+        if let Some(v) = p("fill-opacity").and_then(parse_opacity) {
+            s.fill_opacity = v;
+        }
+        if let Some(v) = p("fill-rule").and_then(FillRule::parse) {
+            s.fill_rule = v;
+        }
+        if let Some(v) = p("stroke").and_then(SpecPaint::parse) {
+            s.stroke = v;
+        }
+        if let Some(v) = p("stroke-opacity").and_then(parse_opacity) {
+            s.stroke_opacity = v;
+        }
+        if let Some(l) = p("stroke-width").and_then(Length::parse) {
+            let w = l.resolve(s.font_size, vp.diag());
+            if w >= 0.0 && w.is_finite() {
+                s.stroke_width = w;
+            }
+        }
+        match p("stroke-linecap") {
+            Some("butt") => s.cap = LineCap::Butt,
+            Some("round") => s.cap = LineCap::Round,
+            Some("square") => s.cap = LineCap::Square,
+            _ => {}
+        }
+        match p("stroke-linejoin") {
+            Some("miter" | "miter-clip" | "arcs") => s.join = LineJoin::Miter,
+            Some("round") => s.join = LineJoin::Round,
+            Some("bevel") => s.join = LineJoin::Bevel,
+            _ => {}
+        }
+        if let Some(m) = p("stroke-miterlimit").and_then(parse_single_number) {
+            if m >= 1.0 {
+                s.miter_limit = m;
+            }
+        }
+        if let Some(v) = p("stroke-dasharray") {
+            if v == "none" {
+                s.dash.clear();
+            } else if let Some(list) = crate::style::parse_length_list(v) {
+                let resolved: Vec<f32> = list.iter().map(|l| l.resolve(s.font_size, vp.diag())).collect();
+                if resolved.iter().all(|d| *d >= 0.0 && d.is_finite()) {
+                    s.dash = resolved;
+                } else {
+                    s.dash.clear();
+                }
+            }
+        }
+        if let Some(l) = p("stroke-dashoffset").and_then(Length::parse) {
+            let o = l.resolve(s.font_size, vp.diag());
+            if o.is_finite() {
+                s.dash_offset = o;
+            }
+        }
+        match p("visibility") {
+            Some("visible") => s.visible = true,
+            Some("hidden" | "collapse") => s.visible = false,
+            _ => {}
+        }
+        if let Some(v) = p("clip-rule").and_then(FillRule::parse) {
+            s.clip_rule = v;
+        }
+        if let Some(v) = p("font-family") {
+            s.font_family = v.to_string();
+        }
+        match p("font-weight") {
+            Some("normal") => s.font_weight = 400,
+            Some("bold") => s.font_weight = 700,
+            Some("bolder") => s.font_weight = (parent.font_weight + 300).min(900),
+            Some("lighter") => s.font_weight = parent.font_weight.saturating_sub(300).max(100),
+            Some(v) => {
+                if let Some(n) = parse_single_number(v) {
+                    if (1.0..=1000.0).contains(&n) {
+                        s.font_weight = n as u16;
+                    }
+                }
+            }
+            None => {}
+        }
+        match p("font-style") {
+            Some("italic" | "oblique") => s.italic = true,
+            Some("normal") => s.italic = false,
+            _ => {}
+        }
+        match p("text-anchor") {
+            Some("start") => s.anchor = Anchor::Start,
+            Some("middle") => s.anchor = Anchor::Middle,
+            Some("end") => s.anchor = Anchor::End,
+            _ => {}
+        }
+        s
+    }
+
+    fn render_node(&mut self, id: NodeId, parent: &Style, t: Transform, vp: Viewport, depth: usize) {
+        if depth > self.max_depth || self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
+        let doc = self.doc;
+        let name = doc.name(id);
+        if !is_renderable(name) || doc.prop(id, "display") == Some("none") {
+            return;
+        }
+        let style = self.cascade(parent, id, vp);
+        let local = if name == "svg" { t } else { t * self.transform_attr(id) };
+
+        let is_shape = SHAPES.contains(&name);
+        let has_fill = style.fill != SpecPaint::None;
+        let has_stroke = style.stroke != SpecPaint::None && style.stroke_width > 0.0;
+        let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
+        // A shape with a single paint can fold its opacity into the paint.
+        let fold = is_shape && !(has_fill && has_stroke);
+        let pushed = match self.begin_effects(id, &local, vp, fold) {
+            Some(p) => p,
+            None => return,
+        };
+        let paint_opacity = if fold { opacity } else { 1.0 };
+
+        match name {
+            "g" | "a" => {
+                for child in doc.element_children(id) {
+                    self.render_node(child, &style, local, vp, depth + 1);
+                }
+            }
+            "switch" => {
+                if let Some(child) = doc.element_children(id).find(|&c| is_renderable(doc.name(c))) {
+                    self.render_node(child, &style, local, vp, depth + 1);
+                }
+            }
+            "svg" => {
+                let x = self.length_attr(id, "x", style.font_size, vp.w).unwrap_or(0.0);
+                let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
+                let w = self.length_attr(id, "width", style.font_size, vp.w).unwrap_or(vp.w);
+                let h = self.length_attr(id, "height", style.font_size, vp.h).unwrap_or(vp.h);
+                self.render_viewport(id, &style, local, Rect::from_xywh(x, y, w, h), depth);
+            }
+            "use" => self.render_use(id, &style, local, vp, depth),
+            "text" => self.render_text(id, &style, local, vp, paint_opacity),
+            _ => {
+                if let Some(path) = self.shape_path(id, vp, style.font_size) {
+                    self.emit_path(&path, &style, local, vp, paint_opacity);
+                }
+            }
+        }
+        if pushed {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    /// Renders the children of a nested `<svg>` or a `<symbol>` into a new viewport.
+    fn render_viewport(&mut self, id: NodeId, style: &Style, t: Transform, rect: Rect, depth: usize) {
+        let (w, h) = (rect.width(), rect.height());
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
+        let doc = self.doc;
+        let vb = doc.attr(id, "viewBox").and_then(ViewBox::parse);
+        let ar = doc
+            .attr(id, "preserveAspectRatio")
+            .map(AspectRatio::parse)
+            .unwrap_or_default();
+        let overflow_visible = matches!(doc.attr(id, "overflow").map(str::trim), Some("visible" | "auto"));
+        let mut pushed = false;
+        if !overflow_visible {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: 1.0,
+                clip: Some(ClipPath {
+                    shapes: vec![ClipShape {
+                        path: Path::rect(rect.x0, rect.y0, w, h, 0.0, 0.0),
+                        transform: t,
+                        rule: FillRule::NonZero,
+                    }],
+                    clip: None,
+                }),
+            }));
+            pushed = true;
+        }
+        let mut inner = t * Transform::translate(rect.x0, rect.y0);
+        let new_vp = match vb {
+            Some(vb) => {
+                inner = inner * view_box_transform(&vb, ar, w, h);
+                Viewport {
+                    w: vb.width,
+                    h: vb.height,
+                }
+            }
+            None => Viewport { w, h },
+        };
+        for child in doc.element_children(id) {
+            self.render_node(child, style, inner, new_vp, depth + 1);
+        }
+        if pushed {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    fn render_use(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, depth: usize) {
+        let doc = self.doc;
+        let target = match doc.href(id).and_then(|h| doc.resolve_fragment(h)) {
+            Some(t) => t,
+            None => return,
+        };
+        if self.use_stack.contains(&target) || self.use_stack.len() > self.max_depth {
+            return; // cycles are rejected at parse time; this is defence in depth
+        }
+        let x = self.length_attr(id, "x", style.font_size, vp.w).unwrap_or(0.0);
+        let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
+        let t2 = t * Transform::translate(x, y);
+        self.use_stack.push(target);
+        match doc.name(target) {
+            "symbol" | "svg" => {
+                if doc.prop(target, "display") != Some("none") {
+                    let tstyle = self.cascade(style, target, vp);
+                    let w = self
+                        .length_attr(id, "width", style.font_size, vp.w)
+                        .or_else(|| self.length_attr(target, "width", style.font_size, vp.w))
+                        .unwrap_or(vp.w);
+                    let h = self
+                        .length_attr(id, "height", style.font_size, vp.h)
+                        .or_else(|| self.length_attr(target, "height", style.font_size, vp.h))
+                        .unwrap_or(vp.h);
+                    let tt = t2 * self.transform_attr(target);
+                    self.render_viewport(target, &tstyle, tt, Rect::from_xywh(0.0, 0.0, w, h), depth + 1);
+                }
+            }
+            _ => self.render_node(target, style, t2, vp, depth + 1),
+        }
+        self.use_stack.pop();
+    }
+
+    fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {
+        let doc = self.doc;
+        let len = |name: &str, r: f32| self.length_attr(id, name, fs, r);
+        let path = match doc.name(id) {
+            "path" => Path::from_svg(doc.attr(id, "d")?),
+            "rect" => {
+                let w = len("width", vp.w)?;
+                let h = len("height", vp.h)?;
+                if w <= 0.0 || h <= 0.0 {
+                    return None;
+                }
+                let x = len("x", vp.w).unwrap_or(0.0);
+                let y = len("y", vp.h).unwrap_or(0.0);
+                let rx = len("rx", vp.w).filter(|v| *v >= 0.0);
+                let ry = len("ry", vp.h).filter(|v| *v >= 0.0);
+                let (rx, ry) = match (rx, ry) {
+                    (Some(a), Some(b)) => (a, b),
+                    (Some(a), None) => (a, a),
+                    (None, Some(b)) => (b, b),
+                    (None, None) => (0.0, 0.0),
+                };
+                Path::rect(x, y, w, h, rx, ry)
+            }
+            "circle" => {
+                let r = len("r", vp.diag())?;
+                if r <= 0.0 {
+                    return None;
+                }
+                Path::circle(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), r)
+            }
+            "ellipse" => {
+                let rx = len("rx", vp.w).filter(|v| *v > 0.0);
+                let ry = len("ry", vp.h).filter(|v| *v > 0.0);
+                let (rx, ry) = match (rx, ry) {
+                    (Some(a), Some(b)) => (a, b),
+                    (Some(a), None) if doc.attr(id, "ry").map(str::trim) == Some("auto") => (a, a),
+                    (None, Some(b)) if doc.attr(id, "rx").map(str::trim) == Some("auto") => (b, b),
+                    _ => return None,
+                };
+                Path::ellipse(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), rx, ry)
+            }
+            "line" => {
+                let mut p = Path::new();
+                p.move_to(Point::new(
+                    len("x1", vp.w).unwrap_or(0.0),
+                    len("y1", vp.h).unwrap_or(0.0),
+                ));
+                p.line_to(Point::new(
+                    len("x2", vp.w).unwrap_or(0.0),
+                    len("y2", vp.h).unwrap_or(0.0),
+                ));
+                p
+            }
+            "polyline" | "polygon" => {
+                let nums = parse_number_list(doc.attr(id, "points")?);
+                if nums.len() < 4 {
+                    return None;
+                }
+                let mut p = Path::new();
+                for (i, pair) in nums.chunks_exact(2).enumerate() {
+                    let pt = Point::new(pair[0], pair[1]);
+                    if i == 0 {
+                        p.move_to(pt);
+                    } else {
+                        p.line_to(pt);
+                    }
+                }
+                if doc.name(id) == "polygon" {
+                    p.close();
+                }
+                p
+            }
+            _ => return None,
+        };
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    fn emit_path(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
+        if !style.visible || path.is_empty() {
+            return;
+        }
+        let bbox = path.bounds();
+        if style.fill != SpecPaint::None {
+            if let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp) {
+                self.commands.push(SceneCommand::Fill(FillCommand {
+                    path: path.clone(),
+                    transform: t,
+                    paint,
+                    rule: style.fill_rule,
+                }));
+            }
+        }
+        if style.stroke != SpecPaint::None && style.stroke_width > 0.0 {
+            if let Some(paint) =
+                self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
+            {
+                self.commands.push(SceneCommand::Stroke(StrokeCommand {
+                    path: path.clone(),
+                    transform: t,
+                    paint,
+                    style: StrokeStyle {
+                        width: style.stroke_width,
+                        cap: style.cap,
+                        join: style.join,
+                        miter_limit: style.miter_limit,
+                        dash_array: normalized_dash(&style.dash),
+                        dash_offset: style.dash_offset,
+                    },
+                }));
+            }
+        }
+    }
+
+    fn resolve_paint(
+        &self,
+        spec: &SpecPaint,
+        opacity: f32,
+        style: &Style,
+        bbox: Option<Rect>,
+        vp: Viewport,
+    ) -> Option<Paint> {
+        match spec {
+            SpecPaint::None => None,
+            SpecPaint::Color(c) => Some(Paint::Solid(c.with_opacity(opacity))),
+            SpecPaint::CurrentColor => Some(Paint::Solid(style.color.with_opacity(opacity))),
+            SpecPaint::Url(target, fallback) => {
+                if let Some(id) = self.doc.resolve_fragment(target) {
+                    if matches!(self.doc.name(id), "linearGradient" | "radialGradient") {
+                        return self.gradient(id, opacity, style, bbox, vp);
+                    }
+                }
+                match fallback.as_deref() {
+                    Some(SpecPaint::Url(..)) | None => None,
+                    Some(f) => self.resolve_paint(f, opacity, style, bbox, vp),
+                }
+            }
+        }
+    }
+
+    /// The gradient and the gradients it inherits from via `href`.
+    fn gradient_chain(&self, id: NodeId) -> Vec<NodeId> {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while chain.len() < 16 {
+            match self.doc.href(cur).and_then(|h| self.doc.resolve_fragment(h)) {
+                Some(next)
+                    if !chain.contains(&next) && matches!(self.doc.name(next), "linearGradient" | "radialGradient") =>
+                {
+                    chain.push(next);
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        chain
+    }
+
+    fn gradient(&self, id: NodeId, opacity: f32, style: &Style, bbox: Option<Rect>, vp: Viewport) -> Option<Paint> {
+        let doc = self.doc;
+        let chain = self.gradient_chain(id);
+        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+
+        let stops_owner = chain
+            .iter()
+            .copied()
+            .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
+        let mut stops = Vec::new();
+        let mut prev = 0.0f32;
+        for s in doc.element_children(stops_owner).filter(|&c| doc.name(c) == "stop") {
+            let offset = doc.attr(s, "offset").and_then(parse_opacity).unwrap_or(0.0).max(prev);
+            prev = offset;
+            let stop_color = doc.prop(s, "stop-color").map(str::trim);
+            let base = match stop_color {
+                Some(v) if v.eq_ignore_ascii_case("currentcolor") => {
+                    doc.prop(s, "color").and_then(parse_color).unwrap_or(style.color)
+                }
+                Some(v) => parse_color(v).unwrap_or(Color::BLACK),
+                None => Color::BLACK,
+            };
+            let so = doc.prop(s, "stop-opacity").and_then(parse_opacity).unwrap_or(1.0);
+            let a = base.a as f32 / 255.0 * so * opacity;
+            stops.push(GradientStop {
+                offset,
+                color: set_alpha(base, a),
+            });
+        }
+        if stops.is_empty() {
+            return None;
+        }
+
+        let bbox_units = attr("gradientUnits").map(str::trim) != Some("userSpaceOnUse");
+        let gt = attr("gradientTransform").and_then(Transform::parse).unwrap_or_default();
+        let spread = match attr("spreadMethod").map(str::trim) {
+            Some("reflect") => SpreadMethod::Reflect,
+            Some("repeat") => SpreadMethod::Repeat,
+            _ => SpreadMethod::Pad,
+        };
+        let transform = if bbox_units {
+            let b = bbox?;
+            if b.width() <= 0.0 || b.height() <= 0.0 {
+                return None;
+            }
+            Transform::from_bbox(b) * gt
+        } else {
+            gt
+        };
+        let coord = |name: &str, default: Length, reference: f32| -> f32 {
+            let l = attr(name).and_then(Length::parse).unwrap_or(default);
+            if bbox_units {
+                l.resolve(style.font_size, 1.0)
+            } else {
+                l.resolve(style.font_size, reference)
+            }
+        };
+        use crate::style::Unit::Percent;
+        let pct = |v: f32| Length::new(v, Percent);
+        if doc.name(id) == "linearGradient" {
+            Some(Paint::LinearGradient(LinearGradient {
+                x1: coord("x1", pct(0.0), vp.w),
+                y1: coord("y1", pct(0.0), vp.h),
+                x2: coord("x2", pct(100.0), vp.w),
+                y2: coord("y2", pct(0.0), vp.h),
+                stops,
+                spread,
+                transform,
+            }))
+        } else {
+            let cx = coord("cx", pct(50.0), vp.w);
+            let cy = coord("cy", pct(50.0), vp.h);
+            let r = coord("r", pct(50.0), vp.diag());
+            let fx = if attr("fx").is_some() {
+                coord("fx", pct(50.0), vp.w)
+            } else {
+                cx
+            };
+            let fy = if attr("fy").is_some() {
+                coord("fy", pct(50.0), vp.h)
+            } else {
+                cy
+            };
+            let fr = coord("fr", pct(0.0), vp.diag());
+            if r < 0.0 || fr < 0.0 {
+                return None;
+            }
+            Some(Paint::RadialGradient(RadialGradient {
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                fr,
+                stops,
+                spread,
+                transform,
+            }))
+        }
+    }
+
+    /// Geometric bounding box of an element in its own user space.
+    fn node_bbox(&self, id: NodeId, vp: Viewport, depth: usize) -> Option<Rect> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let doc = self.doc;
+        let name = doc.name(id);
+        if SHAPES.contains(&name) {
+            return self.shape_path(id, vp, 16.0).and_then(|p| p.bounds());
+        }
+        let union_children = |b: &Self| -> Option<Rect> {
+            let mut r: Option<Rect> = None;
+            for c in doc.element_children(id) {
+                if doc.prop(c, "display") == Some("none") || !is_renderable(doc.name(c)) {
+                    continue;
+                }
+                if let Some(cb) = b.node_bbox(c, vp, depth + 1) {
+                    let cb = if doc.name(c) == "svg" {
+                        cb
+                    } else {
+                        cb.transform(&b.transform_attr(c))
+                    };
+                    r = Some(match r {
+                        Some(r) => r.union(&cb),
+                        None => cb,
+                    });
+                }
+            }
+            r
+        };
+        match name {
+            "g" | "a" | "switch" | "svg" => union_children(self),
+            "use" => {
+                let target = doc.href(id).and_then(|h| doc.resolve_fragment(h))?;
+                if target == id {
+                    return None;
+                }
+                let x = self.length_attr(id, "x", 16.0, vp.w).unwrap_or(0.0);
+                let y = self.length_attr(id, "y", 16.0, vp.h).unwrap_or(0.0);
+                let tb = self.node_bbox(target, vp, depth + 1)?;
+                Some(tb.transform(&(Transform::translate(x, y) * self.transform_attr(target))))
+            }
+            "text" => {
+                let style = Style::initial(Color::BLACK);
+                let mut r: Option<Rect> = None;
+                for (path, _) in self.text_paths(id, &style, vp) {
+                    if let Some(b) = path.bounds() {
+                        r = Some(r.map_or(b, |r| r.union(&b)));
+                    }
+                }
+                r
+            }
+            _ => None,
+        }
+    }
+
+    fn build_clip(&mut self, clip_id: NodeId, referencing: NodeId, t: &Transform, vp: Viewport) -> ClipPath {
+        if self.clip_stack.contains(&clip_id) || self.clip_stack.len() > 32 {
+            return ClipPath::default(); // cyclic: clip everything
+        }
+        self.clip_stack.push(clip_id);
+        let doc = self.doc;
+        let mut base = *t * self.transform_attr(clip_id);
+        let bbox_units = doc.attr(clip_id, "clipPathUnits").map(str::trim) == Some("objectBoundingBox");
+        let mut valid = true;
+        if bbox_units {
+            match self.node_bbox(referencing, vp, 0) {
+                Some(b) if b.width() > 0.0 && b.height() > 0.0 => base = base * Transform::from_bbox(b),
+                _ => valid = false,
+            }
+        }
+        let mut shapes = Vec::new();
+        if valid {
+            let clip_style = self.cascade(&Style::initial(Color::BLACK), clip_id, vp);
+            for child in doc.element_children(clip_id) {
+                if doc.prop(child, "display") == Some("none") {
+                    continue;
+                }
+                let cstyle = self.cascade(&clip_style, child, vp);
+                if !cstyle.visible {
+                    continue;
+                }
+                let ct = base * self.transform_attr(child);
+                match doc.name(child) {
+                    "use" => {
+                        let target = match doc.href(child).and_then(|h| doc.resolve_fragment(h)) {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        if !SHAPES.contains(&doc.name(target)) && doc.name(target) != "text" {
+                            continue;
+                        }
+                        let tstyle = self.cascade(&cstyle, target, vp);
+                        let x = self.length_attr(child, "x", 16.0, vp.w).unwrap_or(0.0);
+                        let y = self.length_attr(child, "y", 16.0, vp.h).unwrap_or(0.0);
+                        let tt = ct * Transform::translate(x, y) * self.transform_attr(target);
+                        self.push_clip_geometry(target, &tstyle, tt, vp, &mut shapes);
+                    }
+                    _ => self.push_clip_geometry(child, &cstyle, ct, vp, &mut shapes),
+                }
+            }
+        }
+        let nested = doc
+            .prop(clip_id, "clip-path")
+            .and_then(parse_url)
+            .and_then(|(target, _)| doc.resolve_fragment(target))
+            .filter(|&c| doc.name(c) == "clipPath")
+            .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
+        self.clip_stack.pop();
+        ClipPath { shapes, clip: nested }
+    }
+
+    fn push_clip_geometry(&self, id: NodeId, style: &Style, t: Transform, vp: Viewport, out: &mut Vec<ClipShape>) {
+        let name = self.doc.name(id);
+        if SHAPES.contains(&name) {
+            if let Some(path) = self.shape_path(id, vp, style.font_size) {
+                out.push(ClipShape {
+                    path,
+                    transform: t,
+                    rule: style.clip_rule,
+                });
+            }
+        } else if name == "text" {
+            for (path, _) in self.text_paths(id, style, vp) {
+                out.push(ClipShape {
+                    path,
+                    transform: t,
+                    rule: FillRule::NonZero,
+                });
+            }
+        }
+    }
+
+    /// Collects positioned text outlines (path in the text element's user
+    /// space, plus the style of the run).
+    fn text_paths(&self, id: NodeId, style: &Style, vp: Viewport) -> Vec<(Path, Style)> {
+        let outliner = match self.outliner {
+            Some(o) => o,
+            None => return Vec::new(),
+        };
+        let mut runs: Vec<TextRun> = Vec::new();
+        self.collect_runs(id, style, vp, &mut runs, 0);
+        collapse_whitespace(&mut runs);
+
+        // Only the first value of `x` / `y` lists is used.
+        let first_coord = |id: NodeId, name: &str, r: f32| -> Option<f32> {
+            let v = self.doc.attr(id, name)?;
+            let first = v
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .find(|t| !t.is_empty())?;
+            Length::parse(first)
+                .map(|l| l.resolve(style.font_size, r))
+                .filter(|v| v.is_finite())
+        };
+        let first_x = |id: NodeId, r: f32| first_coord(id, "x", r);
+        let first_y = |id: NodeId, r: f32| first_coord(id, "y", r);
+        let mut pen_x = first_x(id, vp.w).unwrap_or(0.0);
+        let mut pen_y = first_y(id, vp.h).unwrap_or(0.0);
+
+        // Group runs into chunks (a new chunk starts at absolute positioning).
+        let mut out = Vec::new();
+        let mut chunk: Vec<(Path, f32, Style, f32)> = Vec::new(); // path, x, style, y
+        let mut chunk_width = 0.0f32;
+        let flush = |chunk: &mut Vec<(Path, f32, Style, f32)>, width: f32, out: &mut Vec<(Path, Style)>| {
+            if let Some(first) = chunk.first() {
+                let shift = match first.2.anchor {
+                    Anchor::Start => 0.0,
+                    Anchor::Middle => -width / 2.0,
+                    Anchor::End => -width,
+                };
+                for (path, x, st, y) in chunk.drain(..) {
+                    out.push((path.transform(&Transform::translate(x + shift, y)), st));
+                }
+            }
+        };
+        for run in runs {
+            let new_x = run.pos_owner.and_then(|o| first_x(o, vp.w));
+            let new_y = run.pos_owner.and_then(|o| first_y(o, vp.h));
+            if new_x.is_some() || new_y.is_some() {
+                flush(&mut chunk, chunk_width, &mut out);
+                chunk_width = 0.0;
+                if let Some(x) = new_x {
+                    pen_x = x;
+                }
+                if let Some(y) = new_y {
+                    pen_y = y;
+                }
+            }
+            if run.text.is_empty() {
+                continue;
+            }
+            let req = TextRequest {
+                text: &run.text,
+                font_family: &run.style.font_family,
+                font_size: run.style.font_size,
+                font_weight: run.style.font_weight,
+                italic: run.style.italic,
+            };
+            if let Some(outline) = outliner.outline(&req) {
+                let adv = if outline.advance.is_finite() {
+                    outline.advance
+                } else {
+                    0.0
+                };
+                chunk.push((outline.path, pen_x, run.style.clone(), pen_y));
+                pen_x += adv;
+                chunk_width += adv;
+            }
+        }
+        flush(&mut chunk, chunk_width, &mut out);
+        out
+    }
+
+    fn collect_runs(&self, id: NodeId, style: &Style, vp: Viewport, runs: &mut Vec<TextRun>, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        let doc = self.doc;
+        let mut first_in_element = depth > 0;
+        for &c in doc.children(id) {
+            if let Some(text) = doc.text(c) {
+                runs.push(TextRun {
+                    text: text.to_string(),
+                    style: style.clone(),
+                    pos_owner: if first_in_element { Some(id) } else { None },
+                });
+                first_in_element = false;
+            } else if doc.name(c) == "tspan" {
+                if doc.prop(c, "display") == Some("none") {
+                    continue;
+                }
+                let st = self.cascade(style, c, vp);
+                self.collect_runs(c, &st, vp, runs, depth + 1);
+            }
+        }
+    }
+
+    fn render_text(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
+        for (path, st) in self.text_paths(id, style, vp) {
+            self.emit_path(&path, &st, t, vp, paint_opacity);
+        }
+    }
+}
+
+struct TextRun {
+    text: String,
+    style: Style,
+    /// Element whose `x`/`y` attributes position this run (first run of a tspan).
+    pos_owner: Option<NodeId>,
+}
+
+/// Applies `xml:space="default"` whitespace handling across runs.
+fn collapse_whitespace(runs: &mut [TextRun]) {
+    let mut prev_space = true; // trims leading whitespace
+    for run in runs.iter_mut() {
+        let mut s = String::with_capacity(run.text.len());
+        for ch in run.text.chars() {
+            let ch = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
+            if ch == ' ' {
+                if !prev_space {
+                    s.push(' ');
+                }
+                prev_space = true;
+            } else {
+                s.push(ch);
+                prev_space = false;
+            }
+        }
+        run.text = s;
+    }
+    if let Some(last) = runs.iter_mut().rev().find(|r| !r.text.is_empty()) {
+        while last.text.ends_with(' ') {
+            last.text.pop();
+        }
+    }
+}
+
+/// Repeats odd-length dash arrays and drops all-zero arrays.
+fn normalized_dash(d: &[f32]) -> Vec<f32> {
+    if d.is_empty() || d.iter().sum::<f32>() <= 0.0 {
+        return Vec::new();
+    }
+    let mut v = d.to_vec();
+    if v.len() % 2 == 1 {
+        v.extend_from_slice(d);
+    }
+    v
+}
+
+/// Replaces a color's alpha with a 0..=1 float.
+fn set_alpha(c: Color, a: f32) -> Color {
+    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+    Color {
+        a: (a * 255.0).round() as u8,
+        ..c
+    }
+}

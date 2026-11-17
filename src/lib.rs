@@ -1,0 +1,612 @@
+//! # svg4rust
+//!
+//! A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
+//! anti-aliased software rasterizer.
+//!
+//! * **Parse** an SVG document with [`SvgDocument::parse`]. Parsing is
+//!   hardened against malicious input: node, depth and reference-expansion
+//!   limits ([`ParseOptions`]), cyclic `<use>` detection, no entity
+//!   expansion, and rejection of external references.
+//! * **Flatten** it into a resolved draw list for GPU renderers with
+//!   [`SvgDocument::flatten`] → [`VectorScene`].
+//! * **Rasterize** it on the CPU with [`SvgDocument::render_rgba`] →
+//!   [`Pixmap`] (tight straight-alpha `RGBA8`).
+//!
+//! ```
+//! use svg4rust::{Color, SvgDocument};
+//!
+//! let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+//!     <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
+//! </svg>"#;
+//! let doc = SvgDocument::parse(svg).unwrap();
+//!
+//! // CPU: a 48x48 RGBA8 image, with `currentColor` = red.
+//! let pixmap = doc.render_rgba(48, 48, Color::rgb(255, 0, 0));
+//! assert_eq!(pixmap.data().len(), 48 * 48 * 4);
+//!
+//! // GPU: a resolved list of paths, paints and layers.
+//! let scene = doc.flatten(48, 48, Color::BLACK);
+//! assert!(!scene.commands.is_empty());
+//! ```
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod geometry;
+mod lexer;
+pub mod path;
+pub mod raster;
+pub mod scene;
+pub mod stroke;
+pub mod style;
+pub mod transform;
+mod xml;
+
+use std::collections::HashMap;
+use std::fmt;
+
+pub use geometry::{Point, Polyline, Rect};
+pub use path::{Path, PathError, PathSegment};
+pub use raster::{render_scene, Pixmap};
+pub use scene::{
+    ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Paint, RadialGradient,
+    SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
+};
+pub use stroke::{LineCap, LineJoin, StrokeStyle};
+pub use style::{Color, FillRule};
+pub use transform::{AspectRatio, Transform, ViewBox};
+
+use style::{parse_url, CssRule, PRESENTATION_ATTRS};
+use xml::{NodeId, NodeKind};
+
+/// Errors produced while parsing or rendering an SVG document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SvgError {
+    /// The input is not valid UTF-8.
+    InvalidUtf8,
+    /// The input exceeds [`ParseOptions::max_input_bytes`].
+    InputTooLarge {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// Malformed XML.
+    Xml {
+        /// Byte offset of the error.
+        position: usize,
+        /// Description.
+        message: String,
+    },
+    /// The root element is not `<svg>`.
+    NotSvg,
+    /// More elements than [`ParseOptions::max_nodes`].
+    TooManyNodes {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// Element nesting (including through references) deeper than [`ParseOptions::max_depth`].
+    TooDeep {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// Reference expansion (`<use>`, `clip-path`) would exceed
+    /// [`ParseOptions::max_expanded_nodes`] ("billion laughs" guard).
+    ExpansionLimit {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// A reference cycle (e.g. a `<use>` that ends up referencing itself).
+    CyclicReference {
+        /// The `id` at which the cycle was detected.
+        id: String,
+    },
+    /// A reference to an external resource (only local `#id` fragments are allowed).
+    ExternalReference {
+        /// The offending reference.
+        href: String,
+    },
+    /// The requested output size is zero or exceeds [`raster::MAX_PIXELS`].
+    InvalidSize {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
+}
+
+impl fmt::Display for SvgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SvgError::InvalidUtf8 => write!(f, "input is not valid UTF-8"),
+            SvgError::InputTooLarge { limit } => write!(f, "input exceeds {limit} bytes"),
+            SvgError::Xml { position, message } => write!(f, "XML error at byte {position}: {message}"),
+            SvgError::NotSvg => write!(f, "root element is not <svg>"),
+            SvgError::TooManyNodes { limit } => write!(f, "document has more than {limit} nodes"),
+            SvgError::TooDeep { limit } => write!(f, "document nesting exceeds depth {limit}"),
+            SvgError::ExpansionLimit { limit } => {
+                write!(f, "reference expansion exceeds {limit} nodes")
+            }
+            SvgError::CyclicReference { id } => write!(f, "cyclic reference involving #{id}"),
+            SvgError::ExternalReference { href } => write!(f, "external reference rejected: {href}"),
+            SvgError::InvalidSize { width, height } => write!(f, "invalid output size {width}x{height}"),
+        }
+    }
+}
+
+impl std::error::Error for SvgError {}
+
+/// Limits and policies applied while parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Maximum input size in bytes.
+    pub max_input_bytes: usize,
+    /// Maximum number of XML nodes (elements + text nodes).
+    pub max_nodes: usize,
+    /// Maximum nesting depth, both in the XML tree and through references.
+    pub max_depth: usize,
+    /// Maximum number of elements after expanding all `<use>` and
+    /// `clip-path` references.
+    pub max_expanded_nodes: usize,
+    /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
+    /// When `false`, they are silently ignored instead.
+    pub reject_external_references: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_nodes: 1_000_000,
+            max_depth: 256,
+            max_expanded_nodes: 2_000_000,
+            reject_external_references: true,
+        }
+    }
+}
+
+/// Options for [`SvgDocument::flatten_with_options`] and
+/// [`SvgDocument::render_rgba_with_options`].
+#[derive(Clone, Copy)]
+pub struct RenderOptions<'a> {
+    /// Curve flattening tolerance in device pixels (CPU rasterizer).
+    pub tolerance: f32,
+    /// Optional text shaper that provides glyph outlines for `<text>`.
+    /// Without one, text is skipped.
+    pub glyph_outliner: Option<&'a dyn GlyphOutliner>,
+}
+
+impl Default for RenderOptions<'_> {
+    fn default() -> Self {
+        RenderOptions {
+            tolerance: 0.1,
+            glyph_outliner: None,
+        }
+    }
+}
+
+impl fmt::Debug for RenderOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("tolerance", &self.tolerance)
+            .field("glyph_outliner", &self.glyph_outliner.is_some())
+            .finish()
+    }
+}
+
+/// A parsed, validated SVG document.
+#[derive(Clone, Debug)]
+pub struct SvgDocument {
+    nodes: Vec<xml::Node>,
+    root: NodeId,
+    ids: HashMap<String, NodeId>,
+    /// Cascaded presentation properties per node (attributes < CSS < `style`).
+    props: Vec<Vec<(String, String)>>,
+    options: ParseOptions,
+    width: f32,
+    height: f32,
+    view_box: Option<ViewBox>,
+    aspect: AspectRatio,
+}
+
+impl SvgDocument {
+    /// Parses an SVG document with default [`ParseOptions`].
+    pub fn parse(svg: &str) -> Result<SvgDocument, SvgError> {
+        Self::parse_with_options(svg, &ParseOptions::default())
+    }
+
+    /// Parses an SVG document from UTF-8 bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<SvgDocument, SvgError> {
+        Self::from_bytes_with_options(data, &ParseOptions::default())
+    }
+
+    /// Parses an SVG document from UTF-8 bytes with custom options.
+    pub fn from_bytes_with_options(data: &[u8], options: &ParseOptions) -> Result<SvgDocument, SvgError> {
+        if data.len() > options.max_input_bytes {
+            return Err(SvgError::InputTooLarge {
+                limit: options.max_input_bytes,
+            });
+        }
+        let s = std::str::from_utf8(data).map_err(|_| SvgError::InvalidUtf8)?;
+        Self::parse_with_options(s, options)
+    }
+
+    /// Parses an SVG document with custom options.
+    pub fn parse_with_options(svg: &str, options: &ParseOptions) -> Result<SvgDocument, SvgError> {
+        if svg.len() > options.max_input_bytes {
+            return Err(SvgError::InputTooLarge {
+                limit: options.max_input_bytes,
+            });
+        }
+        let tree = xml::parse(svg, options.max_nodes, options.max_depth)?;
+        let mut doc = SvgDocument {
+            nodes: tree.nodes,
+            root: tree.root,
+            ids: HashMap::new(),
+            props: Vec::new(),
+            options: options.clone(),
+            width: 100.0,
+            height: 100.0,
+            view_box: None,
+            aspect: AspectRatio::default(),
+        };
+        if doc.name(doc.root) != "svg" {
+            return Err(SvgError::NotSvg);
+        }
+        for id in 0..doc.nodes.len() {
+            if let Some(v) = doc.attr(id, "id") {
+                let v = v.trim().to_string();
+                doc.ids.entry(v).or_insert(id);
+            }
+        }
+        doc.compute_props();
+        doc.validate()?;
+
+        let root = doc.root;
+        doc.view_box = doc.attr(root, "viewBox").and_then(ViewBox::parse);
+        doc.aspect = doc
+            .attr(root, "preserveAspectRatio")
+            .map(AspectRatio::parse)
+            .unwrap_or_default();
+        let dim = |doc: &SvgDocument, name: &str, fallback: f32| -> f32 {
+            match doc.attr(root, name).and_then(style::Length::parse) {
+                Some(l) if l.unit != style::Unit::Percent => {
+                    let v = l.resolve(16.0, fallback);
+                    if v > 0.0 && v.is_finite() {
+                        v
+                    } else {
+                        fallback
+                    }
+                }
+                _ => fallback,
+            }
+        };
+        let (vbw, vbh) = doc.view_box.map_or((100.0, 100.0), |v| (v.width, v.height));
+        doc.width = dim(&doc, "width", vbw);
+        doc.height = dim(&doc, "height", vbh);
+        Ok(doc)
+    }
+
+    /// Intrinsic size in CSS pixels (from `width`/`height`, else the `viewBox`, else 100×100).
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.height)
+    }
+
+    /// The root `viewBox`, if any.
+    pub fn view_box(&self) -> Option<ViewBox> {
+        self.view_box
+    }
+
+    /// The root `preserveAspectRatio`.
+    pub fn aspect_ratio(&self) -> AspectRatio {
+        self.aspect
+    }
+
+    /// Resolves the document into a [`VectorScene`] for a `target_width` ×
+    /// `target_height` pixel viewport. `current_color` is the initial value
+    /// of the CSS `color` property (used by `currentColor`).
+    pub fn flatten(&self, target_width: u32, target_height: u32, current_color: Color) -> VectorScene {
+        self.flatten_with_options(target_width, target_height, current_color, &RenderOptions::default())
+    }
+
+    /// Like [`flatten`](Self::flatten) with custom [`RenderOptions`].
+    pub fn flatten_with_options(
+        &self,
+        target_width: u32,
+        target_height: u32,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) -> VectorScene {
+        scene::build_scene(self, target_width, target_height, current_color, options)
+    }
+
+    /// Renders the document into a straight-alpha `RGBA8` [`Pixmap`].
+    ///
+    /// Returns an empty (0×0) pixmap when the size is zero or exceeds
+    /// [`raster::MAX_PIXELS`]; use [`try_render_rgba`](Self::try_render_rgba)
+    /// to get an error instead.
+    pub fn render_rgba(&self, width: u32, height: u32, current_color: Color) -> Pixmap {
+        self.try_render_rgba(width, height, current_color)
+            .unwrap_or_else(|_| Pixmap::empty())
+    }
+
+    /// Renders the document, failing on invalid output sizes.
+    pub fn try_render_rgba(&self, width: u32, height: u32, current_color: Color) -> Result<Pixmap, SvgError> {
+        self.render_rgba_with_options(width, height, current_color, &RenderOptions::default())
+    }
+
+    /// Renders the document with custom [`RenderOptions`].
+    pub fn render_rgba_with_options(
+        &self,
+        width: u32,
+        height: u32,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) -> Result<Pixmap, SvgError> {
+        let n = width as u64 * height as u64;
+        if n == 0 || n > raster::MAX_PIXELS {
+            return Err(SvgError::InvalidSize { width, height });
+        }
+        let scene = self.flatten_with_options(width, height, current_color, options);
+        Ok(render_scene(&scene, options.tolerance))
+    }
+
+    // ----- internal accessors -------------------------------------------------
+
+    pub(crate) fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub(crate) fn max_depth(&self) -> usize {
+        self.options.max_depth
+    }
+
+    pub(crate) fn max_expanded(&self) -> usize {
+        self.options.max_expanded_nodes
+    }
+
+    /// Element name (empty for text nodes).
+    pub(crate) fn name(&self, id: NodeId) -> &str {
+        match &self.nodes[id].kind {
+            NodeKind::Element { name, .. } => name,
+            NodeKind::Text(_) => "",
+        }
+    }
+
+    pub(crate) fn text(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Text(t) => Some(t),
+            NodeKind::Element { .. } => None,
+        }
+    }
+
+    pub(crate) fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        match &self.nodes[id].kind {
+            NodeKind::Element { attrs, .. } => attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str()),
+            NodeKind::Text(_) => None,
+        }
+    }
+
+    pub(crate) fn href(&self, id: NodeId) -> Option<&str> {
+        self.attr(id, "href").or_else(|| self.attr(id, "xlink:href"))
+    }
+
+    pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.props
+            .get(id)?
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
+        &self.nodes[id].children
+    }
+
+    pub(crate) fn element_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes[id]
+            .children
+            .iter()
+            .copied()
+            .filter(move |&c| matches!(self.nodes[c].kind, NodeKind::Element { .. }))
+    }
+
+    /// Resolves a local `#id` reference.
+    pub(crate) fn resolve_fragment(&self, href: &str) -> Option<NodeId> {
+        let frag = href.trim().strip_prefix('#')?;
+        self.ids.get(frag).copied()
+    }
+
+    // ----- parse-time processing --------------------------------------------
+
+    fn compute_props(&mut self) {
+        let mut rules: Vec<CssRule> = Vec::new();
+        for id in 0..self.nodes.len() {
+            if self.name(id) == "style" {
+                let ty = self.attr(id, "type").unwrap_or("text/css");
+                if ty.is_empty() || ty == "text/css" {
+                    let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
+                    style::parse_stylesheet(&css, &mut rules);
+                }
+            }
+        }
+        rules.sort_by(|a, b| {
+            a.selector
+                .specificity()
+                .cmp(&b.selector.specificity())
+                .then(a.order.cmp(&b.order))
+        });
+        let mut props = Vec::with_capacity(self.nodes.len());
+        for id in 0..self.nodes.len() {
+            let mut list: Vec<(String, String)> = Vec::new();
+            if let NodeKind::Element { name, attrs } = &self.nodes[id].kind {
+                for a in attrs {
+                    if PRESENTATION_ATTRS.contains(&a.name.as_str()) {
+                        list.push((a.name.clone(), a.value.trim().to_string()));
+                    }
+                }
+                if !rules.is_empty() {
+                    let el_id = self.attr(id, "id");
+                    let classes = self.attr(id, "class").unwrap_or("");
+                    for rule in &rules {
+                        if rule.selector.matches(name, el_id, classes) {
+                            list.extend(rule.declarations.iter().cloned());
+                        }
+                    }
+                }
+                if let Some(st) = self.attr(id, "style") {
+                    list.extend(style::parse_declarations(st));
+                }
+            }
+            props.push(list);
+        }
+        self.props = props;
+    }
+
+    /// Classifies a reference: `Ok(Some(target))` for a resolvable local
+    /// fragment, `Ok(None)` for a missing target (or an ignored external
+    /// reference), `Err` for a rejected external reference.
+    fn check_ref(&self, href: &str) -> Result<Option<NodeId>, SvgError> {
+        let h = href.trim();
+        if h.is_empty() {
+            return Ok(None);
+        }
+        if h.starts_with('#') {
+            return Ok(self.resolve_fragment(h));
+        }
+        if self.options.reject_external_references {
+            return Err(SvgError::ExternalReference { href: h.to_string() });
+        }
+        Ok(None)
+    }
+
+    /// Builds the reference graph (tree edges plus `<use>`, gradient `href`
+    /// and `clip-path` edges), rejecting cycles, external references, and
+    /// excessive expansion / depth.
+    fn validate(&self) -> Result<(), SvgError> {
+        let n = self.nodes.len();
+        let mut edges: Vec<Vec<NodeId>> = vec![Vec::new(); n];
+        for (id, slot) in edges.iter_mut().enumerate() {
+            let name = self.name(id);
+            if name.is_empty() {
+                continue;
+            }
+            slot.extend(self.element_children(id));
+            match name {
+                "use" | "linearGradient" | "radialGradient" => {
+                    if let Some(h) = self.href(id) {
+                        if let Some(t) = self.check_ref(h)? {
+                            slot.push(t);
+                        }
+                    }
+                }
+                "image" | "a" | "script" | "feImage" => {}
+                _ => {
+                    if let Some(h) = self.href(id) {
+                        // Unsupported referencing elements (pattern, textPath, …):
+                        // still enforce the external-reference policy.
+                        self.check_ref(h)?;
+                    }
+                }
+            }
+            if let Some(v) = self.prop(id, "clip-path") {
+                if let Some((target, _)) = parse_url(v) {
+                    if let Some(t) = self.check_ref(target)? {
+                        slot.push(t);
+                    }
+                }
+            }
+            for paint in ["fill", "stroke"] {
+                if let Some(v) = self.prop(id, paint) {
+                    if let Some((target, _)) = parse_url(v) {
+                        self.check_ref(target)?;
+                    }
+                }
+            }
+        }
+
+        // Iterative DFS with white/gray/black colouring, memoising the
+        // expanded subtree size and depth of every node.
+        let max_exp = self.options.max_expanded_nodes as u64;
+        let mut state = vec![0u8; n];
+        let mut count = vec![0u64; n];
+        let mut depth = vec![0u32; n];
+        let mut stack: Vec<(NodeId, usize)> = vec![(self.root, 0)];
+        state[self.root] = 1;
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            if *next < edges[node].len() {
+                let child = edges[node][*next];
+                *next += 1;
+                match state[child] {
+                    0 => {
+                        state[child] = 1;
+                        stack.push((child, 0));
+                    }
+                    1 => {
+                        let id = self.attr(child, "id").unwrap_or("").to_string();
+                        return Err(SvgError::CyclicReference { id });
+                    }
+                    _ => {}
+                }
+            } else {
+                let mut c = 1u64;
+                let mut d = 0u32;
+                for &child in &edges[node] {
+                    c = c.saturating_add(count[child]);
+                    d = d.max(depth[child]);
+                }
+                count[node] = c;
+                depth[node] = d.saturating_add(1);
+                state[node] = 2;
+                if c > max_exp {
+                    return Err(SvgError::ExpansionLimit {
+                        limit: self.options.max_expanded_nodes,
+                    });
+                }
+                if depth[node] as usize > self.options.max_depth {
+                    return Err(SvgError::TooDeep {
+                        limit: self.options.max_depth,
+                    });
+                }
+                stack.pop();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intrinsic_size() {
+        let d = SvgDocument::parse(r#"<svg viewBox="0 0 24 12"/>"#).unwrap();
+        assert_eq!(d.size(), (24.0, 12.0));
+        let d = SvgDocument::parse(r#"<svg width="2in" height="10mm"/>"#).unwrap();
+        assert_eq!(d.size().0, 192.0);
+        assert!((d.size().1 - 37.795).abs() < 0.01);
+        let d = SvgDocument::parse(r#"<svg width="100%"/>"#).unwrap();
+        assert_eq!(d.size(), (100.0, 100.0));
+    }
+
+    #[test]
+    fn css_cascade() {
+        let d = SvgDocument::parse(
+            r#"<svg><style>.a { fill: red } #x { fill: blue } rect { fill: green }</style>
+               <rect id="x" class="a" fill="black"/><rect class="a" style="fill: pink"/><rect/></svg>"#,
+        )
+        .unwrap();
+        let rects: Vec<NodeId> = (0..d.nodes.len()).filter(|&i| d.name(i) == "rect").collect();
+        assert_eq!(d.prop(rects[0], "fill"), Some("blue"));
+        assert_eq!(d.prop(rects[1], "fill"), Some("pink"));
+        assert_eq!(d.prop(rects[2], "fill"), Some("green"));
+    }
+
+    #[test]
+    fn not_svg() {
+        assert_eq!(SvgDocument::parse("<html/>").unwrap_err(), SvgError::NotSvg);
+        assert_eq!(
+            SvgDocument::from_bytes(&[0xff, 0xfe]).unwrap_err(),
+            SvgError::InvalidUtf8
+        );
+    }
+}
