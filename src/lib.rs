@@ -43,10 +43,12 @@ mod xml;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
-pub use raster::{render_scene, Pixmap};
+pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
     ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Paint, RadialGradient,
     SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
@@ -55,11 +57,12 @@ pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
 pub use transform::{AspectRatio, Transform, ViewBox};
 
-use style::{parse_url, CssRule, PRESENTATION_ATTRS};
+use style::{CssRule, parse_url};
 use xml::{NodeId, NodeKind};
 
 /// Errors produced while parsing or rendering an SVG document.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SvgError {
     /// The input is not valid UTF-8.
     InvalidUtf8,
@@ -103,6 +106,18 @@ pub enum SvgError {
         /// The offending reference.
         href: String,
     },
+    /// An element has more attributes than [`ParseOptions::max_attributes`].
+    TooManyAttributes {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// Stylesheet matching would exceed [`ParseOptions::max_css_work`].
+    StyleTooComplex {
+        /// Configured limit.
+        limit: usize,
+    },
+    /// Rendering was cancelled through [`RenderOptions::cancel`].
+    Cancelled,
     /// The requested output size is zero or exceeds [`raster::MAX_PIXELS`].
     InvalidSize {
         /// Requested width.
@@ -126,6 +141,9 @@ impl fmt::Display for SvgError {
             }
             SvgError::CyclicReference { id } => write!(f, "cyclic reference involving #{id}"),
             SvgError::ExternalReference { href } => write!(f, "external reference rejected: {href}"),
+            SvgError::TooManyAttributes { limit } => write!(f, "element has more than {limit} attributes"),
+            SvgError::StyleTooComplex { limit } => write!(f, "stylesheet matching exceeds {limit} steps"),
+            SvgError::Cancelled => write!(f, "rendering was cancelled"),
             SvgError::InvalidSize { width, height } => write!(f, "invalid output size {width}x{height}"),
         }
     }
@@ -142,9 +160,15 @@ pub struct ParseOptions {
     pub max_nodes: usize,
     /// Maximum nesting depth, both in the XML tree and through references.
     pub max_depth: usize,
-    /// Maximum number of elements after expanding all `<use>` and
-    /// `clip-path` references.
+    /// Maximum total weight after expanding all `<use>` and `clip-path`
+    /// references. Every element weighs 1 plus 1 per 16 bytes of geometry
+    /// data (`d`, `points`), so heavy paths referenced many times are
+    /// bounded as well as deep reference fan-out ("billion laughs").
     pub max_expanded_nodes: usize,
+    /// Maximum number of attributes on a single element.
+    pub max_attributes: usize,
+    /// Maximum work units spent matching `<style>` rules against elements.
+    pub max_css_work: usize,
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
     /// When `false`, they are silently ignored instead.
     pub reject_external_references: bool,
@@ -156,7 +180,9 @@ impl Default for ParseOptions {
             max_input_bytes: 64 * 1024 * 1024,
             max_nodes: 1_000_000,
             max_depth: 256,
-            max_expanded_nodes: 2_000_000,
+            max_expanded_nodes: 8_000_000,
+            max_attributes: 1024,
+            max_css_work: 50_000_000,
             reject_external_references: true,
         }
     }
@@ -171,6 +197,12 @@ pub struct RenderOptions<'a> {
     /// Optional text shaper that provides glyph outlines for `<text>`.
     /// Without one, text is skipped.
     pub glyph_outliner: Option<&'a dyn GlyphOutliner>,
+    /// Rasterizer resource limits.
+    pub limits: RenderLimits,
+    /// Cooperative cancellation flag, checked between draw commands and
+    /// every few rows. Set it from another thread to bound render time;
+    /// the render then fails with [`SvgError::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 impl Default for RenderOptions<'_> {
@@ -178,6 +210,8 @@ impl Default for RenderOptions<'_> {
         RenderOptions {
             tolerance: 0.1,
             glyph_outliner: None,
+            limits: RenderLimits::default(),
+            cancel: None,
         }
     }
 }
@@ -187,6 +221,8 @@ impl fmt::Debug for RenderOptions<'_> {
         f.debug_struct("RenderOptions")
             .field("tolerance", &self.tolerance)
             .field("glyph_outliner", &self.glyph_outliner.is_some())
+            .field("limits", &self.limits)
+            .field("cancel", &self.cancel)
             .finish()
     }
 }
@@ -198,7 +234,7 @@ pub struct SvgDocument {
     root: NodeId,
     ids: HashMap<String, NodeId>,
     /// Cascaded presentation properties per node (attributes < CSS < `style`).
-    props: Vec<Vec<(String, String)>>,
+    props: Vec<Vec<style::Decl>>,
     options: ParseOptions,
     width: f32,
     height: f32,
@@ -235,7 +271,7 @@ impl SvgDocument {
                 limit: options.max_input_bytes,
             });
         }
-        let tree = xml::parse(svg, options.max_nodes, options.max_depth)?;
+        let tree = xml::parse(svg, options.max_nodes, options.max_depth, options.max_attributes)?;
         let mut doc = SvgDocument {
             nodes: tree.nodes,
             root: tree.root,
@@ -256,7 +292,7 @@ impl SvgDocument {
                 doc.ids.entry(v).or_insert(id);
             }
         }
-        doc.compute_props();
+        doc.compute_props()?;
         doc.validate()?;
 
         let root = doc.root;
@@ -269,11 +305,7 @@ impl SvgDocument {
             match doc.attr(root, name).and_then(style::Length::parse) {
                 Some(l) if l.unit != style::Unit::Percent => {
                     let v = l.resolve(16.0, fallback);
-                    if v > 0.0 && v.is_finite() {
-                        v
-                    } else {
-                        fallback
-                    }
+                    if v > 0.0 && v.is_finite() { v } else { fallback }
                 }
                 _ => fallback,
             }
@@ -345,7 +377,18 @@ impl SvgDocument {
             return Err(SvgError::InvalidSize { width, height });
         }
         let scene = self.flatten_with_options(width, height, current_color, options);
-        Ok(render_scene(&scene, options.tolerance))
+        if options
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(SvgError::Cancelled);
+        }
+        let raster = RasterOptions {
+            tolerance: options.tolerance,
+            limits: options.limits,
+            cancel: options.cancel,
+        };
+        render_scene_with_options(&scene, &raster)
     }
 
     // ----- internal accessors -------------------------------------------------
@@ -389,12 +432,7 @@ impl SvgDocument {
     }
 
     pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.props
-            .get(id)?
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        self.props.get(id)?.iter().find(|(n, _)| *n == name).map(|(_, v)| &**v)
     }
 
     pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
@@ -417,11 +455,18 @@ impl SvgDocument {
 
     // ----- parse-time processing --------------------------------------------
 
-    fn compute_props(&mut self) {
+    /// Computes the cascaded presentation properties of every element:
+    /// presentation attributes < `<style>` rules (by specificity, then
+    /// source order) < inline `style`.
+    ///
+    /// Rules are indexed by id, class and tag so each element only tests
+    /// candidate rules; universal rules are folded once. The total matching
+    /// work is bounded by [`ParseOptions::max_css_work`].
+    fn compute_props(&mut self) -> Result<(), SvgError> {
         let mut rules: Vec<CssRule> = Vec::new();
         for id in 0..self.nodes.len() {
             if self.name(id) == "style" {
-                let ty = self.attr(id, "type").unwrap_or("text/css");
+                let ty = self.attr(id, "type").unwrap_or("text/css").trim();
                 if ty.is_empty() || ty == "text/css" {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
                     style::parse_stylesheet(&css, &mut rules);
@@ -434,31 +479,103 @@ impl SvgDocument {
                 .cmp(&b.selector.specificity())
                 .then(a.order.cmp(&b.order))
         });
+
+        // Index: universal rules folded into one block; others bucketed.
+        let mut universal: Vec<style::Decl> = Vec::new();
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_class: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_tag: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, rule) in rules.iter().enumerate() {
+            let sel = &rule.selector;
+            if let Some(id) = &sel.id {
+                by_id.entry(id.as_str()).or_default().push(i);
+            } else if let Some(class) = sel.classes.first() {
+                by_class.entry(class.as_str()).or_default().push(i);
+            } else if let Some(tag) = &sel.tag {
+                by_tag.entry(tag.as_str()).or_default().push(i);
+            } else {
+                for (n, v) in rule.declarations.iter() {
+                    set_prop(&mut universal, n, v);
+                }
+            }
+        }
+
+        let budget = self.options.max_css_work;
+        let mut work = 0usize;
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut class_list: Vec<&str> = Vec::new();
         let mut props = Vec::with_capacity(self.nodes.len());
         for id in 0..self.nodes.len() {
-            let mut list: Vec<(String, String)> = Vec::new();
+            let mut list: Vec<style::Decl> = Vec::new();
             if let NodeKind::Element { name, attrs } = &self.nodes[id].kind {
                 for a in attrs {
-                    if PRESENTATION_ATTRS.contains(&a.name.as_str()) {
-                        list.push((a.name.clone(), a.value.trim().to_string()));
+                    if let Some(n) = style::presentation_name(&a.name)
+                        && a.value.len() <= style::MAX_PROPERTY_LEN
+                    {
+                        set_prop(&mut list, n, &Arc::from(a.value.trim()));
                     }
                 }
                 if !rules.is_empty() {
-                    let el_id = self.attr(id, "id");
+                    for (n, v) in &universal {
+                        work = work.saturating_add(1 + v.len() / 32);
+                        set_prop(&mut list, n, v);
+                    }
+                    let el_id = self.attr(id, "id").map(str::trim);
                     let classes = self.attr(id, "class").unwrap_or("");
-                    for rule in &rules {
-                        if rule.selector.matches(name, el_id, classes) {
-                            list.extend(rule.declarations.iter().cloned());
+                    class_list.clear();
+                    class_list.extend(classes.split_ascii_whitespace());
+                    work = work.saturating_add(class_list.len());
+                    class_list.sort_unstable();
+                    class_list.dedup();
+                    candidates.clear();
+                    let mut add = |v: &Vec<usize>, work: &mut usize| {
+                        *work = work.saturating_add(v.len());
+                        if *work <= budget {
+                            candidates.extend_from_slice(v);
                         }
+                    };
+                    if let Some(v) = el_id.and_then(|i| by_id.get(i)) {
+                        add(v, &mut work);
+                    }
+                    for class in &class_list {
+                        if let Some(v) = by_class.get(class) {
+                            add(v, &mut work);
+                        }
+                    }
+                    if let Some(v) = by_tag.get(name.as_str()) {
+                        add(v, &mut work);
+                    }
+                    if work > budget {
+                        return Err(SvgError::StyleTooComplex { limit: budget });
+                    }
+                    // Indices follow the sorted (specificity, order) rule list.
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    for &ri in &candidates {
+                        let rule = &rules[ri];
+                        work = work.saturating_add(1 + rule.selector.classes.len());
+                        if rule.selector.matches_sorted(name, el_id, &class_list) {
+                            for (n, v) in rule.declarations.iter() {
+                                work = work.saturating_add(1 + v.len() / 32);
+                                set_prop(&mut list, n, v);
+                            }
+                        }
+                    }
+                    if work > budget {
+                        return Err(SvgError::StyleTooComplex { limit: budget });
                     }
                 }
                 if let Some(st) = self.attr(id, "style") {
-                    list.extend(style::parse_declarations(st));
+                    for (n, v) in style::filter_declarations(style::parse_declarations(st)) {
+                        set_prop(&mut list, n, &v);
+                    }
                 }
             }
+            list.shrink_to_fit();
             props.push(list);
         }
         self.props = props;
+        Ok(())
     }
 
     /// Classifies a reference: `Ok(Some(target))` for a resolvable local
@@ -492,10 +609,10 @@ impl SvgDocument {
             slot.extend(self.element_children(id));
             match name {
                 "use" | "linearGradient" | "radialGradient" => {
-                    if let Some(h) = self.href(id) {
-                        if let Some(t) = self.check_ref(h)? {
-                            slot.push(t);
-                        }
+                    if let Some(h) = self.href(id)
+                        && let Some(t) = self.check_ref(h)?
+                    {
+                        slot.push(t);
                     }
                 }
                 "image" | "a" | "script" | "feImage" => {}
@@ -507,18 +624,17 @@ impl SvgDocument {
                     }
                 }
             }
-            if let Some(v) = self.prop(id, "clip-path") {
-                if let Some((target, _)) = parse_url(v) {
-                    if let Some(t) = self.check_ref(target)? {
-                        slot.push(t);
-                    }
-                }
+            if let Some(v) = self.prop(id, "clip-path")
+                && let Some((target, _)) = parse_url(v)
+                && let Some(t) = self.check_ref(target)?
+            {
+                slot.push(t);
             }
             for paint in ["fill", "stroke"] {
-                if let Some(v) = self.prop(id, paint) {
-                    if let Some((target, _)) = parse_url(v) {
-                        self.check_ref(target)?;
-                    }
+                if let Some(v) = self.prop(id, paint)
+                    && let Some((target, _)) = parse_url(v)
+                {
+                    self.check_ref(target)?;
                 }
             }
         }
@@ -547,7 +663,7 @@ impl SvgDocument {
                     _ => {}
                 }
             } else {
-                let mut c = 1u64;
+                let mut c = geometry_weight(self, node);
                 let mut d = 0u32;
                 for &child in &edges[node] {
                     c = c.saturating_add(count[child]);
@@ -570,6 +686,20 @@ impl SvgDocument {
             }
         }
         Ok(())
+    }
+}
+
+/// Expansion weight of one element: 1, plus 1 per 16 bytes of geometry data.
+fn geometry_weight(doc: &SvgDocument, id: NodeId) -> u64 {
+    let len = doc.attr(id, "d").map_or(0, str::len) + doc.attr(id, "points").map_or(0, str::len);
+    1 + (len / 16) as u64
+}
+
+/// Inserts or replaces a property in a cascaded property list.
+fn set_prop(list: &mut Vec<style::Decl>, name: &'static str, value: &Arc<str>) {
+    match list.iter_mut().find(|(n, _)| *n == name) {
+        Some(slot) => slot.1 = Arc::clone(value),
+        None => list.push((name, Arc::clone(value))),
     }
 }
 
@@ -605,7 +735,7 @@ mod tests {
     fn not_svg() {
         assert_eq!(SvgDocument::parse("<html/>").unwrap_err(), SvgError::NotSvg);
         assert_eq!(
-            SvgDocument::from_bytes(&[0xff, 0xfe]).unwrap_err(),
+            SvgDocument::from_bytes(b"<svg>\xff</svg>").unwrap_err(),
             SvgError::InvalidUtf8
         );
     }

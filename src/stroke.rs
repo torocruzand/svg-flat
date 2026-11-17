@@ -5,8 +5,9 @@
 //! segment contributes a quad, every join and cap a small polygon; because
 //! all polygons share the same orientation, overlaps never cancel out.
 
-use crate::geometry::{signed_area, Point, Polyline};
+use crate::geometry::{Point, Polyline, signed_area};
 use crate::path::Path;
+use std::sync::Arc;
 
 /// Shape used at the ends of open subpaths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -44,7 +45,7 @@ pub struct StrokeStyle {
     /// Miter limit (ratio of miter length to stroke width, ≥ 1).
     pub miter_limit: f32,
     /// Dash pattern (empty = solid). Already normalised to an even count.
-    pub dash_array: Vec<f32>,
+    pub dash_array: Arc<[f32]>,
     /// Dash offset.
     pub dash_offset: f32,
 }
@@ -56,7 +57,7 @@ impl Default for StrokeStyle {
             cap: LineCap::Butt,
             join: LineJoin::Miter,
             miter_limit: 4.0,
-            dash_array: Vec::new(),
+            dash_array: Arc::from([]),
             dash_offset: 0.0,
         }
     }
@@ -114,7 +115,7 @@ pub fn dash_polylines(polys: &[Polyline], dash_array: &[f32], dash_offset: f32) 
             guard += 1;
         }
         let mut remaining = pattern[idx] - pos;
-        let mut on = idx % 2 == 0;
+        let mut on = idx.is_multiple_of(2);
         let first_out = out.len();
         let started_on = on;
         let mut current: Vec<Point> = if on { vec![pts[0]] } else { Vec::new() };
@@ -174,52 +175,98 @@ fn dedupe(points: &[Point]) -> Vec<Point> {
         if !p.is_finite() {
             continue;
         }
-        if out.last().map_or(true, |l: &Point| l.distance(p) > 1e-5) {
+        if out.last().is_none_or(|l: &Point| l.distance(p) > 1e-5) {
             out.push(p);
         }
     }
     out
 }
 
-fn push_poly(out: &mut Vec<Vec<Point>>, mut poly: Vec<Point>) {
-    let area = signed_area(&poly);
-    if area.abs() < 1e-12 {
-        return;
-    }
-    if area < 0.0 {
-        poly.reverse();
-    }
-    out.push(poly);
+/// Default cap on the number of outline points [`stroke_polylines`] may
+/// produce (16M points ≈ 128 MiB).
+pub const DEFAULT_MAX_STROKE_POINTS: usize = 1 << 24;
+
+/// Maximum number of segments used for a full circle (caps) or a 180° arc
+/// (round joins). Bounds per-vertex work regardless of stroke width.
+const MAX_CIRCLE_SEGMENTS: usize = 256;
+
+/// Collects positively oriented outline polygons under a point budget.
+struct Sink {
+    out: Vec<Vec<Point>>,
+    points: usize,
+    max_points: usize,
 }
 
-fn circle_segments(r: f32, tolerance: f32) -> usize {
-    // Use a finer tolerance than for curves: caps and joins are small and
-    // their area error is very visible.
+impl Sink {
+    /// Adds a polygon; returns `false` once the budget is exhausted.
+    fn push(&mut self, mut poly: Vec<Point>) -> bool {
+        let area = signed_area(&poly);
+        if !area.is_finite() || area.abs() < 1e-12 {
+            return true;
+        }
+        self.points += poly.len();
+        if self.points > self.max_points {
+            return false;
+        }
+        if area < 0.0 {
+            poly.reverse();
+        }
+        self.out.push(poly);
+        true
+    }
+}
+
+/// Angular step that keeps an arc of radius `r` within `tolerance`.
+fn arc_step(r: f32, tolerance: f32) -> f32 {
+    // Caps and joins are small and their area error is very visible, so use
+    // a finer tolerance than for curves.
     let tol = (tolerance * 0.25).max(1e-4);
     if r <= tol {
-        return 16;
+        return std::f32::consts::TAU / 16.0;
     }
     let step = 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos();
-    ((std::f32::consts::TAU / step).ceil() as usize).clamp(16, 512)
+    step.max(std::f32::consts::TAU / MAX_CIRCLE_SEGMENTS as f32)
 }
 
 fn circle(c: Point, r: f32, tolerance: f32) -> Vec<Point> {
-    let n = circle_segments(r, tolerance);
-    (0..n)
-        .map(|i| {
-            let a = i as f32 / n as f32 * std::f32::consts::TAU;
-            Point::new(c.x + r * a.cos(), c.y + r * a.sin())
-        })
-        .collect()
+    let n = ((std::f32::consts::TAU / arc_step(r, tolerance)).ceil() as usize).clamp(16, MAX_CIRCLE_SEGMENTS);
+    Vec::from_fn(n, |i| {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+    })
 }
 
 /// Expands polylines into stroke outline polygons (fill with non-zero).
+///
+/// Returns an empty list if the outline would exceed
+/// [`DEFAULT_MAX_STROKE_POINTS`]; use [`stroke_polylines_limited`] to choose
+/// the budget and detect that case.
 pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32) -> Vec<Vec<Point>> {
-    let mut out = Vec::new();
+    stroke_polylines_limited(polys, style, tolerance, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default()
+}
+
+/// Expands polylines into stroke outline polygons, or returns `None` if the
+/// outline would need more than `max_points` points.
+pub fn stroke_polylines_limited(
+    polys: &[Polyline],
+    style: &StrokeStyle,
+    tolerance: f32,
+    max_points: usize,
+) -> Option<Vec<Vec<Point>>> {
+    let mut sink = Sink {
+        out: Vec::new(),
+        points: 0,
+        max_points,
+    };
     let hw = style.width * 0.5;
     if !hw.is_finite() || hw <= 0.0 {
-        return out;
+        return Some(sink.out);
     }
+    let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        0.1
+    };
     let dashed;
     let polys = if style.dash_array.is_empty() {
         polys
@@ -227,7 +274,11 @@ pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32)
         dashed = dash_polylines(polys, &style.dash_array, style.dash_offset);
         &dashed[..]
     };
-    let miter_limit = style.miter_limit.max(1.0);
+    let miter_limit = if style.miter_limit.is_finite() {
+        style.miter_limit.max(1.0)
+    } else {
+        4.0
+    };
     for poly in polys {
         let mut pts = dedupe(&poly.points);
         let mut closed = poly.closed;
@@ -237,24 +288,22 @@ pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32)
         if pts.len() < 2 {
             closed = false;
         }
-        if pts.is_empty() {
-            continue;
-        }
+        let Some(&first) = pts.first() else { continue };
         if pts.len() == 1 {
             // Zero-length subpath: only caps are drawn.
-            let p = pts[0];
-            match style.cap {
-                LineCap::Round => push_poly(&mut out, circle(p, hw, tolerance)),
-                LineCap::Square => push_poly(
-                    &mut out,
-                    vec![
-                        Point::new(p.x - hw, p.y - hw),
-                        Point::new(p.x + hw, p.y - hw),
-                        Point::new(p.x + hw, p.y + hw),
-                        Point::new(p.x - hw, p.y + hw),
-                    ],
-                ),
-                LineCap::Butt => {}
+            let p = first;
+            let ok = match style.cap {
+                LineCap::Round => sink.push(circle(p, hw, tolerance)),
+                LineCap::Square => sink.push(vec![
+                    Point::new(p.x - hw, p.y - hw),
+                    Point::new(p.x + hw, p.y - hw),
+                    Point::new(p.x + hw, p.y + hw),
+                    Point::new(p.x - hw, p.y + hw),
+                ]),
+                LineCap::Butt => true,
+            };
+            if !ok {
+                return None;
             }
             continue;
         }
@@ -264,8 +313,7 @@ pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32)
             .map(|i| (pts[(i + 1) % n] - pts[i]).normalize().unwrap_or(Point::new(1.0, 0.0)))
             .collect();
 
-        for i in 0..seg_count {
-            let d = dirs[i];
+        for (i, &d) in dirs.iter().enumerate() {
             let nrm = d.perp() * hw;
             let mut a = pts[i];
             let mut b = pts[(i + 1) % n];
@@ -277,28 +325,33 @@ pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32)
                     b = b + d * hw;
                 }
             }
-            push_poly(&mut out, vec![a + nrm, b + nrm, b - nrm, a - nrm]);
+            if !sink.push(vec![a + nrm, b + nrm, b - nrm, a - nrm]) {
+                return None;
+            }
         }
 
-        // Joins.
-        let join_range: Vec<usize> = if closed { (0..n).collect() } else { (1..n - 1).collect() };
+        let join_range = if closed { 0..n } else { 1..n - 1 };
         for i in join_range {
             let d_in = dirs[(i + seg_count - 1) % seg_count];
             let d_out = dirs[i % seg_count];
-            add_join(&mut out, pts[i], d_in, d_out, hw, style.join, miter_limit, tolerance);
+            if !add_join(&mut sink, pts[i], d_in, d_out, hw, style.join, miter_limit, tolerance) {
+                return None;
+            }
         }
 
-        if !closed && style.cap == LineCap::Round {
-            push_poly(&mut out, circle(pts[0], hw, tolerance));
-            push_poly(&mut out, circle(pts[n - 1], hw, tolerance));
+        if !closed
+            && style.cap == LineCap::Round
+            && !(sink.push(circle(pts[0], hw, tolerance)) && sink.push(circle(pts[n - 1], hw, tolerance)))
+        {
+            return None;
         }
     }
-    out
+    Some(sink.out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "internal helper with plain geometric inputs")]
 fn add_join(
-    out: &mut Vec<Vec<Point>>,
+    sink: &mut Sink,
     p: Point,
     d_in: Point,
     d_out: Point,
@@ -306,11 +359,11 @@ fn add_join(
     join: LineJoin,
     miter_limit: f32,
     tolerance: f32,
-) {
+) -> bool {
     let cross = d_in.cross(d_out);
     let dot = d_in.dot(d_out).clamp(-1.0, 1.0);
     if cross.abs() < 1e-6 && dot > 0.0 {
-        return; // collinear, the segment quads already meet
+        return true; // collinear, the segment quads already meet
     }
     // The outer side is opposite to the turning direction.
     let s = if cross > 0.0 { -1.0 } else { 1.0 };
@@ -318,34 +371,46 @@ fn add_join(
     let o_out = p + d_out.perp() * (hw * s);
     let bevel = vec![p, o_in, o_out];
     match join {
-        LineJoin::Bevel => push_poly(out, bevel),
+        LineJoin::Bevel => sink.push(bevel),
         LineJoin::Round => {
             // For tiny angles a bevel is indistinguishable from an arc.
             let cos_half = ((1.0 + dot) * 0.5).max(0.0).sqrt();
             if hw * (1.0 - cos_half) < tolerance * 0.5 {
-                push_poly(out, bevel);
-            } else {
-                push_poly(out, circle(p, hw, tolerance));
+                return sink.push(bevel);
             }
+            // A wedge (pie slice) on the outer side, not a full circle: the
+            // point count scales with the turning angle.
+            let u = o_in - p;
+            let v = o_out - p;
+            let a0 = u.y.atan2(u.x);
+            let mut sweep = u.cross(v).atan2(u.dot(v));
+            // For (near) 180° turn-backs pick the half facing forward.
+            let mid = a0 + sweep * 0.5;
+            if Point::new(mid.cos(), mid.sin()).dot(d_in) < 0.0 && cross.abs() < 1e-3 {
+                sweep = -sweep;
+            }
+            let steps = ((sweep.abs() / arc_step(hw, tolerance)).ceil() as usize).clamp(1, MAX_CIRCLE_SEGMENTS / 2);
+            let mut wedge = Vec::with_capacity(steps + 2);
+            wedge.push(p);
+            for i in 0..=steps {
+                let a = a0 + sweep * (i as f32 / steps as f32);
+                wedge.push(Point::new(p.x + hw * a.cos(), p.y + hw * a.sin()));
+            }
+            sink.push(wedge)
         }
         LineJoin::Miter => {
             let cos_half = ((1.0 + dot) * 0.5).sqrt();
             if cos_half < 1e-6 {
-                push_poly(out, bevel);
-                return;
+                return sink.push(bevel);
             }
             let ratio = 1.0 / cos_half;
-            if ratio <= miter_limit {
-                match ((o_in - p) + (o_out - p)).normalize() {
-                    Some(m) => {
-                        let tip = p + m * (hw * ratio);
-                        push_poly(out, vec![p, o_in, tip, o_out]);
-                    }
-                    None => push_poly(out, bevel),
-                }
-            } else {
-                push_poly(out, bevel);
+            if ratio <= miter_limit
+                && let Some(m) = ((o_in - p) + (o_out - p)).normalize()
+            {
+                let tip = p + m * (hw * ratio);
+                return sink.push(vec![p, o_in, tip, o_out]);
             }
+            sink.push(bevel)
         }
     }
 }
@@ -444,6 +509,37 @@ mod tests {
         );
         let sq = stroke_polylines(&[dot], &style(LineCap::Square), 0.1);
         assert!((signed_area(&sq[0]) - 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn round_join_is_a_wedge_and_budget_is_enforced() {
+        let l = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], false);
+        let style = StrokeStyle {
+            width: 4.0,
+            join: LineJoin::Round,
+            ..Default::default()
+        };
+        let polys = stroke_polylines(std::slice::from_ref(&l), &style, 0.1);
+        // 2 segment quads + 1 wedge (quarter turn => far fewer points than a circle).
+        assert_eq!(polys.len(), 3);
+        assert!(polys[2].len() < 40);
+        // Area of quads (2 * 10 * 4) plus a quarter disc of radius 2.
+        let area: f32 = polys.iter().map(|p| signed_area(p)).sum();
+        assert!((area - (80.0 + std::f32::consts::PI)).abs() < 0.1, "{area}");
+        assert!(stroke_polylines_limited(&[l], &style, 0.1, 8).is_none());
+    }
+
+    #[test]
+    fn turn_back_round_join_faces_forward() {
+        let l = line(&[(0.0, 0.0), (10.0, 0.0), (0.0, 0.0)], false);
+        let style = StrokeStyle {
+            width: 2.0,
+            join: LineJoin::Round,
+            ..Default::default()
+        };
+        let polys = stroke_polylines(&[l], &style, 0.05);
+        let wedge = polys.iter().find(|p| p.len() > 4).unwrap();
+        assert!(wedge.iter().any(|p| p.x > 10.9), "wedge must cover the far end");
     }
 
     #[test]

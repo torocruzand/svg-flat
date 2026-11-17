@@ -1,6 +1,7 @@
 //! Colors, paints, lengths and CSS declaration / stylesheet parsing.
 
-use crate::lexer::{is_ws, Lexer};
+use crate::lexer::{Lexer, is_ws};
+use std::sync::Arc;
 
 /// A straight (non-premultiplied) 8-bit sRGB color with alpha.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -218,7 +219,7 @@ pub(crate) enum SpecPaint {
     Color(Color),
     CurrentColor,
     /// `url(#id)` with an optional fallback.
-    Url(String, Option<Box<SpecPaint>>),
+    Url(Arc<str>, Option<Box<SpecPaint>>),
 }
 
 /// Extracts the target of `url(...)`, stripping quotes. Returns the raw
@@ -249,7 +250,7 @@ impl SpecPaint {
                     SpecPaint::parse(r).map(Box::new)
                 }
             };
-            return Some(SpecPaint::Url(target.to_string(), fallback));
+            return Some(SpecPaint::Url(Arc::from(target), fallback));
         }
         parse_color(s).map(SpecPaint::Color)
     }
@@ -307,11 +308,7 @@ impl Length {
         lex.skip_ws();
         let l = parse_length_lex(&mut lex)?;
         lex.skip_ws();
-        if lex.at_end() {
-            Some(l)
-        } else {
-            None
-        }
+        if lex.at_end() { Some(l) } else { None }
     }
 
     /// Resolves to user units. `reference` is used for percentages.
@@ -469,16 +466,29 @@ impl Selector {
         )
     }
 
-    pub(crate) fn matches(&self, tag: &str, id: Option<&str>, classes: &str) -> bool {
-        if let Some(t) = &self.tag {
-            if t != tag {
-                return false;
-            }
+    /// Like [`matches`](Self::matches) with the element's classes given as
+    /// a sorted, deduplicated list (O(log n) per selector class).
+    pub(crate) fn matches_sorted(&self, tag: &str, id: Option<&str>, classes: &[&str]) -> bool {
+        if self.tag.as_deref().is_some_and(|t| t != tag) {
+            return false;
         }
-        if let Some(i) = &self.id {
-            if id != Some(i.as_str()) {
-                return false;
-            }
+        if self.id.as_deref().is_some_and(|i| id != Some(i)) {
+            return false;
+        }
+        self.classes.iter().all(|c| classes.binary_search(&c.as_str()).is_ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matches(&self, tag: &str, id: Option<&str>, classes: &str) -> bool {
+        if let Some(t) = &self.tag
+            && t != tag
+        {
+            return false;
+        }
+        if let Some(i) = &self.id
+            && id != Some(i.as_str())
+        {
+            return false;
         }
         self.classes
             .iter()
@@ -490,8 +500,45 @@ impl Selector {
 #[derive(Clone, Debug)]
 pub(crate) struct CssRule {
     pub selector: Selector,
-    pub declarations: Vec<(String, String)>,
+    /// Declarations (presentation properties only, last one wins), shared
+    /// by every selector of a selector list.
+    pub declarations: Arc<[Decl]>,
     pub order: usize,
+}
+
+/// Keeps only presentation properties, with later duplicates replacing
+/// earlier ones (so a block holds at most one entry per property).
+pub(crate) fn filter_declarations(decls: Vec<(String, String)>) -> Vec<Decl> {
+    let mut out: Vec<Decl> = Vec::new();
+    for (name, value) in decls {
+        let Some(name) = presentation_name(&name) else { continue };
+        if value.len() > MAX_PROPERTY_LEN {
+            continue;
+        }
+        let value: Arc<str> = Arc::from(value.as_str());
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = value,
+            None => out.push((name, value)),
+        }
+    }
+    out
+}
+
+/// Presentation values longer than this are ignored (no legitimate value
+/// comes close; it bounds per-element parsing of cascaded values).
+pub(crate) const MAX_PROPERTY_LEN: usize = 16 * 1024;
+
+/// A cascaded declaration: a presentation property name (from
+/// [`PRESENTATION_ATTRS`]) and a shared value. Values are reference counted
+/// so cascading a long value onto many elements never copies it.
+pub(crate) type Decl = (&'static str, Arc<str>);
+
+/// Maps a property name to its static presentation-attribute name.
+pub(crate) fn presentation_name(name: &str) -> Option<&'static str> {
+    PRESENTATION_ATTRS
+        .binary_search(&name)
+        .ok()
+        .map(|i| PRESENTATION_ATTRS[i])
 }
 
 /// Parses a stylesheet into simple rules. At-rules are skipped.
@@ -516,21 +563,22 @@ pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
                 _ => {}
             }
         }
-        let close = match close {
-            Some(c) => c,
-            None => break,
+        let Some(close) = close else {
+            break;
         };
         let body = &rest[open + 1..close];
         if !prelude.starts_with('@') {
-            let decls = parse_declarations(body);
-            for sel in prelude.split(',') {
-                if let Some(selector) = Selector::parse(sel) {
-                    let order = out.len();
-                    out.push(CssRule {
-                        selector,
-                        declarations: decls.clone(),
-                        order,
-                    });
+            let decls: Arc<[Decl]> = filter_declarations(parse_declarations(body)).into();
+            if !decls.is_empty() {
+                for sel in prelude.split(',') {
+                    if let Some(selector) = Selector::parse(sel) {
+                        let order = out.len();
+                        out.push(CssRule {
+                            selector,
+                            declarations: Arc::clone(&decls),
+                            order,
+                        });
+                    }
                 }
             }
         }

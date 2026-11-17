@@ -5,8 +5,9 @@
 //! numeric character references are expanded: custom `<!ENTITY>` declarations
 //! are never expanded, which makes "billion laughs" style attacks impossible.
 
-use crate::lexer::is_ws;
 use crate::SvgError;
+use crate::lexer::is_ws;
+use std::collections::HashSet;
 
 /// Index of a node in [`XmlTree::nodes`].
 pub(crate) type NodeId = usize;
@@ -62,7 +63,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let semi = after.find(';').filter(|&i| i <= 12);
+        // Bounded lookahead: never rescan the whole input for every '&'.
+        let semi = after.as_bytes().iter().take(13).position(|&b| b == b';');
         let decoded = semi.and_then(|semi| {
             let ent = &after[..semi];
             let ch = match ent {
@@ -112,7 +114,12 @@ fn is_name_end(b: u8) -> bool {
 }
 
 /// Parses `input` into a tree, enforcing node-count and depth limits.
-pub(crate) fn parse(input: &str, max_nodes: usize, max_depth: usize) -> Result<XmlTree, SvgError> {
+pub(crate) fn parse(
+    input: &str,
+    max_nodes: usize,
+    max_depth: usize,
+    max_attributes: usize,
+) -> Result<XmlTree, SvgError> {
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let b = input.as_bytes();
     let len = b.len();
@@ -208,6 +215,7 @@ pub(crate) fn parse(input: &str, max_nodes: usize, max_depth: usize) -> Result<X
                 }
                 let name = local_name(&input[i + 1..j]).to_string();
                 let mut attrs: Vec<Attribute> = Vec::new();
+                let mut seen: Option<HashSet<String>> = None;
                 let self_closing;
                 loop {
                     while j < len && is_ws(b[j]) {
@@ -257,7 +265,18 @@ pub(crate) fn parse(input: &str, max_nodes: usize, max_depth: usize) -> Result<X
                         .position(|&c| c == q)
                         .map(|p| p + v_start)
                         .ok_or_else(|| xml_err(j, "unterminated attribute value"))?;
-                    if !attrs.iter().any(|a| a.name == aname) {
+                    if attrs.len() >= max_attributes {
+                        return Err(SvgError::TooManyAttributes { limit: max_attributes });
+                    }
+                    // Duplicate attributes: the first one wins. Linear scan for
+                    // the common case, a hash set beyond a few attributes.
+                    let duplicate = if attrs.len() < 16 {
+                        attrs.iter().any(|a| a.name == aname)
+                    } else {
+                        let seen = seen.get_or_insert_with(|| attrs.iter().map(|a| a.name.clone()).collect());
+                        !seen.insert(aname.to_string())
+                    };
+                    if !duplicate {
                         attrs.push(Attribute {
                             name: aname.to_string(),
                             value: decode_entities(&input[v_start..v_end]),
@@ -358,6 +377,7 @@ mod tests {
             "<?xml version='1.0'?><!DOCTYPE svg [<!ENTITY a 'b'>]><!-- c --><svg:svg a=\"1 &amp; 2\"><g/><text>x &lt; y<![CDATA[<z>]]></text></svg:svg>",
             100,
             10,
+            64,
         )
         .unwrap();
         assert_eq!(name(&t, t.root), "svg");
@@ -394,15 +414,15 @@ mod tests {
             "<svg a></svg>",
             "</svg>",
         ] {
-            assert!(parse(bad, 100, 10).is_err(), "{bad:?} should fail");
+            assert!(parse(bad, 100, 10, 64).is_err(), "{bad:?} should fail");
         }
     }
 
     #[test]
     fn limits() {
         let deep = "<g>".repeat(50) + &"</g>".repeat(50);
-        assert!(matches!(parse(&deep, 1000, 20), Err(SvgError::TooDeep { .. })));
+        assert!(matches!(parse(&deep, 1000, 20, 64), Err(SvgError::TooDeep { .. })));
         let many = format!("<svg>{}</svg>", "<g/>".repeat(50));
-        assert!(matches!(parse(&many, 10, 20), Err(SvgError::TooManyNodes { .. })));
+        assert!(matches!(parse(&many, 10, 20, 64), Err(SvgError::TooManyNodes { .. })));
     }
 }
