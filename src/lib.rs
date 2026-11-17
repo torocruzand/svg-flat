@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod css;
 mod encoding;
 pub mod geometry;
 mod inflate;
@@ -60,7 +61,8 @@ pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
 pub use transform::{AspectRatio, Transform, ViewBox};
 
-use style::{CssRule, parse_url};
+use css::{CssRule, Element as CssElement};
+use style::parse_url;
 use xml::{NodeId, NodeKind};
 
 /// Errors produced while parsing or rendering an SVG document.
@@ -476,11 +478,13 @@ impl SvgDocument {
 
     /// Computes the cascaded presentation properties of every element:
     /// presentation attributes < `<style>` rules (by specificity, then
-    /// source order) < inline `style`.
+    /// source order) < inline `style`, then the same order again for
+    /// `!important` declarations.
     ///
-    /// Rules are indexed by id, class and tag so each element only tests
-    /// candidate rules; universal rules are folded once. The total matching
-    /// work is bounded by [`ParseOptions::max_css_work`].
+    /// Rules are bucketed by their subject's id, class or tag so each element
+    /// only tests candidate rules; bare `*` rules are folded once. All
+    /// matching work (including selector backtracking and value sizes) is
+    /// bounded by [`ParseOptions::max_css_work`].
     fn compute_props(&mut self) -> Result<(), SvgError> {
         let mut rules: Vec<CssRule> = Vec::new();
         for id in 0..self.nodes.len() {
@@ -488,7 +492,7 @@ impl SvgDocument {
                 let ty = self.attr(id, "type").unwrap_or("text/css").trim();
                 if ty.is_empty() || ty == "text/css" {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
-                    style::parse_stylesheet(&css, &mut rules);
+                    css::parse_stylesheet(&css, &mut rules);
                 }
             }
         }
@@ -499,23 +503,52 @@ impl SvgDocument {
                 .then(a.order.cmp(&b.order))
         });
 
-        // Index: universal rules folded into one block; others bucketed.
-        let mut universal: Vec<style::Decl> = Vec::new();
+        // Structural links for combinators and pseudo-classes.
+        let n = self.nodes.len();
+        let mut parent = vec![usize::MAX; n];
+        let mut prev = vec![usize::MAX; n];
+        let mut next = vec![usize::MAX; n];
+        for id in 0..n {
+            let mut last = usize::MAX;
+            for c in self.element_children(id) {
+                parent[c] = id;
+                prev[c] = last;
+                if last != usize::MAX {
+                    next[last] = c;
+                }
+                last = c;
+            }
+        }
+        let tree = Tree {
+            doc: self,
+            parent: &parent,
+            prev: &prev,
+            next: &next,
+        };
+
+        // Index: bare universal rules folded; others bucketed by subject.
+        let (mut universal, mut universal_imp): (Vec<style::Decl>, Vec<style::Decl>) = (Vec::new(), Vec::new());
         let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut by_class: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut by_tag: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut any: Vec<usize> = Vec::new();
         for (i, rule) in rules.iter().enumerate() {
-            let sel = &rule.selector;
-            if let Some(id) = &sel.id {
-                by_id.entry(id.as_str()).or_default().push(i);
-            } else if let Some(class) = sel.classes.first() {
-                by_class.entry(class.as_str()).or_default().push(i);
-            } else if let Some(tag) = &sel.tag {
-                by_tag.entry(tag.as_str()).or_default().push(i);
-            } else {
+            let subject = rule.selector.subject();
+            if rule.selector.is_bare_universal() {
                 for (n, v) in rule.declarations.iter() {
                     set_prop(&mut universal, n, v);
                 }
+                for (n, v) in rule.important.iter() {
+                    set_prop(&mut universal_imp, n, v);
+                }
+            } else if let Some(id) = &subject.id {
+                by_id.entry(id.as_str()).or_default().push(i);
+            } else if let Some(class) = subject.classes.first() {
+                by_class.entry(class.as_str()).or_default().push(i);
+            } else if let Some(tag) = &subject.tag {
+                by_tag.entry(tag.as_str()).or_default().push(i);
+            } else {
+                any.push(i);
             }
         }
 
@@ -523,30 +556,25 @@ impl SvgDocument {
         let mut work = 0usize;
         let mut candidates: Vec<usize> = Vec::new();
         let mut class_list: Vec<&str> = Vec::new();
-        let mut props = Vec::with_capacity(self.nodes.len());
-        for id in 0..self.nodes.len() {
+        let mut props = Vec::with_capacity(n);
+        for id in 0..n {
             let mut list: Vec<style::Decl> = Vec::new();
             if let NodeKind::Element { name, attrs } = &self.nodes[id].kind {
                 for a in attrs {
-                    if let Some(n) = style::presentation_name(&a.name)
+                    if let Some(pn) = style::presentation_name(&a.name)
                         && a.value.len() <= style::MAX_PROPERTY_LEN
                     {
-                        set_prop(&mut list, n, &Arc::from(a.value.trim()));
+                        set_prop(&mut list, pn, &Arc::from(a.value.trim()));
                     }
                 }
+                candidates.clear();
                 if !rules.is_empty() {
-                    for (n, v) in &universal {
-                        work = work.saturating_add(1 + v.len() / 32);
-                        set_prop(&mut list, n, v);
-                    }
                     let el_id = self.attr(id, "id").map(str::trim);
-                    let classes = self.attr(id, "class").unwrap_or("");
                     class_list.clear();
-                    class_list.extend(classes.split_ascii_whitespace());
+                    class_list.extend(self.attr(id, "class").unwrap_or("").split_ascii_whitespace());
                     work = work.saturating_add(class_list.len());
                     class_list.sort_unstable();
                     class_list.dedup();
-                    candidates.clear();
                     let mut add = |v: &Vec<usize>, work: &mut usize| {
                         *work = work.saturating_add(v.len());
                         if *work <= budget {
@@ -564,30 +592,54 @@ impl SvgDocument {
                     if let Some(v) = by_tag.get(name.as_str()) {
                         add(v, &mut work);
                     }
+                    add(&any, &mut work);
                     if work > budget {
                         return Err(SvgError::StyleTooComplex { limit: budget });
                     }
                     // Indices follow the sorted (specificity, order) rule list.
                     candidates.sort_unstable();
                     candidates.dedup();
-                    for &ri in &candidates {
-                        let rule = &rules[ri];
-                        work = work.saturating_add(1 + rule.selector.classes.len());
-                        if rule.selector.matches_sorted(name, el_id, &class_list) {
-                            for (n, v) in rule.declarations.iter() {
-                                work = work.saturating_add(1 + v.len() / 32);
-                                set_prop(&mut list, n, v);
-                            }
-                        }
-                    }
+                    let el = TreeEl { tree: &tree, id };
+                    candidates.retain(|&ri| rules[ri].selector.matches(el, &mut work, budget));
                     if work > budget {
                         return Err(SvgError::StyleTooComplex { limit: budget });
                     }
-                }
-                if let Some(st) = self.attr(id, "style") {
-                    for (n, v) in style::filter_declarations(style::parse_declarations(st)) {
-                        set_prop(&mut list, n, &v);
+                    for (n, v) in &universal {
+                        work = work.saturating_add(1 + v.len() / 32);
+                        set_prop(&mut list, n, v);
                     }
+                    for &ri in &candidates {
+                        for (n, v) in rules[ri].declarations.iter() {
+                            work = work.saturating_add(1 + v.len() / 32);
+                            set_prop(&mut list, n, v);
+                        }
+                    }
+                }
+                let inline = self
+                    .attr(id, "style")
+                    .map(|st| style::filter_declarations(style::parse_declarations(st)));
+                if let Some((normal, _)) = &inline {
+                    for (n, v) in normal {
+                        set_prop(&mut list, n, v);
+                    }
+                }
+                // !important: stylesheet (by specificity), then inline.
+                for (n, v) in &universal_imp {
+                    set_prop(&mut list, n, v);
+                }
+                for &ri in &candidates {
+                    for (n, v) in rules[ri].important.iter() {
+                        work = work.saturating_add(1 + v.len() / 32);
+                        set_prop(&mut list, n, v);
+                    }
+                }
+                if let Some((_, important)) = &inline {
+                    for (n, v) in important {
+                        set_prop(&mut list, n, v);
+                    }
+                }
+                if work > budget {
+                    return Err(SvgError::StyleTooComplex { limit: budget });
                 }
             }
             list.shrink_to_fit();
@@ -721,6 +773,53 @@ impl SvgDocument {
             }
         }
         Ok(())
+    }
+}
+
+/// Structural view of the document for selector matching.
+struct Tree<'a> {
+    doc: &'a SvgDocument,
+    parent: &'a [usize],
+    prev: &'a [usize],
+    next: &'a [usize],
+}
+
+#[derive(Clone, Copy)]
+struct TreeEl<'a> {
+    tree: &'a Tree<'a>,
+    id: NodeId,
+}
+
+impl TreeEl<'_> {
+    fn link(&self, v: usize) -> Option<Self> {
+        (v != usize::MAX).then_some(TreeEl { tree: self.tree, id: v })
+    }
+}
+
+impl CssElement for TreeEl<'_> {
+    fn local_name(&self) -> &str {
+        self.tree.doc.name(self.id)
+    }
+    fn id(&self) -> Option<&str> {
+        self.tree.doc.attr(self.id, "id").map(str::trim)
+    }
+    fn class_attr(&self) -> &str {
+        self.tree.doc.attr(self.id, "class").unwrap_or("")
+    }
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.tree.doc.attr(self.id, name)
+    }
+    fn parent(&self) -> Option<Self> {
+        self.link(self.tree.parent[self.id])
+    }
+    fn prev_sibling(&self) -> Option<Self> {
+        self.link(self.tree.prev[self.id])
+    }
+    fn next_sibling(&self) -> Option<Self> {
+        self.link(self.tree.next[self.id])
+    }
+    fn has_children(&self) -> bool {
+        !self.tree.doc.children(self.id).is_empty()
     }
 }
 

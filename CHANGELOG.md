@@ -30,6 +30,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with all 16 CSS blend modes (`BlendMode`, `LayerCommand::blend`) and
   `isolation`.
 
+- CSS: combinators (descendant, `>`, `+`, `~`), attribute selectors,
+  `:first-child`, `:last-child`, `:only-child`, `:root`, `:empty`,
+  `!important`, the `transform` property (CSS syntax and angle units,
+  `translateX/Y`, `scaleX/Y`, `skew`), `transform-origin` and the `font`
+  shorthand. Selector matching charges every backtracking step to
+  `max_css_work`; unsupported selectors are skipped.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.

@@ -1,6 +1,6 @@
 //! Colors, paints, lengths and CSS declaration / stylesheet parsing.
 
-use crate::lexer::{Lexer, is_ws};
+use crate::lexer::Lexer;
 use std::sync::Arc;
 
 /// A straight (non-premultiplied) 8-bit sRGB color with alpha.
@@ -367,25 +367,29 @@ pub(crate) fn parse_length_list(s: &str) -> Option<Vec<Length>> {
 
 /// Parses `prop: value; prop2: value2` declarations (inline `style` or
 /// a CSS rule body). Comments and `!important` are stripped.
-pub(crate) fn parse_declarations(s: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_declarations(s: &str) -> Vec<(String, String, bool)> {
     let cleaned = strip_css_comments(s);
     let mut out = Vec::new();
     for decl in cleaned.split(';') {
         if let Some(colon) = decl.find(':') {
             let name = decl[..colon].trim().to_ascii_lowercase();
             let mut value = decl[colon + 1..].trim();
-            if let Some(v) = value.strip_suffix("!important") {
-                value = v.trim();
+            let mut important = false;
+            if let Some(bang) = value.rfind('!')
+                && value[bang + 1..].trim().eq_ignore_ascii_case("important")
+            {
+                value = value[..bang].trim();
+                important = true;
             }
             if !name.is_empty() && !value.is_empty() {
-                out.push((name, value.to_string()));
+                out.push((name, value.to_string(), important));
             }
         }
     }
     out
 }
 
-fn strip_css_comments(s: &str) -> String {
+pub(crate) fn strip_css_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find("/*") {
@@ -402,126 +406,72 @@ fn strip_css_comments(s: &str) -> String {
     out
 }
 
-/// A simple compound CSS selector: `tag`, `*`, `.class`, `#id`, or a
-/// combination like `path.icon#a`. Combinators and pseudo-classes are not
-/// supported (rules using them are skipped).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Selector {
-    pub tag: Option<String>,
-    pub id: Option<String>,
-    pub classes: Vec<String>,
-}
-
-impl Selector {
-    fn parse(s: &str) -> Option<Selector> {
-        let s = s.trim();
-        if s.is_empty()
-            || s.bytes()
-                .any(|b| is_ws(b) || matches!(b, b'>' | b'+' | b'~' | b':' | b'[' | b'('))
-        {
-            return None;
-        }
-        let mut sel = Selector {
-            tag: None,
-            id: None,
-            classes: Vec::new(),
-        };
-        let mut i = 0;
-        let b = s.as_bytes();
-        let read_name = |i: &mut usize| -> &str {
-            let start = *i;
-            while *i < b.len() && !matches!(b[*i], b'.' | b'#') {
-                *i += 1;
-            }
-            &s[start..*i]
-        };
-        if b[0] == b'*' {
-            i = 1;
-        } else if b[0] != b'.' && b[0] != b'#' {
-            let name = read_name(&mut i);
-            sel.tag = Some(name.to_string());
-        }
-        while i < b.len() {
-            let kind = b[i];
-            i += 1;
-            let name = read_name(&mut i);
-            if name.is_empty() {
-                return None;
-            }
-            match kind {
-                b'.' => sel.classes.push(name.to_string()),
-                b'#' => sel.id = Some(name.to_string()),
-                _ => return None,
-            }
-        }
-        Some(sel)
-    }
-
-    /// Specificity as (ids, classes, tags).
-    pub(crate) fn specificity(&self) -> (u32, u32, u32) {
-        (
-            self.id.is_some() as u32,
-            self.classes.len() as u32,
-            self.tag.is_some() as u32,
-        )
-    }
-
-    /// Like [`matches`](Self::matches) with the element's classes given as
-    /// a sorted, deduplicated list (O(log n) per selector class).
-    pub(crate) fn matches_sorted(&self, tag: &str, id: Option<&str>, classes: &[&str]) -> bool {
-        if self.tag.as_deref().is_some_and(|t| t != tag) {
-            return false;
-        }
-        if self.id.as_deref().is_some_and(|i| id != Some(i)) {
-            return false;
-        }
-        self.classes.iter().all(|c| classes.binary_search(&c.as_str()).is_ok())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn matches(&self, tag: &str, id: Option<&str>, classes: &str) -> bool {
-        if let Some(t) = &self.tag
-            && t != tag
-        {
-            return false;
-        }
-        if let Some(i) = &self.id
-            && id != Some(i.as_str())
-        {
-            return false;
-        }
-        self.classes
-            .iter()
-            .all(|c| classes.split_ascii_whitespace().any(|x| x == c))
-    }
-}
-
-/// A CSS rule with a single selector (selector lists are split).
-#[derive(Clone, Debug)]
-pub(crate) struct CssRule {
-    pub selector: Selector,
-    /// Declarations (presentation properties only, last one wins), shared
-    /// by every selector of a selector list.
-    pub declarations: Arc<[Decl]>,
-    pub order: usize,
-}
-
-/// Keeps only presentation properties, with later duplicates replacing
-/// earlier ones (so a block holds at most one entry per property).
-pub(crate) fn filter_declarations(decls: Vec<(String, String)>) -> Vec<Decl> {
-    let mut out: Vec<Decl> = Vec::new();
-    for (name, value) in decls {
-        let Some(name) = presentation_name(&name) else { continue };
+/// Keeps only presentation properties, split into normal and
+/// `!important` declarations, with later duplicates replacing earlier ones
+/// (so each list holds at most one entry per property). The `font`
+/// shorthand is expanded.
+pub(crate) fn filter_declarations(decls: Vec<(String, String, bool)>) -> (Vec<Decl>, Vec<Decl>) {
+    let mut normal: Vec<Decl> = Vec::new();
+    let mut important: Vec<Decl> = Vec::new();
+    let mut push = |name: &str, value: &str, imp: bool| {
+        let Some(name) = presentation_name(name) else { return };
         if value.len() > MAX_PROPERTY_LEN {
-            continue;
+            return;
         }
-        let value: Arc<str> = Arc::from(value.as_str());
-        match out.iter_mut().find(|(n, _)| *n == name) {
+        let list = if imp { &mut important } else { &mut normal };
+        let value: Arc<str> = Arc::from(value);
+        match list.iter_mut().find(|(n, _)| *n == name) {
             Some(slot) => slot.1 = value,
-            None => out.push((name, value)),
+            None => list.push((name, value)),
+        }
+    };
+    for (name, value, imp) in decls {
+        if name == "font" {
+            if value.len() <= MAX_PROPERTY_LEN
+                && let Some(parts) = expand_font_shorthand(&value)
+            {
+                for (n, v) in parts {
+                    push(n, &v, imp);
+                }
+            }
+        } else {
+            push(&name, &value, imp);
         }
     }
-    out
+    (normal, important)
+}
+
+/// Expands `font: [style] [variant] [weight] [stretch] size[/line-height] family`.
+fn expand_font_shorthand(value: &str) -> Option<Vec<(&'static str, String)>> {
+    let mut style = "normal";
+    let mut weight = String::from("normal");
+    let mut words = value.split_ascii_whitespace();
+    let mut size = None;
+    for w in words.by_ref() {
+        match w {
+            "normal" | "small-caps" | "condensed" | "expanded" | "semi-condensed" | "semi-expanded" => {}
+            "italic" | "oblique" => style = if w == "italic" { "italic" } else { "oblique" },
+            "bold" | "bolder" | "lighter" => weight = w.to_string(),
+            _ if w.bytes().all(|b| b.is_ascii_digit()) => weight = w.to_string(),
+            _ => {
+                // The first other token is the size (optionally /line-height).
+                size = Some(w.split('/').next().unwrap_or(w).to_string());
+                break;
+            }
+        }
+    }
+    let size = size?;
+    let family: Vec<&str> = words.collect();
+    let family = family.join(" ");
+    if family.is_empty() {
+        return None;
+    }
+    Some(vec![
+        ("font-style", style.to_string()),
+        ("font-weight", weight),
+        ("font-size", size),
+        ("font-family", family),
+    ])
 }
 
 /// Presentation values longer than this are ignored (no legitimate value
@@ -539,51 +489,6 @@ pub(crate) fn presentation_name(name: &str) -> Option<&'static str> {
         .binary_search(&name)
         .ok()
         .map(|i| PRESENTATION_ATTRS[i])
-}
-
-/// Parses a stylesheet into simple rules. At-rules are skipped.
-pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
-    let css = strip_css_comments(css);
-    let mut rest = css.as_str();
-    while let Some(open) = rest.find('{') {
-        let prelude = rest[..open].trim();
-        // Find the matching close brace (nested blocks for at-rules).
-        let mut depth = 0usize;
-        let mut close = None;
-        for (i, ch) in rest[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(open + i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else {
-            break;
-        };
-        let body = &rest[open + 1..close];
-        if !prelude.starts_with('@') {
-            let decls: Arc<[Decl]> = filter_declarations(parse_declarations(body)).into();
-            if !decls.is_empty() {
-                for sel in prelude.split(',') {
-                    if let Some(selector) = Selector::parse(sel) {
-                        let order = out.len();
-                        out.push(CssRule {
-                            selector,
-                            declarations: Arc::clone(&decls),
-                            order,
-                        });
-                    }
-                }
-            }
-        }
-        rest = &rest[close + 1..];
-    }
 }
 
 /// Names of the CSS properties SVG treats as presentation attributes.
@@ -621,6 +526,8 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-opacity",
     "stroke-width",
     "text-anchor",
+    "transform",
+    "transform-origin",
     "vector-effect",
     "visibility",
 ];
@@ -845,18 +752,23 @@ mod tests {
     }
 
     #[test]
-    fn declarations_and_css() {
-        let d = parse_declarations("fill: red; /* c */ stroke : blue !important;; bad");
-        assert_eq!(d, vec![("fill".into(), "red".into()), ("stroke".into(), "blue".into())]);
-        let mut rules = Vec::new();
-        parse_stylesheet(
-            ".a, path#x { fill: red } @media print { .a { fill: blue } } g > p { x: y }",
-            &mut rules,
+    fn declarations_importance_and_font() {
+        let d = parse_declarations("fill: red; /* c */ stroke : blue !important;; bad; opacity: 1 ! IMPORTANT");
+        assert_eq!(
+            d,
+            vec![
+                ("fill".into(), "red".into(), false),
+                ("stroke".into(), "blue".into(), true),
+                ("opacity".into(), "1".into(), true)
+            ]
         );
-        assert_eq!(rules.len(), 2);
-        assert!(rules[0].selector.matches("rect", None, "b a"));
-        assert!(rules[1].selector.matches("path", Some("x"), ""));
-        assert!(!rules[1].selector.matches("rect", Some("x"), ""));
-        assert_eq!(rules[1].selector.specificity(), (1, 0, 1));
+        let (normal, important) =
+            filter_declarations(parse_declarations("font: italic bold 12px/30px Georgia, serif; x: y"));
+        assert!(important.is_empty());
+        let get = |n: &str| normal.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+        assert_eq!(get("font-style").as_deref(), Some("italic"));
+        assert_eq!(get("font-weight").as_deref(), Some("bold"));
+        assert_eq!(get("font-size").as_deref(), Some("12px"));
+        assert_eq!(get("font-family").as_deref(), Some("Georgia, serif"));
     }
 }

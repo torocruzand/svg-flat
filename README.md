@@ -48,16 +48,16 @@ for cmd in &scene.commands {
 | Path data | All SVG 1.1 / 2.0 commands, absolute and relative: `M L H V C S Q T A Z`. Arcs become cubic Béziers. Compact number and flag syntax works. Malformed data renders up to the error, as the spec requires (`Path::parse` is the strict version). |
 | Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
-| Styling | Presentation attributes < `<style>` sheets (tag / `.class` / `#id` compound selectors, ordered by specificity) < inline `style="…"`. Properties: `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, `clip-rule`, `display`, `visibility`, `color`, `font-*`, `text-anchor`, `stop-*` |
+| Styling | Presentation attributes < `<style>` sheets < inline `style="…"`, then `!important` in the same order. Selectors: type, `*`, `.class`, `#id`, attribute (`[a]`, `=`, `~=`, `\|=`, `^=`, `$=`, `*=`), `:first-child`, `:last-child`, `:only-child`, `:root`, `:empty`, and the combinators descendant, `>`, `+`, `~`. Properties: `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, `clip-rule`, `display`, `visibility`, `color`, `font-*` and the `font` shorthand, `text-anchor`, `stop-*`, `transform` (CSS syntax and units), `transform-origin`, and the painting properties above |
 | Colors | `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()` (comma or space syntax, `/ alpha`), `hsl()`, `hsla()`, all 148 named colors, `transparent`, `currentColor` |
 | Paint | Solid colors, patterns (`patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform`, `href`), linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `href` inheritance, paint fallbacks |
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Compositing | `mix-blend-mode` (all 16 modes), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** filters, `<image>`,
-`textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
-lists (only the first value is used).
+**Not supported (yet):** filters, `<image>`, `textPath`, other CSS
+pseudo-classes (`:hover`, `:not()`, `:nth-child()`, …; rules using them are
+skipped), and per-glyph `x`/`y`/`dx`/`dy` lists (only the first value is used).
 
 ## Requirements
 

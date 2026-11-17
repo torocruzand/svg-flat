@@ -851,3 +851,84 @@ fn mix_blend_modes() {
     );
     assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255]);
 }
+
+#[test]
+fn css_combinators_attributes_and_pseudos() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="6" height="1">
+              <style>
+                g > rect {{ fill: red }}
+                g rect + rect {{ fill: blue }}
+                rect ~ circle {{ fill: lime }}
+                [data-k="v"] {{ fill: yellow }}
+                svg > rect:last-child {{ fill: aqua }}
+                g.x rect:first-child {{ fill: fuchsia }}
+              </style>
+              <g><rect width="1" height="1"/><rect x="1" width="1" height="1"/></g>
+              <g><rect x="2" width="1" height="1" fill="black"/><circle cx="3.5" cy="0.5" r="0.5"/></g>
+              <g class="x"><rect x="4" width="1" height="1" data-k="v"/></g>
+              <rect x="5" width="1" height="1"/>
+            </svg>"##
+        ),
+        6,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255], "g > rect");
+    assert_eq!(px(&pm, 1, 0), [0, 0, 255, 255], "adjacent sibling");
+    assert_eq!(
+        px(&pm, 2, 0),
+        [255, 0, 0, 255],
+        "stylesheet beats presentation attribute"
+    );
+    assert!(px(&pm, 3, 0)[1] > 200, "general sibling");
+    // [data-k] (0,1,0) < g.x rect:first-child (0,2,1): fuchsia wins.
+    assert_eq!(px(&pm, 4, 0), [255, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 0), [0, 255, 255, 255], ":last-child");
+}
+
+#[test]
+fn css_important_precedence() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="3" height="1">
+              <style>#a {{ fill: red }} .b {{ fill: lime !important }} #c {{ fill: red !important }}</style>
+              <rect id="a" width="1" height="1" style="fill: blue"/>
+              <rect class="b" x="1" width="1" height="1" style="fill: blue"/>
+              <rect id="c" x="2" width="1" height="1" style="fill: blue !important"/>
+            </svg>"##
+        ),
+        3,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "inline beats stylesheet");
+    assert_eq!(px(&pm, 1, 0), [0, 255, 0, 255], "!important beats inline");
+    assert_eq!(
+        px(&pm, 2, 0),
+        [0, 0, 255, 255],
+        "inline !important beats stylesheet !important"
+    );
+}
+
+#[test]
+fn css_transform_property_and_origin() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+              <style>.t {{ transform: translateX(10px) }} .r {{ transform: rotate(180deg); transform-origin: 5px 5px }}</style>
+              <rect class="t" width="2" height="2" fill="red" transform="translate(100 100)"/>
+              <rect class="r" width="2" height="2" fill="blue"/>
+            </svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(
+        px(&pm, 11, 1),
+        [255, 0, 0, 255],
+        "CSS transform overrides the attribute"
+    );
+    // rotate 180 around (5,5): (0..2, 0..2) -> (8..10, 8..10)
+    assert_eq!(px(&pm, 9, 9), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 1, 1)[3], 0);
+}

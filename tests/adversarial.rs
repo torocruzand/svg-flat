@@ -410,3 +410,27 @@ fn non_scaling_stroke_copies_are_charged() {
     let doc = SvgDocument::parse(&s).unwrap();
     timed(|| doc.flatten(256, 256, Color::BLACK));
 }
+
+#[test]
+fn backtracking_selectors_are_budgeted() {
+    // Deep tree + long descendant chain: classic exponential backtracking.
+    let mut s = String::from("<svg><style>");
+    s.push_str(&"g ".repeat(30));
+    s.push_str("rect.miss { fill: red }</style>");
+    s.push_str(&"<g>".repeat(250));
+    s.push_str(&r#"<rect class="miss"/>"#.repeat(200));
+    s.push_str(&"</g>".repeat(250));
+    s.push_str("</svg>");
+    let r = timed(|| SvgDocument::parse(&s));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+
+    // Wide tree + long general-sibling chain.
+    let mut s = String::from("<svg><style>");
+    s.push_str(&"rect ~ ".repeat(30));
+    s.push_str("circle { fill: red }</style><g>");
+    s.push_str(&"<rect/>".repeat(5000));
+    s.push_str(&"<circle/>".repeat(200));
+    s.push_str("</g></svg>");
+    let r = timed(|| SvgDocument::parse(&s));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+}

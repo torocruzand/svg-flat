@@ -629,6 +629,8 @@ struct Builder<'d, 'o> {
     /// Rendered pattern content keyed by (content owner, content transform).
     pattern_cache: HashMap<(NodeId, [u32; 6]), Arc<[SceneCommand]>>,
     current_color: Color,
+    /// Root viewport size (for `transform-origin` percentages).
+    root_size: (f32, f32),
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
     /// Remaining fill/stroke commands that may be emitted.
@@ -660,6 +662,7 @@ pub(crate) fn build_scene(
         cur_depth: 0,
         pattern_cache: HashMap::new(),
         current_color,
+        root_size: doc.view_box().map_or(doc.size(), |v| (v.width, v.height)),
         budget: Cell::new(doc.max_expanded()),
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
@@ -719,11 +722,37 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The element's `transform` (attribute or CSS property), applied
+    /// around `transform-origin` (lengths or keywords; percentages refer to
+    /// the root viewport, the SVG `view-box` reference box).
     fn transform_attr(&self, id: NodeId) -> Transform {
-        self.doc
-            .attr(id, "transform")
+        let doc = self.doc;
+        let Some(t) = doc
+            .prop(id, "transform")
+            .or_else(|| doc.attr(id, "transform"))
             .and_then(Transform::parse)
-            .unwrap_or_default()
+        else {
+            return Transform::IDENTITY;
+        };
+        let Some(origin) = doc.prop(id, "transform-origin") else {
+            return t;
+        };
+        let (vw, vh) = self.root_size;
+        let mut parts = origin.split_ascii_whitespace();
+        let axis = |v: Option<&str>, reference: f32| -> f32 {
+            match v {
+                Some("left" | "top") | None => 0.0,
+                Some("center") => reference / 2.0,
+                Some("right" | "bottom") => reference,
+                Some(l) => Length::parse(l).map_or(0.0, |l| l.resolve(16.0, reference)),
+            }
+        };
+        let ox = axis(parts.next(), vw);
+        let oy = axis(parts.next(), vh);
+        if !(ox.is_finite() && oy.is_finite()) || (ox == 0.0 && oy == 0.0) {
+            return t;
+        }
+        Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
     }
 
     fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
