@@ -156,6 +156,32 @@ impl Rect {
         self.y1 = self.y1.max(p.y);
     }
 
+    /// Returns `true` if the rectangles overlap (touching edges count).
+    pub fn intersects(&self, o: &Rect) -> bool {
+        self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
+    }
+
+    /// The overlapping region, or `None` if the rectangles are disjoint.
+    pub fn intersection(&self, o: &Rect) -> Option<Rect> {
+        let r = Rect {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        };
+        (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+    }
+
+    /// The rectangle grown by `d` on every side.
+    pub fn outset(&self, d: f32) -> Rect {
+        Rect {
+            x0: self.x0 - d,
+            y0: self.y0 - d,
+            x1: self.x1 + d,
+            y1: self.y1 + d,
+        }
+    }
+
     /// The smallest rectangle containing both rectangles.
     pub fn union(&self, o: &Rect) -> Rect {
         Rect {
@@ -201,19 +227,58 @@ const MAX_DEPTH: u32 = 16;
 /// Uses adaptive De Casteljau subdivision with a flatness criterion that
 /// bounds the distance between the curve and its chord by `tolerance`.
 pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
+    flatten_cubic_culled(p0, p1, p2, p3, tolerance, None, out);
+}
+
+/// Like [`flatten_cubic`], but sub-curves whose control polygon lies
+/// entirely outside `cull` are replaced by their chord.
+///
+/// This is exact for filling and stroking clipped to `cull` (expanded by the
+/// stroke extent): the chord lies inside the convex hull of the control
+/// points, so the region between a culled sub-curve and its chord never
+/// intersects `cull`. It bounds the work for curves with huge off-screen
+/// excursions, which would otherwise be subdivided to full depth.
+pub fn flatten_cubic_culled(
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+    tolerance: f32,
+    cull: Option<Rect>,
+    out: &mut Vec<Point>,
+) {
     if !(p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite()) {
         if p3.is_finite() {
             out.push(p3);
         }
         return;
     }
-    let tol = tolerance.max(1e-4);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(1e-4)
+    } else {
+        0.25
+    };
     // 16 * tol^2 threshold on the squared "deviation" (Willcocks' test).
     let threshold = 16.0 * tol * tol;
-    subdivide_cubic(p0, p1, p2, p3, threshold, MAX_DEPTH, out);
+    subdivide_cubic([p0, p1, p2, p3], threshold, MAX_DEPTH, cull.as_ref(), out);
 }
 
-fn subdivide_cubic(p0: Point, p1: Point, p2: Point, p3: Point, threshold: f32, depth: u32, out: &mut Vec<Point>) {
+fn hull_bounds(p: &[Point; 4]) -> Rect {
+    let mut r = Rect::from_point(p[0]);
+    r.include(p[1]);
+    r.include(p[2]);
+    r.include(p[3]);
+    r
+}
+
+fn subdivide_cubic(p: [Point; 4], threshold: f32, depth: u32, cull: Option<&Rect>, out: &mut Vec<Point>) {
+    let [p0, p1, p2, p3] = p;
+    if let Some(c) = cull
+        && !hull_bounds(&p).intersects(c)
+    {
+        out.push(p3);
+        return;
+    }
     let ux = 3.0 * p1.x - 2.0 * p0.x - p3.x;
     let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y;
     let vx = 3.0 * p2.x - 2.0 * p3.x - p0.x;
@@ -229,8 +294,8 @@ fn subdivide_cubic(p0: Point, p1: Point, p2: Point, p3: Point, threshold: f32, d
     let p012 = p01.lerp(p12, 0.5);
     let p123 = p12.lerp(p23, 0.5);
     let mid = p012.lerp(p123, 0.5);
-    subdivide_cubic(p0, p01, p012, mid, threshold, depth - 1, out);
-    subdivide_cubic(mid, p123, p23, p3, threshold, depth - 1, out);
+    subdivide_cubic([p0, p01, p012, mid], threshold, depth - 1, cull, out);
+    subdivide_cubic([mid, p123, p23, p3], threshold, depth - 1, cull, out);
 }
 
 /// Flattens a quadratic Bézier (by exact degree elevation to a cubic).
@@ -319,6 +384,36 @@ mod tests {
                 assert!(best <= tol * 1.01 + 0.05, "tol {tol} dev {best}");
             }
         }
+    }
+
+    #[test]
+    fn culling_bounds_offscreen_work() {
+        // A curve with a gigantic off-screen excursion.
+        let (p0, p1, p2, p3) = (
+            Point::new(0.0, 0.0),
+            Point::new(0.0, -1e7),
+            Point::new(1e7, 0.0),
+            Point::new(10.0, 10.0),
+        );
+        let mut full = Vec::new();
+        flatten_cubic(p0, p1, p2, p3, 0.1, &mut full);
+        let mut culled = Vec::new();
+        let view = Rect::from_xywh(0.0, 0.0, 512.0, 512.0);
+        flatten_cubic_culled(p0, p1, p2, p3, 0.1, Some(view), &mut culled);
+        assert!(culled.len() * 50 < full.len(), "{} vs {}", culled.len(), full.len());
+        assert_eq!(*culled.last().unwrap(), p3);
+        // Fully visible curves are unaffected.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let q = [
+            Point::new(1.0, 1.0),
+            Point::new(1.0, 300.0),
+            Point::new(300.0, 300.0),
+            Point::new(300.0, 1.0),
+        ];
+        flatten_cubic(q[0], q[1], q[2], q[3], 0.1, &mut a);
+        flatten_cubic_culled(q[0], q[1], q[2], q[3], 0.1, Some(view), &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]
