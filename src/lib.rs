@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod color4;
 mod css;
 mod encoding;
 pub mod geometry;

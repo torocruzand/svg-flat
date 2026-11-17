@@ -105,6 +105,7 @@ pub fn parse_color(s: &str) -> Option<Color> {
         return match name {
             "rgb" | "rgba" => parse_rgb_args(args),
             "hsl" | "hsla" => parse_hsl_args(args),
+            "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" => crate::color4::parse_function(name, args),
             _ => None,
         };
     }

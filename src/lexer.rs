@@ -74,6 +74,11 @@ impl<'a> Lexer<'a> {
         &self.src[start..self.pos]
     }
 
+    /// Returns the remaining unparsed input.
+    pub(crate) fn rest(&self) -> &'a str {
+        &self.src[self.pos.min(self.src.len())..]
+    }
+
     fn digits(&mut self) -> usize {
         let start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {

@@ -37,6 +37,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shorthand. Selector matching charges every backtracking step to
   `max_css_work`; unsupported selectors are skipped.
 
+- CSS Color 4: `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()` and
+  `color()` (`srgb`, `srgb-linear`, `display-p3`, `xyz`, `xyz-d50`,
+  `xyz-d65`), with hue units and `none` components; results are clamped
+  to sRGB.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.
