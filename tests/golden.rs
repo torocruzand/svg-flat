@@ -110,13 +110,24 @@ fn golden_images() {
                     failures.push(format!("{name}: size mismatch"));
                     continue;
                 }
+                // Compare premultiplied values: straight-alpha color is
+                // meaningless (and numerically unstable) at alpha near 0.
                 let mut bad = 0usize;
                 let mut worst = 0u8;
-                for (a, b) in data.iter().zip(pm.data()) {
-                    let d = a.abs_diff(*b);
-                    worst = worst.max(d);
-                    if d > 3 {
-                        bad += 1;
+                for (a, b) in data.as_chunks::<4>().0.iter().zip(pm.data().as_chunks::<4>().0) {
+                    let pa = |p: &[u8], k: usize| {
+                        if k == 3 {
+                            p[3]
+                        } else {
+                            ((p[k] as u32 * p[3] as u32 + 127) / 255) as u8
+                        }
+                    };
+                    for k in 0..4 {
+                        let d = pa(a, k).abs_diff(pa(b, k));
+                        worst = worst.max(d);
+                        if d > 3 {
+                            bad += 1;
+                        }
                     }
                 }
                 // Allow tiny numerical differences across platforms.
