@@ -1,4 +1,9 @@
-# svg4rust
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg4rust-horizontal-dark.svg">
+    <img src="assets/svg4rust-horizontal.svg" alt="svg4rust" width="480">
+  </picture>
+</p>
 
 A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
 anti-aliased software rasterizer.
@@ -7,6 +12,8 @@ anti-aliased software rasterizer.
   color/style resolver, path parser, affine math, Bézier flattening, stroker
   and rasterizer are all written against `std`.
 - **No unsafe code.** The crate root has `#![forbid(unsafe_code)]`.
+- **Every SVG input format.** Plain or gzip-compressed `.svgz`, in UTF-8,
+  UTF-16 (LE/BE), ISO-8859-1 or Windows-1252.
 - **Hardened against malicious input.** No entity expansion, cyclic-reference
   detection, node/depth/expansion limits, rejection of external references,
   and structured errors (`Result<SvgDocument, SvgError>`) instead of panics.
@@ -52,6 +59,11 @@ for cmd in &scene.commands {
 `textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
 lists (only the first value is used).
 
+## Requirements
+
+Rust **1.100** or newer (edition 2024). The repository pins the toolchain in
+`rust-toolchain.toml`.
+
 ## Text
 
 svg4rust bundles no font code. To render `<text>`, implement `GlyphOutliner`,
@@ -85,17 +97,23 @@ Without an outliner, text is skipped.
 | Cycles (`<use>`, `clip-path`, gradient `href`) | Detected at parse time: `SvgError::CyclicReference` |
 | Stack overflow | The XML parser and validator don't recurse. Nesting depth, including through references, is capped by `max_depth`. |
 | External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
-| Huge outputs / allocations | `max_input_bytes`, `max_nodes`, an output cap of `MAX_PIXELS`, and a cap on dash count |
-| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. A mutation fuzz test runs in the suite. |
+| Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes`. CRC-32 is verified and Huffman tables are validated strictly. |
+| Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work`, a 16 KiB value cap |
+| Geometry blow-up | Off-screen culling before flattening, per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
+| Layer memory | Layers sized to their bounding box, `RenderLimits::{max_layer_depth, max_layer_bytes}` |
+| Render time | Cooperative cancellation: `RenderOptions::cancel` |
+| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based and mutation fuzzing found no panics. |
 
-All limits are configurable through `ParseOptions`.
+All limits are configurable through `ParseOptions` and `RenderLimits`. See
+[SECURITY.md](SECURITY.md) for the full threat model.
 
 ## Rasterizer
 
 The rasterizer uses 8 vertical sub-scanlines per pixel, with exact (analytic)
-horizontal coverage per span. Fill rules are non-zero and even-odd.
-Compositing is premultiplied `f32` source-over, with isolated layers for group
-opacity and clipping. Output is straight-alpha `RGBA8`. Helpers convert to
+horizontal coverage per span, streamed row by row. Fill rules are non-zero
+and even-odd. Compositing is source-over in premultiplied 16-bit precision,
+with isolated layers (sized to their bounding box) for group opacity and
+clipping. Output is straight-alpha `RGBA8`. Helpers convert to
 premultiplied RGBA (the `tiny-skia` layout), to `0RGB` `u32` (the `softbuffer`
 format), or to an uncompressed PNG.
 
@@ -106,7 +124,7 @@ cargo run --release --example render -- input.svg output.png 512
 ## Testing
 
 ```sh
-cargo test                       # unit, analytic, security/fuzz and golden tests
+cargo test                       # unit, analytic, adversarial, format, fuzz and golden tests
 cargo clippy --all-targets -- -D warnings
 cargo doc --no-deps
 UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
@@ -118,6 +136,13 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
 - **Golden images** (`tests/golden/*.pam`) were rendered by svg4rust itself
   and checked by eye. They guard against regressions; they are not a
   comparison with another renderer.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) (also the
+rules for AI coding agents), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately as
+described in [SECURITY.md](SECURITY.md).
 
 ## License
 
