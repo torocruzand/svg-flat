@@ -503,6 +503,7 @@ fn scene_output_structure() {
             SceneCommand::Stroke(_) => "stroke",
             SceneCommand::PushLayer(_) => "push",
             SceneCommand::PopLayer => "pop",
+            _ => "other",
         })
         .collect();
     assert_eq!(kinds, ["push", "fill", "stroke", "pop"]);
@@ -624,4 +625,77 @@ fn nested_mask_and_group_mask() {
     assert_eq!(px(&pm, 2, 2)[3], 255);
     assert_eq!(px(&pm, 7, 2)[3], 0);
     assert_eq!(px(&pm, 2, 7)[3], 0);
+}
+
+#[test]
+fn pattern_checkerboard_user_space() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="8" height="8">
+              <pattern id="p" patternUnits="userSpaceOnUse" width="2" height="2">
+                <rect width="1" height="1" fill="black"/><rect x="1" y="1" width="1" height="1" fill="red"/>
+              </pattern>
+              <rect width="8" height="8" fill="url(#p)"/>
+            </svg>"##
+        ),
+        8,
+        8,
+    );
+    for y in 0..8 {
+        for x in 0..8 {
+            let expect = match (x % 2, y % 2) {
+                (0, 0) => [0, 0, 0, 255],
+                (1, 1) => [255, 0, 0, 255],
+                _ => [0, 0, 0, 0],
+            };
+            assert!(near(px(&pm, x, y), expect, 2), "({x},{y}) {:?}", px(&pm, x, y));
+        }
+    }
+}
+
+#[test]
+fn pattern_bbox_units_viewbox_transform_and_href() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <!-- Default patternUnits=objectBoundingBox: tile is half the bbox wide. -->
+              <pattern id="half" width="0.5" height="1"><rect width="2" height="10" fill="lime"/></pattern>
+              <!-- viewBox content scaled into a 10x10 tile. -->
+              <pattern id="vb" patternUnits="userSpaceOnUse" width="10" height="10" viewBox="0 0 1 1"><rect width="0.5" height="1" fill="blue"/></pattern>
+              <!-- Inherits tile and content, shifted by patternTransform. -->
+              <pattern id="shift" href="#vb" patternTransform="translate(5 0)"/>
+              <rect width="10" height="10" fill="url(#half)"/>
+              <rect x="10" width="10" height="10" fill="url(#vb)"/>
+              <rect x="20" width="10" height="10" fill="url(#shift)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 0, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 3, 5)[3], 0);
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255], "second tile starts at x=5");
+    assert_eq!(px(&pm, 12, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 5)[3], 0);
+    assert_eq!(px(&pm, 22, 5)[3], 0, "shifted by 5");
+    assert_eq!(px(&pm, 27, 5), [0, 0, 255, 255]);
+}
+
+#[test]
+fn pattern_opacity_and_fallback() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1">
+              <pattern id="p" patternUnits="userSpaceOnUse" width="1" height="1"><rect width="1" height="1" fill="blue"/></pattern>
+              <pattern id="empty" width="0" height="0"/>
+              <rect width="1" height="1" fill="url(#p)" fill-opacity="0.5"/>
+              <rect x="1" width="1" height="1" fill="url(#empty) red"/>
+            </svg>"##
+        ),
+        2,
+        1,
+    );
+    assert!(near(px(&pm, 0, 0), [0, 0, 255, 128], 2));
+    // A pattern with a zero-size tile disables rendering (no fallback, per spec).
+    assert_eq!(px(&pm, 1, 0)[3], 0);
 }

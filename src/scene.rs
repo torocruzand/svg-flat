@@ -46,6 +46,7 @@ impl VectorScene {
 
 /// A single draw command.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SceneCommand {
     /// Fill a path.
     Fill(FillCommand),
@@ -143,6 +144,7 @@ pub struct ClipShape {
 
 /// A resolved paint.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Paint {
     /// A solid color (opacity already folded into alpha).
     Solid(Color),
@@ -150,6 +152,24 @@ pub enum Paint {
     LinearGradient(LinearGradient),
     /// A radial gradient.
     RadialGradient(RadialGradient),
+    /// A repeating pattern tile.
+    Pattern(PatternPaint),
+}
+
+/// A pattern paint: `commands` drawn into a `tile.width() × tile.height()`
+/// tile which repeats over the plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternPaint {
+    /// The tile rectangle in pattern space; its origin is where tile-local
+    /// (0, 0) lands, and the tile repeats with its width and height.
+    pub tile: Rect,
+    /// Pattern space → user space of the painted path (`patternTransform`).
+    pub transform: Transform,
+    /// Tile content in tile-local coordinates (origin at the tile's
+    /// top-left corner), as scene commands. Shared between uses.
+    pub commands: Arc<[SceneCommand]>,
+    /// Opacity applied to the whole tile (`fill-opacity` etc.).
+    pub opacity: f32,
 }
 
 /// Gradient spread method.
@@ -223,6 +243,9 @@ pub struct RadialGradient {
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
 }
+
+/// Maximum nesting of patterns (a pattern whose content uses a pattern …).
+const MAX_PATTERN_NESTING: usize = 4;
 
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
@@ -388,6 +411,12 @@ struct Builder<'d, 'o> {
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
     mask_stack: Vec<NodeId>,
+    pattern_stack: Vec<NodeId>,
+    /// Depth of the element most recently entered (used to bound recursion
+    /// for content rendered from paint servers).
+    cur_depth: usize,
+    /// Rendered pattern content keyed by (content owner, content transform).
+    pattern_cache: HashMap<(NodeId, [u32; 6]), Arc<[SceneCommand]>>,
     current_color: Color,
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
@@ -413,6 +442,9 @@ pub(crate) fn build_scene(
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
         mask_stack: Vec::new(),
+        pattern_stack: Vec::new(),
+        cur_depth: 0,
+        pattern_cache: HashMap::new(),
         current_color,
         budget: Cell::new(doc.max_expanded()),
         max_depth: doc.max_depth() + 8,
@@ -638,6 +670,7 @@ impl Builder<'_, '_> {
         if depth > self.max_depth || !self.spend() {
             return;
         }
+        self.cur_depth = depth;
         let doc = self.doc;
         let name = doc.name(id);
         if !is_renderable(name) || doc.prop(id, "display") == Some("none") {
@@ -896,7 +929,7 @@ impl Builder<'_, '_> {
     }
 
     fn resolve_paint(
-        &self,
+        &mut self,
         spec: &SpecPaint,
         opacity: f32,
         style: &Style,
@@ -913,12 +946,128 @@ impl Builder<'_, '_> {
                 {
                     return self.gradient(id, opacity, style, bbox, vp);
                 }
+                if let Some(id) = self.doc.resolve_fragment(target)
+                    && self.doc.name(id) == "pattern"
+                {
+                    return self.pattern(id, opacity, bbox, vp);
+                }
                 match fallback.as_deref() {
                     Some(SpecPaint::Url(..)) | None => None,
                     Some(f) => self.resolve_paint(f, opacity, style, bbox, vp),
                 }
             }
         }
+    }
+
+    /// Resolves a `<pattern>` paint server.
+    fn pattern(&mut self, id: NodeId, opacity: f32, bbox: Option<Rect>, vp: Viewport) -> Option<Paint> {
+        if self.pattern_stack.contains(&id) || self.pattern_stack.len() >= MAX_PATTERN_NESTING || !self.spend() {
+            return None;
+        }
+        let doc = self.doc;
+        let chain = self.ref_chain(id, &["pattern"]);
+        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        let owner = chain
+            .iter()
+            .copied()
+            .find(|&g| doc.element_children(g).next().is_some())?;
+
+        let bbox_units = attr("patternUnits").map(str::trim) != Some("userSpaceOnUse");
+        let content_bbox = attr("patternContentUnits").map(str::trim) == Some("objectBoundingBox");
+        let view_box = attr("viewBox").and_then(ViewBox::parse);
+        let len = |name: &str, reference: f32| -> f32 {
+            let l = attr(name)
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(0.0, crate::style::Unit::None));
+            if bbox_units {
+                l.resolve(16.0, 1.0)
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let (mut x, mut y, mut w, mut h) = (len("x", vp.w), len("y", vp.h), len("width", vp.w), len("height", vp.h));
+        if bbox_units || (content_bbox && view_box.is_none()) {
+            let b = bbox.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            if bbox_units {
+                x = b.x0 + x * b.width();
+                y = b.y0 + y * b.height();
+                w *= b.width();
+                h *= b.height();
+            }
+        }
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        // Tile-local content transform (origin at the tile's top-left).
+        let content_t = match view_box {
+            Some(vb) => {
+                let ar = attr("preserveAspectRatio").map(AspectRatio::parse).unwrap_or_default();
+                view_box_transform(&vb, ar, w, h)
+            }
+            None if content_bbox => {
+                let b = bbox?;
+                Transform::scale(b.width(), b.height())
+            }
+            None => Transform::IDENTITY,
+        };
+        let key = (
+            owner,
+            [
+                content_t.a,
+                content_t.b,
+                content_t.c,
+                content_t.d,
+                content_t.e,
+                content_t.f,
+            ]
+            .map(f32::to_bits),
+        );
+        let commands = match self.pattern_cache.get(&key) {
+            Some(c) => Arc::clone(c),
+            None => {
+                self.pattern_stack.push(id);
+                let saved = core::mem::take(&mut self.commands);
+                let style = self.cascade(&Style::initial(self.current_color), owner, vp);
+                let depth = self.cur_depth + 1;
+                for child in doc.element_children(owner) {
+                    self.render_node(child, &style, content_t, vp, depth);
+                }
+                let content: Arc<[SceneCommand]> = core::mem::replace(&mut self.commands, saved).into();
+                self.pattern_stack.pop();
+                if self.pattern_cache.len() < MAX_CACHED_GRADIENTS {
+                    self.pattern_cache.insert(key, Arc::clone(&content));
+                }
+                content
+            }
+        };
+        let transform = attr("patternTransform").and_then(Transform::parse).unwrap_or_default();
+        Some(Paint::Pattern(PatternPaint {
+            tile: Rect::from_xywh(x, y, w, h),
+            transform,
+            commands,
+            opacity: if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        }))
+    }
+
+    /// An element and the elements it inherits from via `href`, restricted
+    /// to the given element names (at most 16 hops, no repeats).
+    fn ref_chain(&self, id: NodeId, names: &[&str]) -> Vec<NodeId> {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while chain.len() < 16 {
+            match self.doc.href(cur).and_then(|h| self.doc.resolve_fragment(h)) {
+                Some(next) if !chain.contains(&next) && names.contains(&self.doc.name(next)) => {
+                    chain.push(next);
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        chain
     }
 
     /// The gradient and the gradients it inherits from via `href`.

@@ -11,6 +11,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `maskContentUnits`, mask regions and nested masks (`Mask`, `MaskKind`,
   `LayerCommand::mask`). Cyclic masks are rejected; over-budget masked
   layers are hidden rather than revealed.
+- `<pattern>` paint (`Paint::Pattern`, `PatternPaint`): `patternUnits`,
+  `patternContentUnits`, `viewBox`, `preserveAspectRatio`,
+  `patternTransform` and `href` inheritance. Tiles are rendered at device
+  resolution (capped at 2048 px per axis / 1 MPx) and sampled bilinearly;
+  content and tiles are cached; pattern cycles are rejected and nesting is
+  capped.
+
+### Changed (phase 3)
+- `Paint` and `SceneCommand` are `#[non_exhaustive]`.
 
 ### Security
 - Curves are culled against the visible area before flattening; huge

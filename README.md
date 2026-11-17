@@ -50,12 +50,12 @@ for cmd in &scene.commands {
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
 | Styling | Presentation attributes < `<style>` sheets (tag / `.class` / `#id` compound selectors, ordered by specificity) < inline `style="…"`. Properties: `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, `clip-rule`, `display`, `visibility`, `color`, `font-*`, `text-anchor`, `stop-*` |
 | Colors | `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()` (comma or space syntax, `/ alpha`), `hsl()`, `hsla()`, all 148 named colors, `transparent`, `currentColor` |
-| Paint | Solid colors, linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `href` inheritance, paint fallbacks |
+| Paint | Solid colors, patterns (`patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform`, `href`), linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `href` inheritance, paint fallbacks |
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Compositing | Isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** filters, patterns, markers, `<image>`,
+**Not supported (yet):** filters, markers, `<image>`,
 `textPath`, CSS combinators and pseudo-classes, and per-glyph `x`/`y`/`dx`/`dy`
 lists (only the first value is used).
 

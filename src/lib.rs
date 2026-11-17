@@ -53,7 +53,7 @@ pub use path::{Path, PathError, PathSegment};
 pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
     ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Mask, MaskKind, Paint,
-    RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
+    PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -626,7 +626,7 @@ impl SvgDocument {
             }
             slot.extend(self.element_children(id));
             match name {
-                "use" | "linearGradient" | "radialGradient" => {
+                "use" | "linearGradient" | "radialGradient" | "pattern" => {
                     if let Some(h) = self.href(id)
                         && let Some(t) = self.check_ref(h)?
                     {
@@ -655,7 +655,13 @@ impl SvgDocument {
                 if let Some(v) = self.prop(id, paint)
                     && let Some((target, _)) = parse_url(v)
                 {
-                    self.check_ref(target)?;
+                    // Pattern content is rendered per use: count it and
+                    // detect patterns that (indirectly) paint with themselves.
+                    if let Some(t) = self.check_ref(target)?
+                        && self.name(t) == "pattern"
+                    {
+                        slot.push(t);
+                    }
                 }
             }
         }

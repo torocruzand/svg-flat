@@ -301,3 +301,56 @@ fn over_budget_masked_layer_is_hidden_not_revealed() {
     let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
     assert!(pm.data().iter().all(|&b| b == 0), "a black mask must hide the element");
 }
+
+#[test]
+fn cyclic_patterns_are_rejected() {
+    let svg = r##"<svg><pattern id="p" width="1" height="1"><rect width="1" height="1" fill="url(#p)"/></pattern><rect fill="url(#p)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+    let svg = r##"<svg><pattern id="a"><rect fill="url(#b)"/></pattern><pattern id="b"><rect stroke="url(#a)"/></pattern></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+}
+
+#[test]
+fn pattern_chains_tiny_tiles_and_floods_are_bounded() {
+    // Patterns nested 60 deep (nesting is capped).
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10">"#);
+    for i in 0..60 {
+        let _ = write!(
+            s,
+            r##"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="5" height="5"><rect width="5" height="5" fill="url(#p{})"/></pattern>"##,
+            i + 1
+        );
+    }
+    s.push_str(r##"<rect width="10" height="10" fill="url(#p0)"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // Microscopic tiles over a large area.
+    let svg = r##"<svg viewBox="0 0 10 10"><pattern id="p" patternUnits="userSpaceOnUse" width="0.000001" height="0.000001"><rect width="1" height="1" fill="red"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+
+    // Huge tiles (capped resolution).
+    let svg = r##"<svg viewBox="0 0 10 10"><pattern id="p" patternUnits="userSpaceOnUse" width="1e9" height="1e9"><rect width="1" height="1" fill="red"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // A heavy pattern used by thousands of differently sized shapes.
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><pattern id="p" width="0.5" height="0.5">"#);
+    for i in 0..300 {
+        let _ = write!(s, r#"<circle cx="{}" cy="{}" r="2"/>"#, i % 20, i / 20);
+    }
+    s.push_str("</pattern>");
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="{}" height="1" fill="url(#p)"/>"##,
+            i % 100,
+            i / 100 % 100,
+            1 + i % 7
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+}

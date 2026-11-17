@@ -15,7 +15,7 @@ use crate::SvgError;
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
-    ClipPath, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand, SpreadMethod,
+    ClipPath, ClipShape, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand, SpreadMethod,
     StrokeCommand, VectorScene,
 };
 use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
@@ -218,6 +218,7 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         edges: Vec::new(),
         crossings: Vec::new(),
         luts: LutCache::default(),
+        tiles: HashMap::new(),
         floor: 0,
         nesting: 0,
     };
@@ -488,6 +489,8 @@ struct Renderer<'a> {
     edges: Vec<Edge>,
     crossings: Vec<(f32, i32)>,
     luts: LutCache,
+    /// Rendered pattern tiles keyed by (content identity, size, opacity).
+    tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
     /// Stack depth that `PopLayer` may not go below (the base of the
     /// command list currently being run).
     floor: usize,
@@ -583,6 +586,80 @@ fn target_and_modifiers(stack: &mut [Entry]) -> Option<(&mut Layer, Modifiers<'_
 }
 
 impl Renderer<'_> {
+    /// Builds the shader for a paint (pattern tiles are rendered here).
+    fn shader(&mut self, paint: &Paint, object: &Transform) -> Result<Option<Shader>, SvgError> {
+        let Paint::Pattern(p) = paint else {
+            return Ok(Shader::new(paint, object, &mut self.luts));
+        };
+        let total = *object * p.transform;
+        let Some(inv) = total.invert() else { return Ok(None) };
+        let (tw0, th0) = (p.tile.width(), p.tile.height());
+        if !(tw0 > 0.0 && th0 > 0.0) {
+            return Ok(None);
+        }
+        // Tile resolution: device pixels per pattern unit along each axis.
+        let sx = (total.a * total.a + total.b * total.b).sqrt();
+        let sy = (total.c * total.c + total.d * total.d).sqrt();
+        let mut tw = (tw0 * sx).ceil();
+        let mut th = (th0 * sy).ceil();
+        if !(tw.is_finite() && th.is_finite()) {
+            return Ok(None);
+        }
+        tw = tw.clamp(1.0, MAX_TILE_DIM as f32);
+        th = th.clamp(1.0, MAX_TILE_DIM as f32);
+        let area = tw * th;
+        if area > MAX_TILE_PIXELS as f32 {
+            let k = (MAX_TILE_PIXELS as f32 / area).sqrt();
+            tw = (tw * k).floor().max(1.0);
+            th = (th * k).floor().max(1.0);
+        }
+        let (tw, th) = (tw as usize, th as usize);
+        let key = (
+            Arc::as_ptr(&p.commands) as *const SceneCommand as usize,
+            tw,
+            th,
+            p.opacity.to_bits(),
+        );
+        let tile_px = match self.tiles.get(&key) {
+            Some(t) => Arc::clone(t),
+            None => {
+                let extra = Transform::scale(tw as f32 / tw0, th as f32 / th0);
+                let commands = prefix_transform(&p.commands, &extra);
+                let rect = IRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: tw,
+                    y1: th,
+                };
+                let Some(layer) = self.render_isolated(&commands, rect)? else {
+                    return Ok(None);
+                };
+                let o = if p.opacity.is_finite() {
+                    p.opacity.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let data = layer
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|q| q.map(|c| c as f32 / U16_SCALE * o))
+                    .collect();
+                let t = Arc::new(TilePixels { w: tw, h: th, data });
+                if self.tiles.len() < MAX_CACHED_TILES {
+                    self.tiles.insert(key, Arc::clone(&t));
+                }
+                t
+            }
+        };
+        Ok(Some(Shader::Pattern {
+            inv,
+            tile: p.tile,
+            tile_px,
+        }))
+    }
+
     /// Renders `commands` into a fresh transparent layer covering `rect`
     /// and returns it. The current layer stack is preserved. Returns
     /// `Ok(None)` if the nesting or memory limits do not allow it.
@@ -672,7 +749,7 @@ impl Renderer<'_> {
         let Some(rect) = self.target_rect() else { return Ok(()) };
         let cull = rect.to_rect().outset(1.0);
         let polys = f.path.transform(&f.transform).flatten_culled(self.tol, Some(cull));
-        let Some(shader) = Shader::new(&f.paint, &f.transform, &mut self.luts) else {
+        let Some(shader) = self.shader(&f.paint, &f.transform)? else {
             return Ok(());
         };
         self.paint_polys(polys.iter().map(|p| p.points.as_slice()), f.rule, rect, &shader)
@@ -715,7 +792,7 @@ impl Renderer<'_> {
             .into_iter()
             .map(|poly| poly.into_iter().map(|p| s.transform.apply(p)).collect())
             .collect();
-        let Some(shader) = Shader::new(&s.paint, &s.transform, &mut self.luts) else {
+        let Some(shader) = self.shader(&s.paint, &s.transform)? else {
             return Ok(());
         };
         self.paint_polys(device.iter().map(Vec::as_slice), FillRule::NonZero, rect, &shader)
@@ -1179,6 +1256,94 @@ enum Shader {
         lut: Arc<[[f32; 4]]>,
         spread: SpreadMethod,
     },
+    Pattern {
+        /// Device → pattern space.
+        inv: Transform,
+        tile: Rect,
+        tile_px: Arc<TilePixels>,
+    },
+}
+
+/// A rendered pattern tile: premultiplied `f32` RGBA, `w × h` pixels.
+struct TilePixels {
+    w: usize,
+    h: usize,
+    data: Vec<[f32; 4]>,
+}
+
+impl TilePixels {
+    /// Bilinear sample with wrap-around at tile-local pixel position (u, v).
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let u = (u - 0.5).rem_euclid(w);
+        let v = (v - 0.5).rem_euclid(h);
+        let (x0, y0) = ((u as usize).min(self.w - 1), (v as usize).min(self.h - 1));
+        let (x1, y1) = ((x0 + 1) % self.w, (y0 + 1) % self.h);
+        let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+        let p = |x: usize, y: usize| self.data[y * self.w + x];
+        let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let top = a[k] + (b[k] - a[k]) * fx;
+            let bot = c[k] + (d[k] - c[k]) * fx;
+            out[k] = top + (bot - top) * fy;
+        }
+        out
+    }
+}
+
+/// Maximum pattern tile size in pixels (per axis and in total).
+const MAX_TILE_DIM: usize = 2048;
+const MAX_TILE_PIXELS: usize = 1 << 20;
+/// Maximum number of cached pattern tiles.
+const MAX_CACHED_TILES: usize = 64;
+
+/// Returns `commands` with `extra` prepended to every user→device transform
+/// (draws, clip shapes, mask regions and mask content, recursively).
+fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
+    fn clip(c: &ClipPath, e: &Transform) -> ClipPath {
+        ClipPath {
+            shapes: c
+                .shapes
+                .iter()
+                .map(|s| ClipShape {
+                    transform: *e * s.transform,
+                    ..s.clone()
+                })
+                .collect(),
+            clip: c.clip.as_ref().map(|n| Box::new(clip(n, e))),
+        }
+    }
+    fn mask(m: &Mask, e: &Transform) -> Mask {
+        Mask {
+            kind: m.kind,
+            region: m.region.as_ref().map(|r| ClipShape {
+                transform: *e * r.transform,
+                ..r.clone()
+            }),
+            commands: prefix_transform(&m.commands, e),
+            mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+        }
+    }
+    commands
+        .iter()
+        .map(|c| match c {
+            SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
+                transform: *extra * f.transform,
+                ..f.clone()
+            }),
+            SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
+                transform: *extra * s.transform,
+                ..s.clone()
+            }),
+            SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
+                clip: l.clip.as_ref().map(|c| clip(c, extra)),
+                mask: l.mask.as_ref().map(|m| Box::new(mask(m, extra))),
+                ..l.clone()
+            }),
+            other => other.clone(),
+        })
+        .collect()
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
@@ -1258,6 +1423,7 @@ impl Shader {
                     spread: g.spread,
                 })
             }
+            Paint::Pattern(_) => None,
             Paint::RadialGradient(g) => {
                 if g.stops.is_empty() {
                     return None;
@@ -1304,6 +1470,15 @@ impl Shader {
                 let p = inv.apply(Point::new(x, y));
                 let t = (p - *p0).dot(*d) * inv_len2;
                 lut_lookup(lut, apply_spread(t, *spread))
+            }
+            Shader::Pattern { inv, tile, tile_px } => {
+                let p = inv.apply(Point::new(x, y));
+                let u = (p.x - tile.x0) / tile.width() * tile_px.w as f32;
+                let v = (p.y - tile.y0) / tile.height() * tile_px.h as f32;
+                if !(u.is_finite() && v.is_finite()) {
+                    return [0.0; 4];
+                }
+                tile_px.sample(u, v)
             }
             Shader::Radial {
                 inv,
@@ -1436,6 +1611,7 @@ mod tests {
             edges: Vec::new(),
             crossings: Vec::new(),
             luts: LutCache::default(),
+            tiles: HashMap::new(),
             floor: 0,
             nesting: 0,
         };
