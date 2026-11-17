@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Security
+- Curves are culled against the visible area before flattening; huge
+  off-screen control points no longer cause unbounded subdivision.
+- Strokes:
+  - round joins are wedges instead of full circles, and arc segments are
+    capped;
+  - stroke expansion has a point budget, degrading to bevel/butt and then
+    skipping;
+  - strokes entirely off screen are culled.
+- Layers:
+  - layers and clip masks are allocated only for their device bounding box;
+  - layer depth and memory are bounded (`RenderLimits`), with a virtual-layer
+    fallback;
+  - empty layers are skipped.
+- Coverage is streamed row by row (no full-size masks).
+- XML:
+  - attribute count per element is limited (`max_attributes`) and duplicate
+    detection is no longer quadratic;
+  - entity decoding no longer rescans the input for every `&` (it was
+    quadratic).
+- CSS:
+  - rules are indexed by id, class and tag, universal rules are folded, and
+    matching work is budgeted (`max_css_work`, `StyleTooComplex`);
+  - declarations are filtered to presentation properties and shared
+    (`Arc`), and values over 16 KiB are ignored.
+- `<use>` expansion is weighted by geometry size, so large paths referenced
+  many times are bounded.
+- Scene building:
+  - path geometry is parsed once and shared (`Arc<Path>`);
+  - gradient stops are capped (`MAX_GRADIENT_STOPS`), shared and cached with
+    bounded caches;
+  - dash arrays are capped (`MAX_DASH_ENTRIES`);
+  - the builder budget now covers bounding-box walks and gradient
+    resolution.
+- Rendering can be cancelled cooperatively (`RenderOptions::cancel`,
+  `SvgError::Cancelled`).
+
+### Added
+- `.svgz` support through a hardened, zero-dependency DEFLATE / gzip / zlib
+  decoder (zip-bomb limit, checksum verification).
+- Text encodings: UTF-8 BOM, UTF-16 LE/BE (BOM or signature), ISO-8859-1
+  and Windows-1252 via the XML declaration.
+- `RenderLimits`, `RasterOptions`, `render_scene_with_options`.
+- `stroke::stroke_polylines_limited`, `stroke::DEFAULT_MAX_STROKE_POINTS`.
+- `Path::flatten_culled`, `geometry::flatten_cubic_culled`,
+  `Rect::{intersects, intersection, outset}`.
+- `SvgError` variants: `TooManyAttributes`, `StyleTooComplex`, `Cancelled`,
+  `InvalidEncoding`, `UnsupportedEncoding`, `Decompress`.
+- Repository files: `AGENTS.md`, `CLAUDE.md`, Code of Conduct,
+  `CONTRIBUTING.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, issue and PR
+  templates.
+
+### Changed
+- **MSRV is now Rust 1.100** (edition 2024).
+- `SvgError` is `#[non_exhaustive]`; `SvgError::InvalidUtf8` was renamed
+  to `InvalidEncoding`.
+- Scene types:
+  - `FillCommand::path`, `StrokeCommand::path` and `ClipShape::path` are
+    `Arc<Path>`;
+  - gradient `stops` are `Arc<[GradientStop]>`, and gradients gained an
+    `opacity` field;
+  - `StrokeStyle::dash_array` is `Arc<[f32]>`.
+- `ParseOptions` gained `max_attributes` and `max_css_work`, and
+  `max_expanded_nodes` now counts geometry weight (default raised to 8M).
+- `RenderOptions` gained `limits` and `cancel`.
+- Layers composite in premultiplied 16-bit precision (deep opacity nesting
+  is now accurate).
+
+## [0.1.0] - 2026-11-17
+
+### Added
+- Initial release: SVG parser, `VectorScene` emitter and anti-aliased CPU
+  rasterizer with zero dependencies.

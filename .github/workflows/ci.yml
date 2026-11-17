@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -12,36 +15,39 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }}, ${{ matrix.rust }})
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        rust: [stable]
-        include:
-          - os: ubuntu-latest
-            rust: "1.75"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust }}
+      - uses: actions/checkout@v5
+      # rust-toolchain.toml pins Rust 1.100.0 (the MSRV).
+      - run: rustup show active-toolchain
       - run: cargo build --all-targets
       - run: cargo test --all-targets
       - run: cargo test --doc
+      - name: Release-mode tests (optimizer-sensitive numerics)
+        run: cargo test --release --all-targets
 
-  lint:
-    name: Clippy, rustfmt, docs
+  latest-stable:
+    name: Test (latest stable)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup override set stable
+      - run: cargo test --all-targets
+
+  lint:
+    name: Clippy, rustfmt, docs, policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo doc --no-deps
-      - name: Verify zero dependencies
-        run: |
-          test "$(cargo tree --edges normal --prefix none | wc -l)" -eq 1
+      - name: Zero dependencies
+        run: test "$(cargo tree --edges normal,dev,build --prefix none | wc -l)" -eq 1
+      - name: unsafe stays forbidden
+        run: grep -q '^#!\[forbid(unsafe_code)\]' src/lib.rs && grep -q 'unsafe_code = "forbid"' Cargo.toml

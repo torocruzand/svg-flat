@@ -4,6 +4,8 @@
 //! cargo run --release --example render -- input.svg output.png [width] [height]
 //! ```
 
+#![allow(clippy::print_stderr, reason = "command-line tool reporting to the user")]
+
 use svg4rust::{Color, SvgDocument};
 
 fn main() {

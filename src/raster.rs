@@ -2,14 +2,27 @@
 //!
 //! Coverage is computed with 8 vertical sub-scanlines per pixel row and
 //! exact (analytic) horizontal span coverage, giving 8×-or-better
-//! anti-aliasing quality. Compositing happens in premultiplied `f32` and
-//! the result is converted to straight-alpha `RGBA8` at the end.
+//! anti-aliasing quality. Coverage is streamed row by row straight into the
+//! target layer (no full-size masks). Layers store premultiplied 16-bit
+//! RGBA and are allocated only for their device bounding box; blending math
+//! is done in `f32`. The result is converted to straight-alpha `RGBA8`.
+//!
+//! Hostile scenes are bounded by [`RenderLimits`]: off-screen geometry is
+//! culled before flattening, edge counts and layer memory are capped, and
+//! rendering can be cancelled cooperatively.
 
-use crate::geometry::{Point, Polyline};
-use crate::scene::{ClipPath, GradientStop, Paint, SceneCommand, SpreadMethod, VectorScene};
-use crate::stroke::stroke_polylines;
+use crate::SvgError;
+use crate::geometry::{Point, Polyline, Rect};
+use crate::path::{Path, PathSegment};
+use crate::scene::{
+    ClipPath, FillCommand, GradientStop, LayerCommand, Paint, SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
+};
+use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
 use crate::transform::Transform;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Number of sub-scanlines per pixel row.
 const SUBSAMPLES: usize = 8;
@@ -93,7 +106,9 @@ impl Pixmap {
     /// Premultiplied-alpha RGBA8 copy (the layout `tiny-skia` uses).
     pub fn to_premultiplied(&self) -> Vec<u8> {
         self.data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 let a = p[3] as u32;
                 let m = |c: u8| ((c as u32 * a + 127) / 255) as u8;
@@ -106,7 +121,9 @@ impl Pixmap {
     /// (the format `softbuffer` expects).
     pub fn to_0rgb_u32(&self, background: Color) -> Vec<u32> {
         self.data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| {
                 let a = p[3] as u32;
                 let mix = |c: u8, bg: u8| (c as u32 * a + bg as u32 * (255 - a) + 127) / 255;
@@ -121,186 +138,748 @@ impl Pixmap {
     }
 }
 
-/// Renders a scene into a pixmap. `tolerance` is the curve flattening
-/// tolerance in device pixels.
+/// Resource limits applied while rasterizing. They bound memory and work
+/// for hostile scenes; legitimate documents stay far below them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderLimits {
+    /// Maximum number of edges in a single flattened fill or stroke outline.
+    /// Strokes exceeding it are retried with bevel joins and butt caps, and
+    /// skipped if that is still too large. Fills exceeding it are skipped.
+    pub max_path_edges: usize,
+    /// Maximum number of simultaneously allocated compositing layers.
+    pub max_layer_depth: usize,
+    /// Maximum bytes of simultaneously allocated layer and clip buffers
+    /// (the base canvas included). Layers beyond the budget are approximated
+    /// by applying their opacity and clip to each child draw directly.
+    pub max_layer_bytes: usize,
+}
+
+impl Default for RenderLimits {
+    fn default() -> Self {
+        RenderLimits {
+            max_path_edges: 4_000_000,
+            max_layer_depth: 64,
+            max_layer_bytes: 1 << 30,
+        }
+    }
+}
+
+/// Options for [`render_scene_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RasterOptions<'a> {
+    /// Curve flattening tolerance in device pixels (clamped to `0.01..=10`;
+    /// non-positive or non-finite values mean the default `0.1`).
+    pub tolerance: f32,
+    /// Resource limits.
+    pub limits: RenderLimits,
+    /// Cooperative cancellation: when the flag becomes `true`, rendering
+    /// stops at the next check and returns [`SvgError::Cancelled`].
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Renders a scene into a pixmap with default limits. `tolerance` is the
+/// curve flattening tolerance in device pixels.
+///
+/// Returns an empty pixmap if the scene size is zero or exceeds [`MAX_PIXELS`].
 pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
-    let (w, h) = (scene.width as usize, scene.height as usize);
-    let mut pm = match Pixmap::new(scene.width, scene.height) {
-        Some(p) => p,
-        None => return Pixmap::empty(),
+    let opts = RasterOptions {
+        tolerance,
+        ..RasterOptions::default()
     };
-    let tol = if tolerance.is_finite() && tolerance > 0.0 {
-        tolerance.clamp(0.01, 10.0)
+    render_scene_with_options(scene, &opts).unwrap_or_else(|_| Pixmap::empty())
+}
+
+/// Renders a scene into a pixmap.
+pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) -> Result<Pixmap, SvgError> {
+    let invalid = SvgError::InvalidSize {
+        width: scene.width,
+        height: scene.height,
+    };
+    let mut pm = Pixmap::new(scene.width, scene.height).ok_or(invalid)?;
+    let tol = if opts.tolerance.is_finite() && opts.tolerance > 0.0 {
+        opts.tolerance.clamp(0.01, 10.0)
     } else {
         0.1
     };
-    let mut layers: Vec<Layer> = vec![Layer::new(w, h, 1.0, None)];
+    let view = IRect {
+        x0: 0,
+        y0: 0,
+        x1: scene.width as usize,
+        y1: scene.height as usize,
+    };
+    let mut r = Renderer {
+        tol,
+        limits: opts.limits,
+        cancel: opts.cancel,
+        stack: Vec::new(),
+        live_bytes: 0,
+        real_layers: 0,
+        edges: Vec::new(),
+        crossings: Vec::new(),
+        luts: LutCache::default(),
+    };
+    r.live_bytes = view.area() * LAYER_BYTES_PER_PIXEL;
+    r.real_layers = 1;
+    r.stack.push(Entry::Real(Layer::new(view, 1.0, None)));
+    let bounds = layer_bounds(&scene.commands, view);
+    let mut push_index = 0usize;
+    let mut skip_depth = 0usize;
+
     for cmd in &scene.commands {
-        match cmd {
-            SceneCommand::Fill(f) => {
-                let polys = f.path.transform(&f.transform).flatten(tol);
-                let polys: Vec<Vec<Point>> = polys.into_iter().map(|p| p.points).collect();
-                if let Some(mask) = coverage(&polys, f.rule, w, h) {
-                    if let Some(shader) = Shader::new(&f.paint, &f.transform) {
-                        let top = layers.last_mut().expect("base layer");
-                        top.fill(&mask, &shader);
-                    }
-                }
-            }
-            SceneCommand::Stroke(s) => {
-                let scale = s.transform.max_scale();
-                if !(scale.is_finite() && scale > 0.0) {
-                    continue;
-                }
-                let user_tol = tol / scale;
-                let polys: Vec<Polyline> = s.path.flatten(user_tol);
-                let outlines = stroke_polylines(&polys, &s.style, user_tol);
-                let device: Vec<Vec<Point>> = outlines
-                    .into_iter()
-                    .map(|poly| poly.into_iter().map(|p| s.transform.apply(p)).collect())
-                    .collect();
-                if let Some(mask) = coverage(&device, FillRule::NonZero, w, h) {
-                    if let Some(shader) = Shader::new(&s.paint, &s.transform) {
-                        let top = layers.last_mut().expect("base layer");
-                        top.fill(&mask, &shader);
-                    }
-                }
-            }
-            SceneCommand::PushLayer(l) => {
-                let clip = l.clip.as_ref().map(|c| clip_mask(c, w, h, tol, 0));
-                layers.push(Layer::new(w, h, l.opacity, clip));
-            }
-            SceneCommand::PopLayer => {
-                if layers.len() > 1 {
-                    let layer = layers.pop().expect("checked");
-                    layers.last_mut().expect("base layer").composite(&layer);
-                }
-            }
+        if r.cancelled() {
+            return Err(SvgError::Cancelled);
         }
-    }
-    while layers.len() > 1 {
-        let layer = layers.pop().expect("checked");
-        layers.last_mut().expect("base layer").composite(&layer);
-    }
-    let base = &layers[0];
-    for (i, px) in base.data.chunks_exact(4).enumerate() {
-        let a = px[3].clamp(0.0, 1.0);
-        if a <= 0.0 {
+        if skip_depth > 0 {
+            match cmd {
+                SceneCommand::PushLayer(_) => {
+                    push_index += 1;
+                    skip_depth += 1;
+                }
+                SceneCommand::PopLayer => skip_depth -= 1,
+                _ => {}
+            }
             continue;
         }
-        let o = i * 4;
-        let un = |c: f32| ((c / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        pm.data[o] = un(px[0]);
-        pm.data[o + 1] = un(px[1]);
-        pm.data[o + 2] = un(px[2]);
-        pm.data[o + 3] = (a * 255.0 + 0.5) as u8;
+        match cmd {
+            SceneCommand::Fill(f) => r.fill(f)?,
+            SceneCommand::Stroke(s) => r.stroke(s)?,
+            SceneCommand::PushLayer(l) => {
+                let b = bounds.get(push_index).copied().flatten();
+                push_index += 1;
+                match b {
+                    Some(rect) => r.push_layer(l, rect),
+                    None => skip_depth = 1,
+                }
+            }
+            SceneCommand::PopLayer => r.pop_layer(),
+        }
     }
-    pm
+    while r.stack.len() > 1 {
+        r.pop_layer();
+    }
+    let Some(Entry::Real(base)) = r.stack.first() else {
+        return Ok(pm);
+    };
+    for (dst, src) in pm
+        .data
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(base.data.as_chunks::<4>().0)
+    {
+        let a = src[3] as u32;
+        let a8 = ((a * 255 + 32767) / 65535) as u8;
+        if a8 == 0 {
+            continue;
+        }
+        let un = |c: u16| ((c as u32 * 255 + a / 2) / a).min(255) as u8;
+        dst[0] = un(src[0]);
+        dst[1] = un(src[1]);
+        dst[2] = un(src[2]);
+        dst[3] = a8;
+    }
+    Ok(pm)
 }
 
-/// Coverage mask restricted to a bounding box.
-struct Mask {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    data: Vec<f32>,
+/// An integer pixel rectangle `[x0, x1) × [y0, y1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
 }
+
+impl IRect {
+    fn w(&self) -> usize {
+        self.x1 - self.x0
+    }
+
+    fn h(&self) -> usize {
+        self.y1 - self.y0
+    }
+
+    fn area(&self) -> usize {
+        self.w() * self.h()
+    }
+
+    /// Pixel rectangle covering `r`, clipped to `view`.
+    fn from_rect(r: &Rect, view: IRect) -> Option<IRect> {
+        if !(r.x0 <= r.x1 && r.y0 <= r.y1) {
+            return None;
+        }
+        let c = |v: f32, lo: usize, hi: usize| -> usize {
+            if v.is_nan() {
+                lo
+            } else {
+                v.clamp(lo as f32, hi as f32) as usize
+            }
+        };
+        let out = IRect {
+            x0: c(r.x0.floor(), view.x0, view.x1),
+            y0: c(r.y0.floor(), view.y0, view.y1),
+            x1: c(r.x1.ceil(), view.x0, view.x1),
+            y1: c(r.y1.ceil(), view.y0, view.y1),
+        };
+        (out.x0 < out.x1 && out.y0 < out.y1).then_some(out)
+    }
+
+    fn to_rect(self) -> Rect {
+        Rect {
+            x0: self.x0 as f32,
+            y0: self.y0 as f32,
+            x1: self.x1 as f32,
+            y1: self.y1 as f32,
+        }
+    }
+}
+
+fn union_opt(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(&b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Device-space bounds of a path's control polygon (a superset of the
+/// geometry), ignoring non-finite points.
+fn device_bounds(path: &Path, t: &Transform) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    let mut add = |p: Point| {
+        let q = t.apply(p);
+        if q.is_finite() {
+            match &mut r {
+                Some(r) => r.include(q),
+                None => r = Some(Rect::from_point(q)),
+            }
+        }
+    };
+    for s in path.segments() {
+        match *s {
+            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => add(p),
+            PathSegment::QuadTo(c, p) => {
+                add(c);
+                add(p);
+            }
+            PathSegment::CubicTo(a, b, p) => {
+                add(a);
+                add(b);
+                add(p);
+            }
+            PathSegment::Close => {}
+        }
+    }
+    r
+}
+
+/// How far a stroke outline may extend beyond its path, in device pixels.
+fn stroke_extent(s: &StrokeCommand) -> f32 {
+    let mut k = std::f32::consts::SQRT_2; // square caps
+    if s.style.join == LineJoin::Miter && s.style.miter_limit.is_finite() {
+        k = k.max(s.style.miter_limit);
+    }
+    let e = s.style.width * 0.5 * k * s.transform.max_scale();
+    if e.is_finite() { e + 1.0 } else { f32::MAX }
+}
+
+fn clip_bounds(clip: &ClipPath, depth: usize) -> Option<Rect> {
+    let mut r = None;
+    for shape in &clip.shapes {
+        r = union_opt(r, device_bounds(&shape.path, &shape.transform));
+    }
+    match &clip.clip {
+        Some(nested) if depth < MAX_CLIP_NESTING => {
+            let n = clip_bounds(nested, depth + 1)?;
+            r?.intersection(&n)
+        }
+        Some(_) => None,
+        None => r,
+    }
+}
+
+/// A layer being measured: (index in the output, content bounds, clip
+/// bounds if the layer is clipped).
+type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>);
+
+/// Computes the device bounds of every layer (in `PushLayer` order): the
+/// union of its content, intersected with its clip and the viewport.
+fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
+    let mut out: Vec<Option<IRect>> = Vec::new();
+    // (index into `out`, content bounds, clip bounds if clipped)
+    let mut stack: Vec<OpenLayer> = Vec::new();
+    let close = |stack: &mut Vec<OpenLayer>, out: &mut Vec<Option<IRect>>| {
+        if let Some((i, content, clip)) = stack.pop() {
+            let r = match clip {
+                Some(c) => content.zip(c).and_then(|(a, b)| a.intersection(&b)),
+                None => content,
+            };
+            let ir = r.and_then(|r| IRect::from_rect(&r, view));
+            if let Some(slot) = out.get_mut(i) {
+                *slot = ir;
+            }
+            if let Some(top) = stack.last_mut() {
+                top.1 = union_opt(top.1, ir.map(IRect::to_rect));
+            }
+        }
+    };
+    for cmd in commands {
+        let b = match cmd {
+            SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
+            SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
+            SceneCommand::PushLayer(l) => {
+                stack.push((out.len(), None, l.clip.as_ref().map(|c| clip_bounds(c, 0))));
+                out.push(None);
+                continue;
+            }
+            SceneCommand::PopLayer => {
+                close(&mut stack, &mut out);
+                continue;
+            }
+        };
+        if let Some(top) = stack.last_mut() {
+            top.1 = union_opt(top.1, b);
+        }
+    }
+    while !stack.is_empty() {
+        close(&mut stack, &mut out);
+    }
+    out
+}
+
+/// Maximum nesting of `clip-path` on `<clipPath>` elements honoured by the rasterizer.
+const MAX_CLIP_NESTING: usize = 32;
+
+/// Rows between cancellation checks.
+const CANCEL_CHECK_ROWS: usize = 32;
 
 #[derive(Clone, Copy)]
 struct Edge {
     x0: f32,
     y0: f32,
-    x1: f32,
     y1: f32,
     dir: i32,
     dxdy: f32,
 }
 
-/// Computes anti-aliased coverage of closed polygons in device space.
-fn coverage(polys: &[Vec<Point>], rule: FillRule, width: usize, height: usize) -> Option<Mask> {
-    let mut edges: Vec<Edge> = Vec::new();
-    let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for poly in polys {
-        let n = poly.len();
-        if n < 2 {
-            continue;
+/// A compositing layer backed by premultiplied 16-bit RGBA over `rect`.
+///
+/// 16-bit storage (not 8-bit) keeps repeated group opacity accurate: with
+/// 8-bit premultiplied pixels, multiplying a small alpha by e.g. 0.99 rounds
+/// back to the same value and deep nesting stops attenuating.
+struct Layer {
+    rect: IRect,
+    data: Vec<u16>,
+    opacity: f32,
+    clip: Option<Vec<u8>>,
+}
+
+impl Layer {
+    fn new(rect: IRect, opacity: f32, clip: Option<Vec<u8>>) -> Layer {
+        Layer {
+            rect,
+            data: vec![0; rect.area() * 4],
+            opacity: sanitize_opacity(opacity),
+            clip,
         }
-        for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            if !a.is_finite() || !b.is_finite() || a.y == b.y {
+    }
+}
+
+fn sanitize_opacity(o: f32) -> f32 {
+    if o.is_finite() { o.clamp(0.0, 1.0) } else { 1.0 }
+}
+
+/// A layer that did not fit the limits: its opacity and clip are applied
+/// to each child draw instead of to the composited group.
+struct VirtualLayer {
+    opacity: f32,
+    clip: Option<(IRect, Vec<u8>)>,
+}
+
+enum Entry {
+    Real(Layer),
+    Virtual(VirtualLayer),
+}
+
+struct Renderer<'a> {
+    tol: f32,
+    limits: RenderLimits,
+    cancel: Option<&'a AtomicBool>,
+    stack: Vec<Entry>,
+    live_bytes: usize,
+    real_layers: usize,
+    edges: Vec<Edge>,
+    crossings: Vec<(f32, i32)>,
+    luts: LutCache,
+}
+
+/// Gradient lookup tables shared between draws of the same gradient,
+/// keyed by stop-list identity and opacity.
+#[derive(Default)]
+struct LutCache {
+    map: HashMap<(usize, u32), Arc<[[f32; 4]]>>,
+}
+
+/// Maximum number of cached gradient lookup tables.
+const MAX_CACHED_LUTS: usize = 1024;
+
+impl LutCache {
+    fn get(&mut self, stops: &Arc<[GradientStop]>, opacity: f32) -> Arc<[[f32; 4]]> {
+        let o = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // The pointer is a cache key only; the cache holds no reference, so
+        // a stale key can only cause a (correct) miss, never a wrong hit,
+        // as long as the stops are alive during rendering (they are: the
+        // scene owns them).
+        let key = (Arc::as_ptr(stops) as *const GradientStop as usize, o.to_bits());
+        if let Some(l) = self.map.get(&key) {
+            return Arc::clone(l);
+        }
+        let lut: Arc<[[f32; 4]]> = build_lut(stops).into_iter().map(|c| scale4(c, o)).collect();
+        if self.map.len() < MAX_CACHED_LUTS {
+            self.map.insert(key, Arc::clone(&lut));
+        }
+        lut
+    }
+}
+
+#[inline]
+fn scale4(c: [f32; 4], k: f32) -> [f32; 4] {
+    [c[0] * k, c[1] * k, c[2] * k, c[3] * k]
+}
+
+/// Coverage multiplier contributed by virtual layers above the target.
+struct Modifiers<'m> {
+    alpha: f32,
+    clips: Vec<(&'m IRect, &'m [u8])>,
+}
+
+impl Modifiers<'_> {
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let mut a = self.alpha;
+        for (r, m) in &self.clips {
+            if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+                return 0.0;
+            }
+            a *= m[(y - r.y0) * r.w() + (x - r.x0)] as f32 / 255.0;
+        }
+        a
+    }
+}
+
+/// Splits the layer stack into the topmost real layer (mutable) and the
+/// modifiers from the virtual layers above it.
+fn target_and_modifiers(stack: &mut [Entry]) -> Option<(&mut Layer, Modifiers<'_>)> {
+    let real = stack.iter().rposition(|e| matches!(e, Entry::Real(_)))?;
+    let (lower, upper) = stack.split_at_mut(real + 1);
+    let mut mods = Modifiers {
+        alpha: 1.0,
+        clips: Vec::new(),
+    };
+    for e in upper.iter() {
+        if let Entry::Virtual(v) = e {
+            mods.alpha *= v.opacity;
+            if let Some((r, m)) = &v.clip {
+                mods.clips.push((r, m.as_slice()));
+            }
+        }
+    }
+    match lower.last_mut() {
+        Some(Entry::Real(l)) => Some((l, mods)),
+        _ => None,
+    }
+}
+
+impl Renderer<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// The pixel rectangle draws are clipped to (the topmost real layer).
+    fn target_rect(&self) -> Option<IRect> {
+        self.stack.iter().rev().find_map(|e| match e {
+            Entry::Real(l) => Some(l.rect),
+            Entry::Virtual(_) => None,
+        })
+    }
+
+    fn fill(&mut self, f: &FillCommand) -> Result<(), SvgError> {
+        let Some(rect) = self.target_rect() else { return Ok(()) };
+        let cull = rect.to_rect().outset(1.0);
+        let polys = f.path.transform(&f.transform).flatten_culled(self.tol, Some(cull));
+        let Some(shader) = Shader::new(&f.paint, &f.transform, &mut self.luts) else {
+            return Ok(());
+        };
+        self.paint_polys(polys.iter().map(|p| p.points.as_slice()), f.rule, rect, &shader)
+    }
+
+    fn stroke(&mut self, s: &StrokeCommand) -> Result<(), SvgError> {
+        let Some(rect) = self.target_rect() else { return Ok(()) };
+        let scale = s.transform.max_scale();
+        if !(scale.is_finite() && scale > 0.0) {
+            return Ok(());
+        }
+        let Some(inv) = s.transform.invert() else { return Ok(()) };
+        // Cull in user space: the device rect mapped back, grown by the
+        // stroke's reach (in user units).
+        let user_cull = rect
+            .to_rect()
+            .outset(1.0)
+            .transform(&inv)
+            .outset(stroke_extent(s) / scale);
+        let user_tol = self.tol / scale;
+        let polys: Vec<Polyline> = s.path.flatten_culled(user_tol, Some(user_cull));
+        let budget = self.limits.max_path_edges;
+        let outlines = match stroke_polylines_limited(&polys, &s.style, user_tol, budget) {
+            Some(o) => o,
+            None => {
+                // Degrade gracefully: cheap joins/caps, then give up.
+                let cheap = StrokeStyle {
+                    join: LineJoin::Bevel,
+                    cap: LineCap::Butt,
+                    ..s.style.clone()
+                };
+                match stroke_polylines_limited(&polys, &cheap, user_tol, budget) {
+                    Some(o) => o,
+                    None => return Ok(()),
+                }
+            }
+        };
+        drop(polys);
+        let device: Vec<Vec<Point>> = outlines
+            .into_iter()
+            .map(|poly| poly.into_iter().map(|p| s.transform.apply(p)).collect())
+            .collect();
+        let Some(shader) = Shader::new(&s.paint, &s.transform, &mut self.luts) else {
+            return Ok(());
+        };
+        self.paint_polys(device.iter().map(Vec::as_slice), FillRule::NonZero, rect, &shader)
+    }
+
+    fn paint_polys<'p>(
+        &mut self,
+        polys: impl Iterator<Item = &'p [Point]>,
+        rule: FillRule,
+        rect: IRect,
+        shader: &Shader,
+    ) -> Result<(), SvgError> {
+        if !self.build_edges(polys, rect) {
+            return Ok(());
+        }
+        let edges = core::mem::take(&mut self.edges);
+        let mut crossings = core::mem::take(&mut self.crossings);
+        let cancel = self.cancel;
+        let result = match target_and_modifiers(&mut self.stack) {
+            Some((layer, mods)) => scan(&edges, &mut crossings, rule, rect, cancel, |y, x0, row| {
+                blend_row(layer, &mods, shader, y, x0, row);
+            }),
+            None => Ok(()),
+        };
+        self.edges = edges;
+        self.crossings = crossings;
+        result
+    }
+
+    /// Builds the edge list for polygons clipped to `rect`. Returns `false`
+    /// if there is nothing to draw or the edge budget is exceeded.
+    fn build_edges<'p>(&mut self, polys: impl Iterator<Item = &'p [Point]>, rect: IRect) -> bool {
+        self.edges.clear();
+        let (left, right) = (rect.x0 as f32, rect.x1 as f32);
+        let (top, bottom) = (rect.y0 as f32, rect.y1 as f32);
+        for poly in polys {
+            let n = poly.len();
+            if n < 2 {
                 continue;
             }
-            let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-            minx = minx.min(p.x.min(q.x));
-            maxx = maxx.max(p.x.max(q.x));
-            miny = miny.min(p.y);
-            maxy = maxy.max(q.y);
-            edges.push(Edge {
-                x0: p.x,
-                y0: p.y,
-                x1: q.x,
-                y1: q.y,
-                dir,
-                dxdy: (q.x - p.x) / (q.y - p.y),
-            });
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                if !a.is_finite() || !b.is_finite() || a.y == b.y {
+                    continue;
+                }
+                let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+                // Edges entirely above, below or right of the rect never
+                // affect coverage inside it.
+                if q.y <= top || p.y >= bottom || p.x.min(q.x) >= right {
+                    continue;
+                }
+                // Edges entirely left only contribute winding: flatten them
+                // onto a vertical line just left of the rect.
+                let (x0, dxdy) = if p.x.max(q.x) < left {
+                    (left - 1.0, 0.0)
+                } else {
+                    let d = (q.x - p.x) / (q.y - p.y);
+                    (p.x, if d.is_finite() { d } else { 0.0 })
+                };
+                self.edges.push(Edge {
+                    x0,
+                    y0: p.y,
+                    y1: q.y,
+                    dir,
+                    dxdy,
+                });
+                if self.edges.len() > self.limits.max_path_edges {
+                    self.edges.clear();
+                    return false;
+                }
+            }
+        }
+        !self.edges.is_empty()
+    }
+
+    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) {
+        let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
+        let clip_bytes = if l.clip.is_some() { rect.area() } else { 0 };
+        let fits = self.real_layers < self.limits.max_layer_depth
+            && self.live_bytes.saturating_add(bytes + clip_bytes) <= self.limits.max_layer_bytes;
+        if fits {
+            let clip = l.clip.as_ref().map(|c| self.clip_mask(c, rect, 0));
+            self.live_bytes += bytes + clip_bytes;
+            self.real_layers += 1;
+            self.stack.push(Entry::Real(Layer::new(rect, l.opacity, clip)));
+        } else {
+            // Over budget: approximate. The clip mask is kept only if it fits.
+            let clip = match &l.clip {
+                Some(c) if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes => {
+                    self.live_bytes += clip_bytes;
+                    Some((rect, self.clip_mask(c, rect, 0)))
+                }
+                _ => None,
+            };
+            self.stack.push(Entry::Virtual(VirtualLayer {
+                opacity: sanitize_opacity(l.opacity),
+                clip,
+            }));
         }
     }
-    if edges.is_empty() {
-        return None;
-    }
-    let clamp_i = |v: f32, hi: usize| -> usize { v.clamp(0.0, hi as f32) as usize };
-    let bx0 = clamp_i(minx.floor(), width);
-    let bx1 = clamp_i(maxx.ceil() + 1.0, width);
-    let by0 = clamp_i(miny.floor(), height);
-    let by1 = clamp_i(maxy.ceil(), height);
-    if bx0 >= bx1 || by0 >= by1 {
-        return None;
-    }
-    let mw = bx1 - bx0;
-    let mh = by1 - by0;
-    let mut data = vec![0f32; mw * mh];
-    edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
 
+    fn pop_layer(&mut self) {
+        if self.stack.len() <= 1 {
+            return;
+        }
+        match self.stack.pop() {
+            Some(Entry::Real(layer)) => {
+                self.live_bytes -= layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
+                self.real_layers -= 1;
+                if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
+                    composite(dst, &mods, &layer);
+                }
+            }
+            Some(Entry::Virtual(v)) => {
+                self.live_bytes -= v.clip.as_ref().map_or(0, |(_, m)| m.len());
+            }
+            None => {}
+        }
+    }
+
+    /// Builds a clip mask over `rect`: the union of all clip shapes,
+    /// intersected with a nested clip if any.
+    fn clip_mask(&mut self, clip: &ClipPath, rect: IRect, depth: usize) -> Vec<u8> {
+        let mut acc = vec![0f32; rect.area()];
+        let cull = rect.to_rect().outset(1.0);
+        for shape in &clip.shapes {
+            if self.cancelled() {
+                break;
+            }
+            let polys = shape
+                .path
+                .transform(&shape.transform)
+                .flatten_culled(self.tol, Some(cull));
+            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), rect) {
+                continue;
+            }
+            let edges = core::mem::take(&mut self.edges);
+            let mut crossings = core::mem::take(&mut self.crossings);
+            let _ = scan(&edges, &mut crossings, shape.rule, rect, self.cancel, |y, x0, row| {
+                let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
+                for (m, &c) in acc[base..base + row.len()].iter_mut().zip(row) {
+                    *m = *m + c - *m * c;
+                }
+            });
+            self.edges = edges;
+            self.crossings = crossings;
+        }
+        if let Some(nested) = &clip.clip {
+            if depth < MAX_CLIP_NESTING {
+                let n = self.clip_mask(nested, rect, depth + 1);
+                for (a, b) in acc.iter_mut().zip(n) {
+                    *a *= b as f32 / 255.0;
+                }
+            } else {
+                acc.iter_mut().for_each(|v| *v = 0.0);
+            }
+        }
+        acc.into_iter()
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            .collect()
+    }
+}
+
+/// Scan-converts `edges` within `rect`, calling `emit(y, x0, coverage_row)`
+/// for every row with coverage (`x0` is the absolute x of `row[0]`).
+fn scan(
+    edges: &[Edge],
+    crossings: &mut Vec<(f32, i32)>,
+    rule: FillRule,
+    rect: IRect,
+    cancel: Option<&AtomicBool>,
+    mut emit: impl FnMut(usize, usize, &[f32]),
+) -> Result<(), SvgError> {
+    let mut order: Vec<u32> = (0..edges.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| edges[a as usize].y0.total_cmp(&edges[b as usize].y0));
+    let (mut miny, mut maxy) = (f32::MAX, f32::MIN);
+    for e in edges {
+        miny = miny.min(e.y0);
+        maxy = maxy.max(e.y1);
+    }
+    let y_start = (miny.floor().max(rect.y0 as f32) as usize).min(rect.y1);
+    let y_end = (maxy.ceil().max(0.0) as usize).min(rect.y1);
+    let mw = rect.w();
     let mut direct = vec![0f32; mw + 1];
     let mut delta = vec![0f32; mw + 2];
-    let mut active: Vec<usize> = Vec::new();
-    let mut crossings: Vec<(f32, i32)> = Vec::new();
+    let mut row = vec![0f32; mw];
+    let mut active: Vec<u32> = Vec::new();
     let mut next = 0usize;
     let w_sub = 1.0 / SUBSAMPLES as f32;
-    let left = bx0 as f32;
+    let left = rect.x0 as f32;
     let right = mw as f32;
 
-    for py in by0..by1 {
-        direct.iter_mut().for_each(|v| *v = 0.0);
-        delta.iter_mut().for_each(|v| *v = 0.0);
-        let mut any = false;
+    for py in y_start..y_end {
+        if (py - y_start).is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(SvgError::Cancelled);
+        }
+        direct.fill(0.0);
+        delta.fill(0.0);
+        let (mut lo, mut hi) = (mw, 0usize);
         for s in 0..SUBSAMPLES {
             let sy = py as f32 + (s as f32 + 0.5) * w_sub;
-            while next < edges.len() && edges[next].y0 <= sy {
-                active.push(next);
+            while let Some(&e) = order.get(next)
+                && edges[e as usize].y0 <= sy
+            {
+                active.push(e);
                 next += 1;
             }
-            active.retain(|&e| edges[e].y1 > sy);
+            active.retain(|&e| edges[e as usize].y1 > sy);
             if active.is_empty() {
                 continue;
             }
             crossings.clear();
             for &e in &active {
-                let ed = &edges[e];
+                let ed = &edges[e as usize];
                 if ed.y0 <= sy {
-                    let x = ed.x0 + (sy - ed.y0) * ed.dxdy;
-                    let x = if x.is_finite() { x } else { ed.x0.min(ed.x1) };
-                    crossings.push((x, ed.dir));
+                    crossings.push((ed.x0 + (sy - ed.y0) * ed.dxdy, ed.dir));
                 }
             }
-            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut winding = 0i32;
             let mut span_start = 0f32;
-            for &(x, dir) in &crossings {
+            for &(x, dir) in crossings.iter() {
                 let was_inside = inside(winding, rule);
-                winding += dir;
+                winding = winding.saturating_add(dir);
                 let is_inside = inside(winding, rule);
                 if !was_inside && is_inside {
                     span_start = x;
@@ -309,27 +888,32 @@ fn coverage(polys: &[Vec<Point>], rule: FillRule, width: usize, height: usize) -
                     let b = (x - left).clamp(0.0, right);
                     if b > a {
                         add_span(&mut direct, &mut delta, a, b, w_sub, mw);
-                        any = true;
+                        lo = lo.min(a as usize);
+                        hi = hi.max((b.ceil() as usize).min(mw));
                     }
                 }
             }
-        }
-        if any {
-            let row = &mut data[(py - by0) * mw..(py - by0 + 1) * mw];
-            let mut acc = 0f32;
-            for (x, out) in row.iter_mut().enumerate() {
-                acc += delta[x];
-                *out = (direct[x] + acc).clamp(0.0, 1.0);
+            // Edges right of the rect were dropped: a span still open here
+            // extends to the right border.
+            if inside(winding, rule) {
+                let a = (span_start - left).clamp(0.0, right);
+                if right > a {
+                    add_span(&mut direct, &mut delta, a, right, w_sub, mw);
+                    lo = lo.min(a as usize);
+                    hi = mw;
+                }
             }
         }
+        if lo < hi {
+            let mut acc: f32 = delta[..lo].iter().sum();
+            for x in lo..hi {
+                acc += delta[x];
+                row[x] = (direct[x] + acc).clamp(0.0, 1.0);
+            }
+            emit(py, rect.x0 + lo, &row[lo..hi]);
+        }
     }
-    Some(Mask {
-        x: bx0,
-        y: by0,
-        w: mw,
-        h: mh,
-        data,
-    })
+    Ok(())
 }
 
 #[inline]
@@ -358,120 +942,80 @@ fn add_span(direct: &mut [f32], delta: &mut [f32], a: f32, b: f32, w: f32, mw: u
     }
 }
 
-struct Layer {
-    w: usize,
-    h: usize,
-    data: Vec<f32>,
-    opacity: f32,
-    clip: Option<Vec<f32>>,
+/// Bytes per pixel of a layer (premultiplied RGBA, 16 bits per channel).
+const LAYER_BYTES_PER_PIXEL: usize = 8;
+
+const U16_SCALE: f32 = 65535.0;
+
+#[inline]
+fn to_u16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * U16_SCALE + 0.5) as u16
 }
 
-impl Layer {
-    fn new(w: usize, h: usize, opacity: f32, clip: Option<Vec<f32>>) -> Layer {
-        Layer {
-            w,
-            h,
-            data: vec![0.0; w * h * 4],
-            opacity: if opacity.is_finite() {
-                opacity.clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
-            clip,
-        }
+/// Source-over blends a coverage row painted with `shader` into `layer`.
+fn blend_row(layer: &mut Layer, mods: &Modifiers<'_>, shader: &Shader, y: usize, x0: usize, row: &[f32]) {
+    let r = layer.rect;
+    if y < r.y0 || y >= r.y1 {
+        return;
     }
-
-    fn fill(&mut self, mask: &Mask, shader: &Shader) {
-        for my in 0..mask.h {
-            let py = mask.y + my;
-            if py >= self.h {
-                break;
-            }
-            for mx in 0..mask.w {
-                let c = mask.data[my * mask.w + mx];
-                if c <= 0.0 {
-                    continue;
-                }
-                let px = mask.x + mx;
-                if px >= self.w {
-                    break;
-                }
-                let src = shader.shade(px as f32 + 0.5, py as f32 + 0.5);
-                let sa = src[3] * c;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let o = (py * self.w + px) * 4;
-                let inv = 1.0 - sa;
-                let d = &mut self.data[o..o + 4];
-                d[0] = src[0] * c + d[0] * inv;
-                d[1] = src[1] * c + d[1] * inv;
-                d[2] = src[2] * c + d[2] * inv;
-                d[3] = sa + d[3] * inv;
-            }
+    let line = (y - r.y0) * r.w();
+    for (i, &cov) in row.iter().enumerate() {
+        let x = x0 + i;
+        if cov <= 0.0 || x < r.x0 || x >= r.x1 {
+            continue;
         }
+        let c = cov * mods.at(x, y);
+        if c <= 0.0 {
+            continue;
+        }
+        let src = shader.shade(x as f32 + 0.5, y as f32 + 0.5);
+        let sa = src[3] * c;
+        if sa <= 0.0 {
+            continue;
+        }
+        let o = (line + x - r.x0) * 4;
+        let d = &mut layer.data[o..o + 4];
+        let inv = 1.0 - sa;
+        for k in 0..3 {
+            d[k] = to_u16(src[k] * c + d[k] as f32 / U16_SCALE * inv);
+        }
+        d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
     }
+}
 
-    fn composite(&mut self, layer: &Layer) {
-        for i in 0..self.w * self.h {
-            let mut f = layer.opacity;
+/// Composites `layer` into `dst` with the layer's opacity and clip.
+fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
+    let r = layer.rect;
+    for y in r.y0..r.y1 {
+        if y < dst.rect.y0 || y >= dst.rect.y1 {
+            continue;
+        }
+        for x in r.x0..r.x1 {
+            if x < dst.rect.x0 || x >= dst.rect.x1 {
+                continue;
+            }
+            let li = (y - r.y0) * r.w() + (x - r.x0);
+            let s = &layer.data[li * 4..li * 4 + 4];
+            if s[3] == 0 {
+                continue;
+            }
+            let mut f = layer.opacity * mods.at(x, y);
             if let Some(clip) = &layer.clip {
-                f *= clip[i];
+                f *= clip[li] as f32 / 255.0;
             }
             if f <= 0.0 {
                 continue;
             }
-            let o = i * 4;
-            let s = &layer.data[o..o + 4];
-            let sa = s[3] * f;
-            if sa <= 0.0 {
-                continue;
-            }
+            let sa = s[3] as f32 / U16_SCALE * f;
             let inv = 1.0 - sa;
-            let d = &mut self.data[o..o + 4];
-            d[0] = s[0] * f + d[0] * inv;
-            d[1] = s[1] * f + d[1] * inv;
-            d[2] = s[2] * f + d[2] * inv;
-            d[3] = sa + d[3] * inv;
-        }
-    }
-}
-
-/// Builds a full-size clip mask (union of all clip shapes, intersected with
-/// a nested clip if any).
-fn clip_mask(clip: &ClipPath, w: usize, h: usize, tol: f32, depth: usize) -> Vec<f32> {
-    let mut m = vec![0f32; w * h];
-    for shape in &clip.shapes {
-        let polys: Vec<Vec<Point>> = shape
-            .path
-            .transform(&shape.transform)
-            .flatten(tol)
-            .into_iter()
-            .map(|p| p.points)
-            .collect();
-        if let Some(mask) = coverage(&polys, shape.rule, w, h) {
-            for my in 0..mask.h {
-                for mx in 0..mask.w {
-                    let c = mask.data[my * mask.w + mx];
-                    if c > 0.0 {
-                        let i = (mask.y + my) * w + mask.x + mx;
-                        m[i] = m[i] + c - m[i] * c;
-                    }
-                }
+            let o = ((y - dst.rect.y0) * dst.rect.w() + (x - dst.rect.x0)) * 4;
+            let d = &mut dst.data[o..o + 4];
+            for k in 0..3 {
+                d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
             }
+            d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
         }
     }
-    if let Some(nested) = &clip.clip {
-        if depth < 32 {
-            let n = clip_mask(nested, w, h, tol, depth + 1);
-            for (a, b) in m.iter_mut().zip(n) {
-                *a *= b;
-            }
-        } else {
-            m.iter_mut().for_each(|v| *v = 0.0);
-        }
-    }
-    m
 }
 
 fn premul(c: Color) -> [f32; 4] {
@@ -493,7 +1037,7 @@ enum Shader {
         p0: Point,
         d: Point,
         inv_len2: f32,
-        lut: Vec<[f32; 4]>,
+        lut: Arc<[[f32; 4]]>,
         spread: SpreadMethod,
     },
     Radial {
@@ -502,41 +1046,44 @@ enum Shader {
         r: f32,
         f: Point,
         fr: f32,
-        lut: Vec<[f32; 4]>,
+        lut: Arc<[[f32; 4]]>,
         spread: SpreadMethod,
     },
 }
 
+/// Builds the gradient lookup table in a single merge walk over the stops
+/// (O(stops + LUT_SIZE)), interpolating premultiplied colors.
 fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
-    let mut lut = Vec::with_capacity(LUT_SIZE);
-    for i in 0..LUT_SIZE {
+    let Some((first, last)) = stops.first().zip(stops.last()) else {
+        return vec![[0.0; 4]; LUT_SIZE];
+    };
+    let mut j = 0usize;
+    Vec::from_fn(LUT_SIZE, |i| {
         let t = i as f32 / (LUT_SIZE - 1) as f32;
-        let color = if t <= stops[0].offset {
-            premul(stops[0].color)
-        } else if t >= stops[stops.len() - 1].offset {
-            premul(stops[stops.len() - 1].color)
+        if t <= first.offset {
+            return premul(first.color);
+        }
+        if t >= last.offset {
+            return premul(last.color);
+        }
+        while j + 2 < stops.len() && stops[j + 1].offset < t {
+            j += 1;
+        }
+        let (s0, s1) = (stops[j], stops[(j + 1).min(stops.len() - 1)]);
+        let span = s1.offset - s0.offset;
+        let k = if span > 1e-6 {
+            ((t - s0.offset) / span).clamp(0.0, 1.0)
         } else {
-            let mut c = premul(stops[stops.len() - 1].color);
-            for w in stops.windows(2) {
-                if t >= w[0].offset && t <= w[1].offset {
-                    let span = w[1].offset - w[0].offset;
-                    let k = if span > 1e-6 { (t - w[0].offset) / span } else { 1.0 };
-                    let a = premul(w[0].color);
-                    let b = premul(w[1].color);
-                    c = [
-                        a[0] + (b[0] - a[0]) * k,
-                        a[1] + (b[1] - a[1]) * k,
-                        a[2] + (b[2] - a[2]) * k,
-                        a[3] + (b[3] - a[3]) * k,
-                    ];
-                    break;
-                }
-            }
-            c
+            1.0
         };
-        lut.push(color);
-    }
-    lut
+        let (a, b) = (premul(s0.color), premul(s1.color));
+        [
+            a[0] + (b[0] - a[0]) * k,
+            a[1] + (b[1] - a[1]) * k,
+            a[2] + (b[2] - a[2]) * k,
+            a[3] + (b[3] - a[3]) * k,
+        ]
+    })
 }
 
 fn apply_spread(t: f32, spread: SpreadMethod) -> f32 {
@@ -545,11 +1092,7 @@ fn apply_spread(t: f32, spread: SpreadMethod) -> f32 {
         SpreadMethod::Repeat => t - t.floor(),
         SpreadMethod::Reflect => {
             let m = t.rem_euclid(2.0);
-            if m > 1.0 {
-                2.0 - m
-            } else {
-                m
-            }
+            if m > 1.0 { 2.0 - m } else { m }
         }
     }
 }
@@ -561,14 +1104,14 @@ fn lut_lookup(lut: &[[f32; 4]], t: f32) -> [f32; 4] {
 }
 
 impl Shader {
-    fn new(paint: &Paint, object: &Transform) -> Option<Shader> {
+    fn new(paint: &Paint, object: &Transform, cache: &mut LutCache) -> Option<Shader> {
         match paint {
             Paint::Solid(c) => Some(Shader::Solid(premul(*c))),
             Paint::LinearGradient(g) => {
                 if g.stops.is_empty() {
                     return None;
                 }
-                let last = premul(g.stops[g.stops.len() - 1].color);
+                let last = scale4(premul(g.stops[g.stops.len() - 1].color), g.opacity);
                 let p0 = Point::new(g.x1, g.y1);
                 let d = Point::new(g.x2 - g.x1, g.y2 - g.y1);
                 let len2 = d.dot(d);
@@ -581,7 +1124,7 @@ impl Shader {
                     p0,
                     d,
                     inv_len2: 1.0 / len2,
-                    lut: build_lut(&g.stops),
+                    lut: cache.get(&g.stops, g.opacity),
                     spread: g.spread,
                 })
             }
@@ -589,7 +1132,7 @@ impl Shader {
                 if g.stops.is_empty() {
                     return None;
                 }
-                let last = premul(g.stops[g.stops.len() - 1].color);
+                let last = scale4(premul(g.stops[g.stops.len() - 1].color), g.opacity);
                 if g.stops.len() == 1 || g.r <= 1e-9 {
                     return Some(Shader::Solid(last));
                 }
@@ -609,7 +1152,7 @@ impl Shader {
                     r: g.r,
                     f,
                     fr,
-                    lut: build_lut(&g.stops),
+                    lut: cache.get(&g.stops, g.opacity),
                     spread: g.spread,
                 })
             }
@@ -664,11 +1207,7 @@ impl Shader {
                     let t1 = (b + sq) / a;
                     let t2 = (b - sq) / a;
                     let t = t1.max(t2);
-                    if fr + t * dr >= 0.0 {
-                        t
-                    } else {
-                        t1.min(t2)
-                    }
+                    if fr + t * dr >= 0.0 { t } else { t1.min(t2) }
                 };
                 lut_lookup(lut, apply_spread(t, *spread))
             }
@@ -755,36 +1294,76 @@ mod tests {
         ]
     }
 
+    /// Rasterizes polygons into a dense coverage grid for inspection.
+    fn coverage(polys: &[Vec<Point>], rule: FillRule, w: usize, h: usize) -> Vec<f32> {
+        let mut r = Renderer {
+            tol: 0.1,
+            limits: RenderLimits::default(),
+            cancel: None,
+            stack: Vec::new(),
+            live_bytes: 0,
+            real_layers: 0,
+            edges: Vec::new(),
+            crossings: Vec::new(),
+            luts: LutCache::default(),
+        };
+        let rect = IRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        let mut out = vec![0f32; w * h];
+        if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
+            let edges = r.edges.clone();
+            scan(&edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
+                out[y * w + x0..y * w + x0 + row.len()].copy_from_slice(row);
+            })
+            .unwrap();
+        }
+        out
+    }
+
     #[test]
     fn exact_pixel_coverage() {
-        let m = coverage(&[square(1.0, 1.0, 3.0, 3.0)], FillRule::NonZero, 4, 4).unwrap();
-        let at = |x: usize, y: usize| m.data[(y - m.y) * m.w + (x - m.x)];
-        assert!((at(1, 1) - 1.0).abs() < 1e-5);
-        assert!((at(2, 2) - 1.0).abs() < 1e-5);
-        assert!(at(3, 1).abs() < 1e-5);
+        let m = coverage(&[square(1.0, 1.0, 3.0, 3.0)], FillRule::NonZero, 4, 4);
+        assert!((m[4 + 1] - 1.0).abs() < 1e-5);
+        assert!((m[2 * 4 + 2] - 1.0).abs() < 1e-5);
+        assert!(m[4 + 3].abs() < 1e-5);
     }
 
     #[test]
     fn half_pixel_coverage() {
-        let m = coverage(&[square(0.5, 0.0, 2.0, 1.0)], FillRule::NonZero, 4, 1).unwrap();
-        let at = |x: usize| m.data[x - m.x];
-        assert!((at(0) - 0.5).abs() < 1e-5);
-        assert!((at(1) - 1.0).abs() < 1e-5);
+        let m = coverage(&[square(0.5, 0.0, 2.0, 1.0)], FillRule::NonZero, 4, 1);
+        assert!((m[0] - 0.5).abs() < 1e-5);
+        assert!((m[1] - 1.0).abs() < 1e-5);
     }
 
     #[test]
     fn evenodd_hole() {
         let polys = [square(0.0, 0.0, 6.0, 6.0), square(2.0, 2.0, 4.0, 4.0)];
-        let nz = coverage(&polys, FillRule::NonZero, 6, 6).unwrap();
-        let eo = coverage(&polys, FillRule::EvenOdd, 6, 6).unwrap();
-        assert!((nz.data[3 * 6 + 3] - 1.0).abs() < 1e-5);
-        assert!(eo.data[3 * 6 + 3].abs() < 1e-5);
+        let nz = coverage(&polys, FillRule::NonZero, 6, 6);
+        let eo = coverage(&polys, FillRule::EvenOdd, 6, 6);
+        assert!((nz[3 * 6 + 3] - 1.0).abs() < 1e-5);
+        assert!(eo[3 * 6 + 3].abs() < 1e-5);
     }
 
     #[test]
-    fn offscreen_is_none() {
-        assert!(coverage(&[square(-10.0, -10.0, -5.0, -5.0)], FillRule::NonZero, 4, 4).is_none());
-        // Non-finite input must never panic.
+    fn edges_left_of_rect_keep_winding() {
+        // A shape extending far to the left: its left edge is collapsed
+        // onto the rect border but interior pixels stay fully covered.
+        let m = coverage(&[square(-1e6, 0.0, 2.0, 2.0)], FillRule::NonZero, 4, 2);
+        assert!((m[0] - 1.0).abs() < 1e-5 && (m[1] - 1.0).abs() < 1e-5);
+        assert!(m[2].abs() < 1e-5);
+    }
+
+    #[test]
+    fn offscreen_and_non_finite_input() {
+        assert!(
+            coverage(&[square(-10.0, -10.0, -5.0, -5.0)], FillRule::NonZero, 4, 4)
+                .iter()
+                .all(|v| *v == 0.0)
+        );
         let _ = coverage(&[square(f32::NAN, 0.0, f32::INFINITY, 1.0)], FillRule::NonZero, 4, 4);
     }
 

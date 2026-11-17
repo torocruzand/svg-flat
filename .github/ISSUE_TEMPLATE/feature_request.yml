@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest support for an SVG feature or an API improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: feature
+    attributes:
+      label: Feature
+      description: Which SVG feature or API change? Link the relevant spec section if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example SVG
+      render: xml
+  - type: textarea
+    id: security
+    attributes:
+      label: Resource considerations
+      description: Could hostile input abuse this feature (loops, recursion, allocation)? How should it be bounded?

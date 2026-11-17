@@ -8,12 +8,15 @@
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
-use crate::raster::{render_scene, Pixmap};
+use crate::raster::{Pixmap, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
-use crate::style::{parse_color, parse_url, Color, FillRule, Length, SpecPaint};
-use crate::transform::{view_box_transform, AspectRatio, Transform, ViewBox};
+use crate::style::{Color, FillRule, Length, SpecPaint, parse_color, parse_url};
+use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
 use crate::{RenderOptions, SvgDocument};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A resolved, renderer-agnostic draw list.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -59,8 +62,8 @@ pub enum SceneCommand {
 /// Fills `path` (in user space) transformed by `transform` (user → pixels).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FillCommand {
-    /// Geometry in user space.
-    pub path: Path,
+    /// Geometry in user space (shared: `<use>` instances reference the same path).
+    pub path: Arc<Path>,
     /// User space → device pixels.
     pub transform: Transform,
     /// Paint (gradients are in user space, see their own `transform`).
@@ -72,8 +75,8 @@ pub struct FillCommand {
 /// Strokes `path` (in user space); stroke geometry is in user units.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrokeCommand {
-    /// Geometry in user space.
-    pub path: Path,
+    /// Geometry in user space (shared: `<use>` instances reference the same path).
+    pub path: Arc<Path>,
     /// User space → device pixels.
     pub transform: Transform,
     /// Paint.
@@ -104,7 +107,7 @@ pub struct ClipPath {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipShape {
     /// Geometry in its own user space.
-    pub path: Path,
+    pub path: Arc<Path>,
     /// User space → device pixels.
     pub transform: Transform,
     /// `clip-rule`.
@@ -156,12 +159,15 @@ pub struct LinearGradient {
     pub x2: f32,
     /// End y.
     pub y2: f32,
-    /// Color stops (at least one).
-    pub stops: Vec<GradientStop>,
+    /// Color stops (at least one, at most [`MAX_GRADIENT_STOPS`]), shared
+    /// between commands that use the same gradient.
+    pub stops: Arc<[GradientStop]>,
     /// Spread method.
     pub spread: SpreadMethod,
     /// Gradient space → user space.
     pub transform: Transform,
+    /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
+    pub opacity: f32,
 }
 
 /// A (two-point conical) radial gradient; see [`LinearGradient`] for the
@@ -180,13 +186,23 @@ pub struct RadialGradient {
     pub fy: f32,
     /// Focal circle radius.
     pub fr: f32,
-    /// Color stops (at least one).
-    pub stops: Vec<GradientStop>,
+    /// Color stops (at least one, at most [`MAX_GRADIENT_STOPS`]), shared
+    /// between commands that use the same gradient.
+    pub stops: Arc<[GradientStop]>,
     /// Spread method.
     pub spread: SpreadMethod,
     /// Gradient space → user space.
     pub transform: Transform,
+    /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
+    pub opacity: f32,
 }
+
+/// Maximum number of distinct resolved gradients kept in the builder cache.
+const MAX_CACHED_GRADIENTS: usize = 4096;
+
+/// Gradient stops beyond this count are ignored (a 256-entry color ramp
+/// cannot show more detail, and it bounds per-paint work).
+pub const MAX_GRADIENT_STOPS: usize = 1024;
 
 /// A request to outline a run of text, passed to a [`GlyphOutliner`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -255,12 +271,13 @@ struct Style {
     cap: LineCap,
     join: LineJoin,
     miter_limit: f32,
-    dash: Vec<f32>,
+    /// Normalized dash pattern (even length, positive sum) or empty.
+    dash: Arc<[f32]>,
     dash_offset: f32,
     visible: bool,
     color: Color,
     clip_rule: FillRule,
-    font_family: String,
+    font_family: Arc<str>,
     font_size: f32,
     font_weight: u16,
     italic: bool,
@@ -279,12 +296,12 @@ impl Style {
             cap: LineCap::Butt,
             join: LineJoin::Miter,
             miter_limit: 4.0,
-            dash: Vec::new(),
+            dash: Arc::from([]),
             dash_offset: 0.0,
             visible: true,
             color,
             clip_rule: FillRule::NonZero,
-            font_family: "sans-serif".to_string(),
+            font_family: Arc::from("sans-serif"),
             font_size: 16.0,
             font_weight: 400,
             italic: false,
@@ -331,14 +348,23 @@ fn is_renderable(name: &str) -> bool {
     SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text")
 }
 
+/// A shared, resolved list of gradient stops.
+type StopList = Arc<[GradientStop]>;
+
 struct Builder<'d, 'o> {
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
     commands: Vec<SceneCommand>,
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
-    budget: usize,
+    /// Remaining element visits (rendering, bounding boxes, clips).
+    budget: Cell<usize>,
     max_depth: usize,
+    /// Parsed geometry of `path` / `polyline` / `polygon` elements, shared
+    /// across `<use>` instances.
+    path_cache: RefCell<HashMap<NodeId, Option<Arc<Path>>>>,
+    /// Resolved gradient stops keyed by (stop owner, current color).
+    stop_cache: RefCell<HashMap<(NodeId, Color), Option<StopList>>>,
 }
 
 pub(crate) fn build_scene(
@@ -354,8 +380,10 @@ pub(crate) fn build_scene(
         commands: Vec::new(),
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
-        budget: doc.max_expanded().saturating_mul(2),
+        budget: Cell::new(doc.max_expanded()),
         max_depth: doc.max_depth() + 8,
+        path_cache: RefCell::new(HashMap::new()),
+        stop_cache: RefCell::new(HashMap::new()),
     };
     if width > 0 && height > 0 {
         b.render_root(width as f32, height as f32, current_color);
@@ -388,15 +416,25 @@ impl Builder<'_, '_> {
         let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
         let t = base * self.transform_attr(root);
         let style = self.cascade(&Style::initial(color), root, vp);
-        let pushed = match self.begin_effects(root, &t, vp, false) {
-            Some(p) => p,
-            None => return,
+        let Some(pushed) = self.begin_effects(root, &t, vp, false) else {
+            return;
         };
         for child in doc.element_children(root) {
             self.render_node(child, &style, t, vp, 1);
         }
         if pushed {
             self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    /// Consumes one unit of the element-visit budget; `false` when exhausted.
+    fn spend(&self) -> bool {
+        match self.budget.get().checked_sub(1) {
+            Some(b) => {
+                self.budget.set(b);
+                true
+            }
+            None => false,
         }
     }
 
@@ -485,21 +523,21 @@ impl Builder<'_, '_> {
             Some("bevel") => s.join = LineJoin::Bevel,
             _ => {}
         }
-        if let Some(m) = p("stroke-miterlimit").and_then(parse_single_number) {
-            if m >= 1.0 {
-                s.miter_limit = m;
-            }
+        if let Some(m) = p("stroke-miterlimit").and_then(parse_single_number)
+            && m >= 1.0
+        {
+            s.miter_limit = m;
         }
         if let Some(v) = p("stroke-dasharray") {
             if v == "none" {
-                s.dash.clear();
+                s.dash = Arc::from([]);
             } else if let Some(list) = crate::style::parse_length_list(v) {
                 let resolved: Vec<f32> = list.iter().map(|l| l.resolve(s.font_size, vp.diag())).collect();
-                if resolved.iter().all(|d| *d >= 0.0 && d.is_finite()) {
-                    s.dash = resolved;
+                s.dash = if resolved.iter().all(|d| *d >= 0.0 && d.is_finite()) {
+                    normalized_dash(&resolved)
                 } else {
-                    s.dash.clear();
-                }
+                    Arc::from([])
+                };
             }
         }
         if let Some(l) = p("stroke-dashoffset").and_then(Length::parse) {
@@ -517,7 +555,7 @@ impl Builder<'_, '_> {
             s.clip_rule = v;
         }
         if let Some(v) = p("font-family") {
-            s.font_family = v.to_string();
+            s.font_family = Arc::from(v);
         }
         match p("font-weight") {
             Some("normal") => s.font_weight = 400,
@@ -525,10 +563,10 @@ impl Builder<'_, '_> {
             Some("bolder") => s.font_weight = (parent.font_weight + 300).min(900),
             Some("lighter") => s.font_weight = parent.font_weight.saturating_sub(300).max(100),
             Some(v) => {
-                if let Some(n) = parse_single_number(v) {
-                    if (1.0..=1000.0).contains(&n) {
-                        s.font_weight = n as u16;
-                    }
+                if let Some(n) = parse_single_number(v)
+                    && (1.0..=1000.0).contains(&n)
+                {
+                    s.font_weight = n as u16;
                 }
             }
             None => {}
@@ -548,10 +586,9 @@ impl Builder<'_, '_> {
     }
 
     fn render_node(&mut self, id: NodeId, parent: &Style, t: Transform, vp: Viewport, depth: usize) {
-        if depth > self.max_depth || self.budget == 0 {
+        if depth > self.max_depth || !self.spend() {
             return;
         }
-        self.budget -= 1;
         let doc = self.doc;
         let name = doc.name(id);
         if !is_renderable(name) || doc.prop(id, "display") == Some("none") {
@@ -566,9 +603,8 @@ impl Builder<'_, '_> {
         let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         // A shape with a single paint can fold its opacity into the paint.
         let fold = is_shape && !(has_fill && has_stroke);
-        let pushed = match self.begin_effects(id, &local, vp, fold) {
-            Some(p) => p,
-            None => return,
+        let Some(pushed) = self.begin_effects(id, &local, vp, fold) else {
+            return;
         };
         let paint_opacity = if fold { opacity } else { 1.0 };
 
@@ -622,7 +658,7 @@ impl Builder<'_, '_> {
                 opacity: 1.0,
                 clip: Some(ClipPath {
                     shapes: vec![ClipShape {
-                        path: Path::rect(rect.x0, rect.y0, w, h, 0.0, 0.0),
+                        path: Arc::new(Path::rect(rect.x0, rect.y0, w, h, 0.0, 0.0)),
                         transform: t,
                         rule: FillRule::NonZero,
                     }],
@@ -652,9 +688,8 @@ impl Builder<'_, '_> {
 
     fn render_use(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, depth: usize) {
         let doc = self.doc;
-        let target = match doc.href(id).and_then(|h| doc.resolve_fragment(h)) {
-            Some(t) => t,
-            None => return,
+        let Some(target) = doc.href(id).and_then(|h| doc.resolve_fragment(h)) else {
+            return;
         };
         if self.use_stack.contains(&target) || self.use_stack.len() > self.max_depth {
             return; // cycles are rejected at parse time; this is defence in depth
@@ -684,7 +719,20 @@ impl Builder<'_, '_> {
         self.use_stack.pop();
     }
 
-    fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {
+    fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Arc<Path>> {
+        // Viewport-independent geometry is parsed once per element.
+        let cacheable = matches!(self.doc.name(id), "path" | "polyline" | "polygon");
+        if cacheable && let Some(hit) = self.path_cache.borrow().get(&id) {
+            return hit.clone();
+        }
+        let result = self.build_shape_path(id, vp, fs).map(Arc::new);
+        if cacheable {
+            self.path_cache.borrow_mut().insert(id, result.clone());
+        }
+        result
+    }
+
+    fn build_shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {
         let doc = self.doc;
         let len = |name: &str, r: f32| self.length_attr(id, name, fs, r);
         let path = match doc.name(id) {
@@ -743,7 +791,7 @@ impl Builder<'_, '_> {
                     return None;
                 }
                 let mut p = Path::new();
-                for (i, pair) in nums.chunks_exact(2).enumerate() {
+                for (i, pair) in nums.as_chunks::<2>().0.iter().enumerate() {
                     let pt = Point::new(pair[0], pair[1]);
                     if i == 0 {
                         p.move_to(pt);
@@ -758,46 +806,42 @@ impl Builder<'_, '_> {
             }
             _ => return None,
         };
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        if path.is_empty() { None } else { Some(path) }
     }
 
-    fn emit_path(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
+    fn emit_path(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
             return;
         }
         let bbox = path.bounds();
-        if style.fill != SpecPaint::None {
-            if let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp) {
-                self.commands.push(SceneCommand::Fill(FillCommand {
-                    path: path.clone(),
-                    transform: t,
-                    paint,
-                    rule: style.fill_rule,
-                }));
-            }
+        if style.fill != SpecPaint::None
+            && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp)
+        {
+            self.commands.push(SceneCommand::Fill(FillCommand {
+                path: Arc::clone(path),
+                transform: t,
+                paint,
+                rule: style.fill_rule,
+            }));
         }
-        if style.stroke != SpecPaint::None && style.stroke_width > 0.0 {
-            if let Some(paint) =
+        if style.stroke != SpecPaint::None
+            && style.stroke_width > 0.0
+            && let Some(paint) =
                 self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
-            {
-                self.commands.push(SceneCommand::Stroke(StrokeCommand {
-                    path: path.clone(),
-                    transform: t,
-                    paint,
-                    style: StrokeStyle {
-                        width: style.stroke_width,
-                        cap: style.cap,
-                        join: style.join,
-                        miter_limit: style.miter_limit,
-                        dash_array: normalized_dash(&style.dash),
-                        dash_offset: style.dash_offset,
-                    },
-                }));
-            }
+        {
+            self.commands.push(SceneCommand::Stroke(StrokeCommand {
+                path: Arc::clone(path),
+                transform: t,
+                paint,
+                style: StrokeStyle {
+                    width: style.stroke_width,
+                    cap: style.cap,
+                    join: style.join,
+                    miter_limit: style.miter_limit,
+                    dash_array: Arc::clone(&style.dash),
+                    dash_offset: style.dash_offset,
+                },
+            }));
         }
     }
 
@@ -814,10 +858,10 @@ impl Builder<'_, '_> {
             SpecPaint::Color(c) => Some(Paint::Solid(c.with_opacity(opacity))),
             SpecPaint::CurrentColor => Some(Paint::Solid(style.color.with_opacity(opacity))),
             SpecPaint::Url(target, fallback) => {
-                if let Some(id) = self.doc.resolve_fragment(target) {
-                    if matches!(self.doc.name(id), "linearGradient" | "radialGradient") {
-                        return self.gradient(id, opacity, style, bbox, vp);
-                    }
+                if let Some(id) = self.doc.resolve_fragment(target)
+                    && matches!(self.doc.name(id), "linearGradient" | "radialGradient")
+                {
+                    return self.gradient(id, opacity, style, bbox, vp);
                 }
                 match fallback.as_deref() {
                     Some(SpecPaint::Url(..)) | None => None,
@@ -854,29 +898,31 @@ impl Builder<'_, '_> {
             .iter()
             .copied()
             .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
-        let mut stops = Vec::new();
-        let mut prev = 0.0f32;
-        for s in doc.element_children(stops_owner).filter(|&c| doc.name(c) == "stop") {
-            let offset = doc.attr(s, "offset").and_then(parse_opacity).unwrap_or(0.0).max(prev);
-            prev = offset;
-            let stop_color = doc.prop(s, "stop-color").map(str::trim);
-            let base = match stop_color {
-                Some(v) if v.eq_ignore_ascii_case("currentcolor") => {
-                    doc.prop(s, "color").and_then(parse_color).unwrap_or(style.color)
+        let key = (stops_owner, style.color);
+        let cached = self.stop_cache.borrow().get(&key).cloned();
+        let stops = match cached {
+            Some(hit) => hit,
+            None => {
+                let built = self.build_stops(stops_owner, style);
+                // Charge the work and bound the cache: varying `color` per
+                // element must not grow memory or time without limit.
+                for _ in 0..built.as_ref().map_or(0, |s| s.len() / 16) {
+                    if !self.spend() {
+                        return None;
+                    }
                 }
-                Some(v) => parse_color(v).unwrap_or(Color::BLACK),
-                None => Color::BLACK,
-            };
-            let so = doc.prop(s, "stop-opacity").and_then(parse_opacity).unwrap_or(1.0);
-            let a = base.a as f32 / 255.0 * so * opacity;
-            stops.push(GradientStop {
-                offset,
-                color: set_alpha(base, a),
-            });
-        }
-        if stops.is_empty() {
-            return None;
-        }
+                let mut cache = self.stop_cache.borrow_mut();
+                if cache.len() < MAX_CACHED_GRADIENTS {
+                    cache.insert(key, built.clone());
+                }
+                built
+            }
+        }?;
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
         let bbox_units = attr("gradientUnits").map(str::trim) != Some("userSpaceOnUse");
         let gt = attr("gradientTransform").and_then(Transform::parse).unwrap_or_default();
@@ -913,6 +959,7 @@ impl Builder<'_, '_> {
                 stops,
                 spread,
                 transform,
+                opacity,
             }))
         } else {
             let cx = coord("cx", pct(50.0), vp.w);
@@ -942,13 +989,43 @@ impl Builder<'_, '_> {
                 stops,
                 spread,
                 transform,
+                opacity,
             }))
         }
     }
 
+    /// Resolves up to [`MAX_GRADIENT_STOPS`] stops of a gradient element.
+    fn build_stops(&self, owner: NodeId, style: &Style) -> Option<Arc<[GradientStop]>> {
+        let doc = self.doc;
+        let mut stops = Vec::new();
+        let mut prev = 0.0f32;
+        for s in doc
+            .element_children(owner)
+            .filter(|&c| doc.name(c) == "stop")
+            .take(MAX_GRADIENT_STOPS)
+        {
+            let offset = doc.attr(s, "offset").and_then(parse_opacity).unwrap_or(0.0).max(prev);
+            prev = offset;
+            let base = match doc.prop(s, "stop-color").map(str::trim) {
+                Some(v) if v.eq_ignore_ascii_case("currentcolor") => {
+                    doc.prop(s, "color").and_then(parse_color).unwrap_or(style.color)
+                }
+                Some(v) => parse_color(v).unwrap_or(Color::BLACK),
+                None => Color::BLACK,
+            };
+            let so = doc.prop(s, "stop-opacity").and_then(parse_opacity).unwrap_or(1.0);
+            let a = base.a as f32 / 255.0 * so;
+            stops.push(GradientStop {
+                offset,
+                color: set_alpha(base, a),
+            });
+        }
+        (!stops.is_empty()).then(|| Arc::from(stops))
+    }
+
     /// Geometric bounding box of an element in its own user space.
     fn node_bbox(&self, id: NodeId, vp: Viewport, depth: usize) -> Option<Rect> {
-        if depth > self.max_depth {
+        if depth > self.max_depth || !self.spend() {
             return None;
         }
         let doc = self.doc;
@@ -1031,9 +1108,8 @@ impl Builder<'_, '_> {
                 let ct = base * self.transform_attr(child);
                 match doc.name(child) {
                     "use" => {
-                        let target = match doc.href(child).and_then(|h| doc.resolve_fragment(h)) {
-                            Some(t) => t,
-                            None => continue,
+                        let Some(target) = doc.href(child).and_then(|h| doc.resolve_fragment(h)) else {
+                            continue;
                         };
                         if !SHAPES.contains(&doc.name(target)) && doc.name(target) != "text" {
                             continue;
@@ -1071,7 +1147,7 @@ impl Builder<'_, '_> {
         } else if name == "text" {
             for (path, _) in self.text_paths(id, style, vp) {
                 out.push(ClipShape {
-                    path,
+                    path: Arc::new(path),
                     transform: t,
                     rule: FillRule::NonZero,
                 });
@@ -1082,9 +1158,8 @@ impl Builder<'_, '_> {
     /// Collects positioned text outlines (path in the text element's user
     /// space, plus the style of the run).
     fn text_paths(&self, id: NodeId, style: &Style, vp: Viewport) -> Vec<(Path, Style)> {
-        let outliner = match self.outliner {
-            Some(o) => o,
-            None => return Vec::new(),
+        let Some(outliner) = self.outliner else {
+            return Vec::new();
         };
         let mut runs: Vec<TextRun> = Vec::new();
         self.collect_runs(id, style, vp, &mut runs, 0);
@@ -1185,7 +1260,7 @@ impl Builder<'_, '_> {
 
     fn render_text(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         for (path, st) in self.text_paths(id, style, vp) {
-            self.emit_path(&path, &st, t, vp, paint_opacity);
+            self.emit_path(&Arc::new(path), &st, t, vp, paint_opacity);
         }
     }
 }
@@ -1224,15 +1299,22 @@ fn collapse_whitespace(runs: &mut [TextRun]) {
 }
 
 /// Repeats odd-length dash arrays and drops all-zero arrays.
-fn normalized_dash(d: &[f32]) -> Vec<f32> {
-    if d.is_empty() || d.iter().sum::<f32>() <= 0.0 {
-        return Vec::new();
+/// Maximum `stroke-dasharray` entries; longer lists are treated as invalid.
+const MAX_DASH_ENTRIES: usize = 1024;
+
+/// Repeats odd-length dash arrays and drops all-zero arrays.
+fn normalized_dash(d: &[f32]) -> Arc<[f32]> {
+    if d.is_empty()
+        || d.len() > MAX_DASH_ENTRIES
+        || d.iter().sum::<f32>().partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+    {
+        return Arc::from([]);
     }
     let mut v = d.to_vec();
     if v.len() % 2 == 1 {
         v.extend_from_slice(d);
     }
-    v
+    v.into()
 }
 
 /// Replaces a color's alpha with a 0..=1 float.

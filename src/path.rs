@@ -1,7 +1,7 @@
 //! Vector paths and the SVG 1.1 / 2.0 path data (`d` attribute) parser.
 
-use crate::geometry::{cubic_extrema, eval_cubic, flatten_cubic, flatten_quad, quad_to_cubic, Point, Polyline, Rect};
-use crate::lexer::{is_ws, Lexer};
+use crate::geometry::{Point, Polyline, Rect, cubic_extrema, eval_cubic, flatten_cubic_culled, quad_to_cubic};
+use crate::lexer::{Lexer, is_ws};
 use crate::transform::Transform;
 use core::fmt;
 
@@ -312,6 +312,13 @@ impl Path {
     /// Flattens the path into polylines whose deviation from the true
     /// curves is at most `tolerance` (in the path's coordinate units).
     pub fn flatten(&self, tolerance: f32) -> Vec<Polyline> {
+        self.flatten_culled(tolerance, None)
+    }
+
+    /// Like [`flatten`](Self::flatten), but curve portions entirely outside
+    /// `cull` are replaced by chords (see
+    /// [`flatten_cubic_culled`]).
+    pub fn flatten_culled(&self, tolerance: f32, cull: Option<Rect>) -> Vec<Polyline> {
         let mut out = Vec::new();
         let mut cur_poly: Vec<Point> = Vec::new();
         let mut cur = Point::default();
@@ -343,14 +350,15 @@ impl Path {
                     if cur_poly.is_empty() {
                         cur_poly.push(cur);
                     }
-                    flatten_quad(cur, c, p, tolerance, &mut cur_poly);
+                    let (c1, c2) = quad_to_cubic(cur, c, p);
+                    flatten_cubic_culled(cur, c1, c2, p, tolerance, cull, &mut cur_poly);
                     cur = p;
                 }
                 PathSegment::CubicTo(c1, c2, p) => {
                     if cur_poly.is_empty() {
                         cur_poly.push(cur);
                     }
-                    flatten_cubic(cur, c1, c2, p, tolerance, &mut cur_poly);
+                    flatten_cubic_culled(cur, c1, c2, p, tolerance, cull, &mut cur_poly);
                     cur = p;
                 }
                 PathSegment::Close => {

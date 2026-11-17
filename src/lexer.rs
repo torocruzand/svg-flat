@@ -155,11 +155,7 @@ pub(crate) fn parse_single_number(s: &str) -> Option<f32> {
     lex.skip_ws();
     let n = lex.number()?;
     lex.skip_ws();
-    if lex.at_end() {
-        Some(n)
-    } else {
-        None
-    }
+    if lex.at_end() { Some(n) } else { None }
 }
 
 #[cfg(test)]

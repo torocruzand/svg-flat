@@ -1,0 +1,110 @@
+# Architecture
+
+```
+bytes ──► encoding::decode ──► xml::parse ──► SvgDocument ──► scene::build_scene ──► VectorScene ──► raster::render_scene ──► Pixmap
+          (gzip, BOM,           (tree,          (ids, CSS        (cascade, <use>,        (fills,           (scanline AA,
+           UTF-16, Latin-1)      limits)         cascade,         gradients, clips,       strokes,          layers, budgets)
+                                                 validation)      text, budget)           layers)
+```
+
+## 1. Input decoding (`encoding.rs`, `inflate.rs`)
+
+`SvgDocument::from_bytes` detects gzip (`1f 8b`) and inflates it with
+an output cap of `max_input_bytes`. CRC-32 and ISIZE are verified, and
+concatenated members and zero padding are accepted. The text encoding then
+comes from the BOM, from a UTF-16 `<?` signature, or from the XML
+declaration. Unknown encodings are an error, never a guess.
+
+## 2. XML (`xml.rs`)
+
+A single forward pass with an explicit element stack and no recursion.
+`max_nodes`, `max_depth` and `max_attributes` are enforced as nodes are
+created. DOCTYPE internal subsets are skipped, and only the five predefined
+entities and numeric references are decoded, so entity expansion attacks
+cannot happen. Whitespace-only text is kept only inside text elements.
+
+## 3. Document (`lib.rs`)
+
+* **Id map**: the first element with a given `id` wins.
+* **CSS cascade** (`compute_props`):
+  * Precedence: presentation attributes < `<style>` rules ordered by
+    (specificity, source order) < inline `style`.
+  * Only known presentation properties are kept, one entry per property;
+    values are `Arc<str>`, so a value cascaded onto many elements is shared,
+    never copied.
+  * Rules are indexed by id, first class and tag; universal rules are folded
+    once.
+  * Matching work is charged against `max_css_work`, including value length.
+* **Validation** (`validate`): builds a reference graph from tree edges plus
+  `<use>` href, gradient href and `clip-path` url edges. An iterative DFS
+  with three-color marking rejects cycles. It also memoizes the expanded
+  weight of every node (1 plus 1 per 16 bytes of `d`/`points`) and the
+  expanded depth, enforcing `max_expanded_nodes` and `max_depth`. External
+  references are rejected here.
+
+## 4. Scene building (`scene.rs`)
+
+A recursive walk; depth is bounded by validation plus a margin. Each element
+visit, bounding-box visit and gradient resolution spends from a shared
+`budget`.
+
+* `Style` holds only cheap-to-clone data (`Arc` for strings and dash
+  arrays), because it is cloned per element.
+* Geometry of `path` / `polyline` / `polygon` elements is parsed once and
+  shared as `Arc<Path>`, including across `<use>` instances.
+* Gradient stops are resolved once per (gradient, current color), capped at
+  `MAX_GRADIENT_STOPS`, shared as `Arc<[GradientStop]>`; element opacity is a
+  separate `opacity` field so stops are never copied per element.
+* Group opacity and `clip-path` become `PushLayer`/`PopLayer`. A shape with
+  a single paint folds its opacity into the paint instead.
+
+The resulting `VectorScene` is the public GPU-facing contract: paths are in
+user space with a full user→device transform, gradients carry their own
+gradient→user transform, and strokes carry their style in user units.
+
+## 5. Rasterization (`raster.rs`)
+
+1. **Layer bounds pass.** One linear pass computes each layer's device
+   bounding box (content ∪, ∩ clip ∩ viewport). Empty layers are skipped
+   entirely; the others allocate only their box.
+2. **Fill.**
+   * The path is transformed to device space.
+   * It is flattened with `flatten_culled`: curve pieces whose control hull
+     misses the target rect become chords, which is exact for coverage.
+   * Edges are built: those above, below or right of the rect are dropped,
+     and those left of it are collapsed onto `x = rect.x0 - 1`, keeping
+     their winding contribution. The edge count is capped by
+     `max_path_edges`.
+   * Coverage is scan-converted with 8 sub-scanlines and analytic horizontal
+     spans, and each row is streamed straight into the layer.
+3. **Stroke.**
+   * Flattened and expanded in user space (correct for non-uniform
+     transforms), culled against the inverse-mapped device rect grown by
+     the stroke's reach.
+   * Expansion runs under a point budget. If the budget is exceeded, the
+     stroke is retried with bevel joins and butt caps, and skipped if it is
+     still too large.
+   * The outline polygons all have positive orientation, so non-zero
+     filling gives their union.
+4. **Layers.**
+   * Pixels are premultiplied 16-bit RGBA; 8-bit would stall deep opacity
+     chains.
+   * A layer that would exceed `max_layer_depth` or `max_layer_bytes`
+     becomes *virtual*: its opacity and clip multiply each child draw
+     instead.
+5. **Gradients.**
+   * A 256-entry LUT, built in one merge walk.
+   * Cached per (stop list, opacity).
+   * Two-point conical radial gradients, with the focal point clamped
+     inside the end circle.
+6. **Cancellation.** The `cancel` flag is checked between commands and
+   every 32 rows.
+
+## Invariants
+
+* No `unsafe`, no dependencies, no I/O.
+* No panics for any input bytes: enforced by lints, fuzzing and the
+  `tests/` suites.
+* All input-driven work is bounded by an option, a constant or a budget
+  (see `AGENTS.md`).
+* `VectorScene` output for valid documents is deterministic.

@@ -1,0 +1,248 @@
+//! Regression tests for denial-of-service vectors found while red-teaming.
+//! Each test reproduces an attack (scaled down where needed) and asserts it
+//! is rejected or completes within generous bounds.
+
+use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use svg4rust::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
+
+/// Generous wall-clock bound: these cases took seconds to minutes (or
+/// exhausted memory) before hardening and take milliseconds after.
+const BOUND: Duration = Duration::from_secs(10);
+
+fn timed<T>(f: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let out = f();
+    assert!(t.elapsed() < BOUND, "took {:?}", t.elapsed());
+    out
+}
+
+#[test]
+fn offscreen_curve_excursions_are_culled() {
+    let mut s = String::from(r#"<svg viewBox="0 0 512 512"><path d="M0 0"#);
+    for i in 0..20_000 {
+        let _ = write!(s, " C {i} -1e7 1e7 {i} {} 5", i % 512);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(256, 256, Color::BLACK));
+}
+
+#[test]
+fn huge_round_joins_are_bounded() {
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 512 512"><polyline fill="none" stroke="red" stroke-width="10000" stroke-linejoin="round" points=""#,
+    );
+    for i in 0..20_000 {
+        let _ = write!(s, "{} {} ", i % 512, if i % 2 == 0 { 0 } else { 512 });
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = timed(|| doc.render_rgba(128, 128, Color::BLACK));
+    assert_eq!(pm.pixel(64, 64).unwrap(), Color::rgb(255, 0, 0));
+}
+
+#[test]
+fn deep_opacity_nesting_uses_bounded_layers() {
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10">"#);
+    s.push_str(&r#"<g opacity="0.99">"#.repeat(250));
+    s.push_str(r#"<rect width="10" height="10" fill="blue"/>"#);
+    s.push_str(&"</g>".repeat(250));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = timed(|| doc.render_rgba(512, 512, Color::BLACK));
+    // 0.99^250 ≈ 0.081 => alpha ≈ 21.
+    let a = pm.pixel(256, 256).unwrap().a;
+    assert!((10..=32).contains(&a), "alpha {a}");
+}
+
+#[test]
+fn layer_memory_budget_degrades_gracefully() {
+    let svg =
+        r#"<svg viewBox="0 0 10 10"><g opacity="0.5"><g opacity="0.5"><rect width="10" height="10"/></g></g></svg>"#;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_layer_bytes: 64 * 64 * 4, // only the base canvas fits
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
+    // Opacity is still applied (0.25), just per draw instead of per group.
+    let a = pm.pixel(32, 32).unwrap().a;
+    assert!((60..=68).contains(&a), "alpha {a}");
+}
+
+#[test]
+fn many_clipped_elements_use_small_layers() {
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><clipPath id="c"><rect width="1" height="1"/></clipPath>"#);
+    for _ in 0..5000 {
+        s.push_str(r##"<rect width="1" height="1" clip-path="url(#c)"/>"##);
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+}
+
+#[test]
+fn attribute_flood_is_rejected() {
+    let mut s = String::from("<svg ");
+    for i in 0..5000 {
+        let _ = write!(s, "a{i}=\"1\" ");
+    }
+    s.push_str("/>");
+    let err = timed(|| SvgDocument::parse(&s)).unwrap_err();
+    assert_eq!(err, SvgError::TooManyAttributes { limit: 1024 });
+}
+
+#[test]
+fn ampersand_flood_is_linear() {
+    let s = format!(
+        "<svg><text>{}</text><desc a=\"{}\"/></svg>",
+        "&".repeat(2_000_000),
+        "&a".repeat(500_000)
+    );
+    timed(|| SvgDocument::parse(&s)).unwrap();
+}
+
+#[test]
+fn universal_css_rules_are_folded() {
+    let mut s = String::from("<svg><style>");
+    for _ in 0..2000 {
+        s.push_str("*{fill:red;stroke:blue;opacity:1}");
+    }
+    s.push_str("</style>");
+    s.push_str(&"<g/>".repeat(50_000));
+    s.push_str("</svg>");
+    timed(|| SvgDocument::parse(&s)).unwrap();
+}
+
+#[test]
+fn css_fan_out_hits_work_budget() {
+    // Each element has many classes and each class has many rules.
+    let mut s = String::from("<svg><style>");
+    for i in 0..200 {
+        let _ = write!(s, ".c{} {{ fill: red }}", i % 20);
+    }
+    s.push_str("</style>");
+    let classes: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    let class_attr = classes.join(" ");
+    for _ in 0..2000 {
+        let _ = write!(s, r#"<rect class="{class_attr}"/>"#);
+    }
+    s.push_str("</svg>");
+    let opts = ParseOptions {
+        max_css_work: 100_000,
+        ..ParseOptions::default()
+    };
+    let err = timed(|| SvgDocument::parse_with_options(&s, &opts)).unwrap_err();
+    assert_eq!(err, SvgError::StyleTooComplex { limit: 100_000 });
+    // With the default budget it parses fine.
+    timed(|| SvgDocument::parse(&s)).unwrap();
+}
+
+#[test]
+fn long_cascaded_values_are_ignored() {
+    let big = "a".repeat(40_000);
+    let s = format!("<svg><style>* {{ font-family: {big} }}</style><g/><g/></svg>");
+    timed(|| SvgDocument::parse(&s)).unwrap();
+    let s = format!(r#"<svg><rect width="1" height="1" fill="{big}"/></svg>"#);
+    SvgDocument::parse(&s).unwrap();
+}
+
+#[test]
+fn heavy_path_reuse_is_weighted() {
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><defs><path id="p" d="M0 0"#);
+    for i in 0..50_000 {
+        let _ = write!(s, " L{} {}", i % 100, (i * 7) % 100);
+    }
+    s.push_str(r#""/></defs>"#);
+    s.push_str(&r##"<use href="#p"/>"##.repeat(1500));
+    s.push_str("</svg>");
+    let err = timed(|| SvgDocument::parse(&s)).unwrap_err();
+    assert!(matches!(err, SvgError::ExpansionLimit { .. }));
+}
+
+#[test]
+fn gradient_stops_are_capped_and_shared() {
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><linearGradient id="g">"#);
+    for i in 0..20_000 {
+        let _ = write!(s, r#"<stop offset="{}" stop-color="red"/>"#, i as f32 / 2e4);
+    }
+    s.push_str("</linearGradient>");
+    for i in 0..2000 {
+        let _ = write!(
+            s,
+            r##"<rect width="1" height="1" fill="url(#g)" fill-opacity="{}"/>"##,
+            i as f32 / 2000.0
+        );
+    }
+    s.push_str("</svg>");
+    let doc = timed(|| SvgDocument::parse(&s)).unwrap();
+    let scene = timed(|| doc.flatten(64, 64, Color::BLACK));
+    let mut first = None;
+    for cmd in &scene.commands {
+        if let SceneCommand::Fill(f) = cmd
+            && let Paint::LinearGradient(g) = &f.paint
+        {
+            assert_eq!(g.stops.len(), svg4rust::scene::MAX_GRADIENT_STOPS);
+            let p = std::sync::Arc::as_ptr(&g.stops);
+            assert_eq!(*first.get_or_insert(p), p, "stops must be shared, not copied");
+        }
+    }
+    timed(|| doc.render_rgba(64, 64, Color::BLACK));
+}
+
+#[test]
+fn long_dash_arrays_are_rejected() {
+    let dashes = vec!["1"; 5000].join(" ");
+    let s = format!(
+        r#"<svg viewBox="0 0 10 10"><line x2="10" y1="5" y2="5" stroke="black" stroke-dasharray="{dashes}"/></svg>"#
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let scene = doc.flatten(10, 10, Color::BLACK);
+    let stroke = scene
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            SceneCommand::Stroke(st) => Some(st),
+            _ => None,
+        })
+        .unwrap();
+    assert!(stroke.style.dash_array.is_empty());
+}
+
+#[test]
+fn rendering_is_cancellable() {
+    let doc = SvgDocument::parse(r#"<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#).unwrap();
+    let cancel = AtomicBool::new(true);
+    let opts = RenderOptions {
+        cancel: Some(&cancel),
+        ..RenderOptions::default()
+    };
+    assert_eq!(
+        doc.render_rgba_with_options(64, 64, Color::BLACK, &opts),
+        Err(SvgError::Cancelled)
+    );
+}
+
+#[test]
+fn fill_edge_budget_skips_monster_paths() {
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><path d="M0 0"#);
+    for i in 0..10_000 {
+        let _ = write!(s, " L{} {}", i % 100, (i * 13) % 100);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_path_edges: 1000,
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(32, 32, Color::BLACK, &opts).unwrap();
+    assert!(pm.data().iter().all(|&b| b == 0), "over-budget fill must be skipped");
+}
