@@ -764,3 +764,90 @@ fn marker_auto_start_reverse_and_closed_path() {
     assert_eq!(px(&pm, 12, 5)[3], 0);
     assert_eq!(px(&pm, 22, 5)[3], 255);
 }
+
+#[test]
+fn paint_order_stroke_first() {
+    // Stroke 4 wide centred on the rect edge: with paint-order=stroke the
+    // fill covers the inner half of the stroke.
+    let mk = |order: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="20" height="20"><rect x="5" y="5" width="10" height="10" fill="red" stroke="blue" stroke-width="4" paint-order="{order}"/></svg>"#
+            ),
+            20,
+            20,
+        )
+    };
+    assert_eq!(px(&mk("normal"), 6, 10), [0, 0, 255, 255]);
+    assert_eq!(px(&mk("stroke"), 6, 10), [255, 0, 0, 255]);
+    assert_eq!(
+        px(&mk("stroke fill"), 4, 10),
+        [0, 0, 255, 255],
+        "outer half still stroked"
+    );
+}
+
+#[test]
+fn non_scaling_stroke_uses_device_pixels() {
+    let mk = |effect: &str| {
+        alpha_sum(&render(
+            &format!(
+                r#"<svg {SVG} viewBox="0 0 10 10"><line x1="0" y1="5" x2="10" y2="5" stroke="black" stroke-width="0.2" vector-effect="{effect}"/></svg>"#
+            ),
+            100,
+            100,
+        ))
+    };
+    // Scaled: 0.2 user units * 10 = 2 px wide; non-scaling: 0.2 px wide.
+    assert!((mk("none") - 200.0).abs() < 1.0);
+    // A 0.2 px line hits one of the 8 sub-scanlines in each of two rows,
+    // so coverage is quantised to 1/8 vertically: 25 rather than 20.
+    let ns = mk("non-scaling-stroke");
+    assert!((15.0..=30.0).contains(&ns), "{ns}");
+}
+
+#[test]
+fn crisp_edges_disable_antialiasing() {
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="4" height="1"><rect x="0.4" width="2.2" height="1" shape-rendering="crispEdges"/></svg>"#
+        ),
+        4,
+        1,
+    );
+    for x in 0..4 {
+        let a = px(&pm, x, 0)[3];
+        assert!(a == 0 || a == 255, "pixel {x} has partial alpha {a}");
+    }
+    assert_eq!(px(&pm, 1, 0)[3], 255);
+}
+
+#[test]
+fn mix_blend_modes() {
+    let mk = |mode: &str, top: &str, bottom: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="{bottom}"/><rect width="1" height="1" fill="{top}" style="mix-blend-mode: {mode}"/></svg>"#
+            ),
+            1,
+            1,
+        );
+        px(&pm, 0, 0)
+    };
+    assert_eq!(mk("multiply", "blue", "yellow"), [0, 0, 0, 255]);
+    assert_eq!(mk("screen", "blue", "yellow"), [255, 255, 255, 255]);
+    assert_eq!(mk("difference", "white", "red"), [0, 255, 255, 255]);
+    assert_eq!(mk("darken", "#808080", "#ff0000"), [128, 0, 0, 255]);
+    assert_eq!(mk("normal", "blue", "yellow"), [0, 0, 255, 255]);
+    // Luminosity of white onto red gives white (clipped).
+    assert_eq!(mk("luminosity", "white", "red"), [255, 255, 255, 255]);
+    // Blending onto transparent behaves like normal.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="blue" style="mix-blend-mode: multiply"/></svg>"#
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255]);
+}

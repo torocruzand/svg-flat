@@ -71,6 +71,8 @@ pub struct FillCommand {
     pub paint: Paint,
     /// Fill rule.
     pub rule: FillRule,
+    /// Anti-aliasing (`false` for `shape-rendering: crispEdges` / `optimizeSpeed`).
+    pub anti_alias: bool,
 }
 
 /// Strokes `path` (in user space); stroke geometry is in user units.
@@ -84,6 +86,8 @@ pub struct StrokeCommand {
     pub paint: Paint,
     /// Stroke parameters in user units.
     pub style: StrokeStyle,
+    /// Anti-aliasing (`false` for `shape-rendering: crispEdges` / `optimizeSpeed`).
+    pub anti_alias: bool,
 }
 
 /// Parameters of an isolated compositing layer.
@@ -95,6 +99,56 @@ pub struct LayerCommand {
     pub clip: Option<ClipPath>,
     /// Optional mask.
     pub mask: Option<Box<Mask>>,
+    /// How the layer is blended onto what is below (`mix-blend-mode`).
+    pub blend: BlendMode,
+}
+
+/// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[expect(missing_docs, reason = "the variant names are the CSS keywords")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Parses a `mix-blend-mode` keyword.
+    pub fn parse(s: &str) -> Option<BlendMode> {
+        Some(match s.trim() {
+            "normal" => BlendMode::Normal,
+            "multiply" => BlendMode::Multiply,
+            "screen" => BlendMode::Screen,
+            "overlay" => BlendMode::Overlay,
+            "darken" => BlendMode::Darken,
+            "lighten" => BlendMode::Lighten,
+            "color-dodge" => BlendMode::ColorDodge,
+            "color-burn" => BlendMode::ColorBurn,
+            "hard-light" => BlendMode::HardLight,
+            "soft-light" => BlendMode::SoftLight,
+            "difference" => BlendMode::Difference,
+            "exclusion" => BlendMode::Exclusion,
+            "hue" => BlendMode::Hue,
+            "saturation" => BlendMode::Saturation,
+            "color" => BlendMode::Color,
+            "luminosity" => BlendMode::Luminosity,
+            _ => return None,
+        })
+    }
 }
 
 /// How a mask's rendered content becomes coverage.
@@ -347,6 +401,33 @@ fn marker_vertices(path: &Path) -> Vec<MarkerVertex> {
     out
 }
 
+/// Parses `paint-order` (`normal`, or a permutation prefix of
+/// `fill`/`stroke`/`markers`; omitted items follow in default order).
+fn parse_paint_order(s: &str) -> Option<[u8; 3]> {
+    if s.trim() == "normal" {
+        return Some([0, 1, 2]);
+    }
+    let mut order: Vec<u8> = Vec::with_capacity(3);
+    for word in s.split_ascii_whitespace() {
+        let v = match word {
+            "fill" => 0,
+            "stroke" => 1,
+            "markers" => 2,
+            _ => return None,
+        };
+        if order.contains(&v) {
+            return None;
+        }
+        order.push(v);
+    }
+    for v in 0..3u8 {
+        if !order.contains(&v) {
+            order.push(v);
+        }
+    }
+    order.try_into().ok()
+}
+
 /// Parses a CSS angle (`45`, `45deg`, `0.5turn`, `1rad`, `50grad`) into degrees.
 fn parse_angle(s: &str) -> Option<f32> {
     let s = s.trim();
@@ -457,6 +538,10 @@ struct Style {
     anchor: Anchor,
     /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
     markers: [Option<Arc<str>>; 3],
+    /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
+    paint_order: [u8; 3],
+    /// `shape-rendering` allows anti-aliasing.
+    anti_alias: bool,
 }
 
 impl Style {
@@ -482,6 +567,8 @@ impl Style {
             italic: false,
             anchor: Anchor::Start,
             markers: [None, None, None],
+            paint_order: [0, 1, 2],
+            anti_alias: true,
         }
     }
 }
@@ -675,12 +762,21 @@ impl Builder<'_, '_> {
             .and_then(|(target, _)| self.doc.resolve_fragment(target))
             .filter(|&m| self.doc.name(m) == "mask")
             .map(|m| Box::new(self.build_mask(m, id, t, vp, depth)));
+        let blend = self
+            .doc
+            .prop(id, "mix-blend-mode")
+            .and_then(BlendMode::parse)
+            .unwrap_or_default();
+        let isolate = self.doc.prop(id, "isolation").map(str::trim) == Some("isolate");
+        // Blending needs the element composited as one group.
+        let fold_opacity = fold_opacity && blend == BlendMode::Normal;
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
-        if clip.is_some() || mask.is_some() || layer_opacity < 1.0 {
+        if clip.is_some() || mask.is_some() || layer_opacity < 1.0 || blend != BlendMode::Normal || isolate {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: layer_opacity,
                 clip,
                 mask,
+                blend,
             }));
             Some(true)
         } else {
@@ -801,6 +897,14 @@ impl Builder<'_, '_> {
                 s.markers[i] = marker_value(v);
             }
         }
+        if let Some(order) = p("paint-order").and_then(parse_paint_order) {
+            s.paint_order = order;
+        }
+        match p("shape-rendering") {
+            Some("crispEdges" | "optimizeSpeed") => s.anti_alias = false,
+            Some("auto" | "geometricPrecision") => s.anti_alias = true,
+            _ => {}
+        }
         s
     }
 
@@ -850,9 +954,15 @@ impl Builder<'_, '_> {
             "text" => self.render_text(id, &style, local, vp, paint_opacity),
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
-                    self.emit_path(&path, &style, local, vp, paint_opacity);
-                    if matches!(name, "path" | "line" | "polyline" | "polygon") && style.visible {
-                        self.render_markers(&path, &style, local, vp, depth);
+                    let markers = matches!(name, "path" | "line" | "polyline" | "polygon");
+                    let non_scaling = doc.prop(id, "vector-effect").map(str::trim) == Some("non-scaling-stroke");
+                    for step in style.paint_order {
+                        match step {
+                            0 => self.emit_fill(&path, &style, local, vp, paint_opacity),
+                            1 => self.emit_stroke(&path, &style, local, vp, paint_opacity, non_scaling),
+                            _ if markers && style.visible => self.render_markers(&path, &style, local, vp, depth),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -888,6 +998,7 @@ impl Builder<'_, '_> {
                     clip: None,
                 }),
                 mask: None,
+                blend: BlendMode::Normal,
             }));
             pushed = true;
         }
@@ -1033,7 +1144,13 @@ impl Builder<'_, '_> {
         if path.is_empty() { None } else { Some(path) }
     }
 
+    /// Emits fill then stroke (text and other non-shape geometry).
     fn emit_path(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
+        self.emit_fill(path, style, t, vp, paint_opacity);
+        self.emit_stroke(path, style, t, vp, paint_opacity, false);
+    }
+
+    fn emit_fill(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
             return;
         }
@@ -1050,8 +1167,27 @@ impl Builder<'_, '_> {
                 transform: t,
                 paint,
                 rule: style.fill_rule,
+                anti_alias: style.anti_alias,
             }));
         }
+    }
+
+    /// Emits the stroke. With `non_scaling` (`vector-effect:
+    /// non-scaling-stroke`) the geometry is pre-transformed to device space
+    /// so stroke width and dashes are in device pixels.
+    fn emit_stroke(
+        &mut self,
+        path: &Arc<Path>,
+        style: &Style,
+        t: Transform,
+        vp: Viewport,
+        paint_opacity: f32,
+        non_scaling: bool,
+    ) {
+        if !style.visible || path.is_empty() {
+            return;
+        }
+        let bbox = path.bounds();
         if style.stroke != SpecPaint::None
             && style.stroke_width > 0.0
             && let Some(paint) =
@@ -1061,9 +1197,38 @@ impl Builder<'_, '_> {
                 return;
             }
             self.draw_budget -= 1;
+            // A non-scaling stroke needs its own device-space copy of the
+            // geometry: charge the copy so `<use>` fan-out stays bounded.
+            if non_scaling {
+                for _ in 0..path.segments().len() / 64 {
+                    if !self.spend() {
+                        return;
+                    }
+                }
+            }
+            let (path, transform, paint) = if non_scaling {
+                let paint = match paint {
+                    Paint::LinearGradient(mut g) => {
+                        g.transform = t * g.transform;
+                        Paint::LinearGradient(g)
+                    }
+                    Paint::RadialGradient(mut g) => {
+                        g.transform = t * g.transform;
+                        Paint::RadialGradient(g)
+                    }
+                    Paint::Pattern(mut p) => {
+                        p.transform = t * p.transform;
+                        Paint::Pattern(p)
+                    }
+                    other => other,
+                };
+                (Arc::new(path.transform(&t)), Transform::IDENTITY, paint)
+            } else {
+                (Arc::clone(path), t, paint)
+            };
             self.commands.push(SceneCommand::Stroke(StrokeCommand {
-                path: Arc::clone(path),
-                transform: t,
+                path,
+                transform,
                 paint,
                 style: StrokeStyle {
                     width: style.stroke_width,
@@ -1073,6 +1238,7 @@ impl Builder<'_, '_> {
                     dash_array: Arc::clone(&style.dash),
                     dash_offset: style.dash_offset,
                 },
+                anti_alias: style.anti_alias,
             }));
         }
     }
@@ -1583,6 +1749,7 @@ impl Builder<'_, '_> {
                     clip: None,
                 }),
                 mask: None,
+                blend: BlendMode::Normal,
             }));
         }
         self.marker_stack.push(marker);

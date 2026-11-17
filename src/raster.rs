@@ -15,8 +15,8 @@ use crate::SvgError;
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
-    ClipPath, ClipShape, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand, SpreadMethod,
-    StrokeCommand, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, LayerCommand, Mask, MaskKind, Paint, SceneCommand,
+    SpreadMethod, StrokeCommand, VectorScene,
 };
 use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
@@ -455,6 +455,7 @@ struct Layer {
     data: Vec<u16>,
     opacity: f32,
     clip: Option<Vec<u8>>,
+    blend: BlendMode,
 }
 
 impl Layer {
@@ -464,6 +465,7 @@ impl Layer {
             data: vec![0; rect.area() * 4],
             opacity: sanitize_opacity(opacity),
             clip,
+            blend: BlendMode::Normal,
         }
     }
 }
@@ -757,7 +759,13 @@ impl Renderer<'_> {
         let Some(shader) = self.shader(&f.paint, &f.transform)? else {
             return Ok(());
         };
-        self.paint_polys(polys.iter().map(|p| p.points.as_slice()), f.rule, rect, &shader)
+        self.paint_polys(
+            polys.iter().map(|p| p.points.as_slice()),
+            f.rule,
+            rect,
+            &shader,
+            f.anti_alias,
+        )
     }
 
     fn stroke(&mut self, s: &StrokeCommand) -> Result<(), SvgError> {
@@ -800,7 +808,13 @@ impl Renderer<'_> {
         let Some(shader) = self.shader(&s.paint, &s.transform)? else {
             return Ok(());
         };
-        self.paint_polys(device.iter().map(Vec::as_slice), FillRule::NonZero, rect, &shader)
+        self.paint_polys(
+            device.iter().map(Vec::as_slice),
+            FillRule::NonZero,
+            rect,
+            &shader,
+            s.anti_alias,
+        )
     }
 
     fn paint_polys<'p>(
@@ -809,6 +823,7 @@ impl Renderer<'_> {
         rule: FillRule,
         rect: IRect,
         shader: &Shader,
+        anti_alias: bool,
     ) -> Result<(), SvgError> {
         if !self.build_edges(polys, rect) {
             return Ok(());
@@ -818,7 +833,7 @@ impl Renderer<'_> {
         let cancel = self.cancel;
         let result = match target_and_modifiers(&mut self.stack) {
             Some((layer, mods)) => scan(&edges, &mut crossings, rule, rect, cancel, |y, x0, row| {
-                blend_row(layer, &mods, shader, y, x0, row);
+                blend_row(layer, &mods, shader, y, x0, row, anti_alias);
             }),
             None => Ok(()),
         };
@@ -888,7 +903,9 @@ impl Renderer<'_> {
             };
             self.live_bytes += bytes + clip_bytes;
             self.real_layers += 1;
-            self.stack.push(Entry::Real(Layer::new(rect, l.opacity, clip)));
+            let mut layer = Layer::new(rect, l.opacity, clip);
+            layer.blend = l.blend;
+            self.stack.push(Entry::Real(layer));
         } else {
             // Over budget: approximate by applying opacity and coverage to
             // each child draw. If even the coverage buffer does not fit, a
@@ -1165,7 +1182,15 @@ fn to_u16(v: f32) -> u16 {
 }
 
 /// Source-over blends a coverage row painted with `shader` into `layer`.
-fn blend_row(layer: &mut Layer, mods: &Modifiers<'_>, shader: &Shader, y: usize, x0: usize, row: &[f32]) {
+fn blend_row(
+    layer: &mut Layer,
+    mods: &Modifiers<'_>,
+    shader: &Shader,
+    y: usize,
+    x0: usize,
+    row: &[f32],
+    anti_alias: bool,
+) {
     let r = layer.rect;
     if y < r.y0 || y >= r.y1 {
         return;
@@ -1173,6 +1198,12 @@ fn blend_row(layer: &mut Layer, mods: &Modifiers<'_>, shader: &Shader, y: usize,
     let line = (y - r.y0) * r.w();
     for (i, &cov) in row.iter().enumerate() {
         let x = x0 + i;
+        // Without anti-aliasing a pixel is in or out by its coverage.
+        let cov = if anti_alias || cov <= 0.0 {
+            cov
+        } else {
+            (cov >= 0.5) as u8 as f32
+        };
         if cov <= 0.0 || x < r.x0 || x >= r.x1 {
             continue;
         }
@@ -1222,12 +1253,131 @@ fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
             let inv = 1.0 - sa;
             let o = ((y - dst.rect.y0) * dst.rect.w() + (x - dst.rect.x0)) * 4;
             let d = &mut dst.data[o..o + 4];
-            for k in 0..3 {
-                d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+            if layer.blend == BlendMode::Normal {
+                for k in 0..3 {
+                    d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+                }
+                d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+            } else {
+                let src = [0, 1, 2].map(|k| s[k] as f32 / U16_SCALE * f);
+                let dstp = [0, 1, 2].map(|k| d[k] as f32 / U16_SCALE);
+                let da = d[3] as f32 / U16_SCALE;
+                let out = blend_pixel(layer.blend, src, sa, dstp, da);
+                for k in 0..3 {
+                    d[k] = to_u16(out[k]);
+                }
+                d[3] = to_u16(sa + da - sa * da);
             }
-            d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
         }
     }
+}
+
+/// Blends premultiplied source `s` (alpha `sa`) onto premultiplied
+/// backdrop `b` (alpha `ba`) with a CSS blend mode; returns premultiplied
+/// color: `cs·as·(1−ab) + cb·ab·(1−as) + as·ab·B(cb, cs)`.
+fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    let un = |c: [f32; 3], a: f32| {
+        if a > 0.0 {
+            c.map(|v| (v / a).clamp(0.0, 1.0))
+        } else {
+            [0.0; 3]
+        }
+    };
+    let (cs, cb) = (un(s, sa), un(b, ba));
+    let mixed = blend_colors(mode, cb, cs);
+    [0, 1, 2].map(|k| s[k] * (1.0 - ba) + b[k] * (1.0 - sa) + sa * ba * mixed[k])
+}
+
+fn blend_colors(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    let sep = |f: fn(f32, f32) -> f32| [f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2])];
+    fn hard_light(b: f32, s: f32) -> f32 {
+        if s <= 0.5 {
+            b * 2.0 * s
+        } else {
+            let s2 = 2.0 * s - 1.0;
+            b + s2 - b * s2
+        }
+    }
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Multiply => sep(|b, s| b * s),
+        BlendMode::Screen => sep(|b, s| b + s - b * s),
+        BlendMode::Overlay => sep(|b, s| hard_light(s, b)),
+        BlendMode::Darken => sep(f32::min),
+        BlendMode::Lighten => sep(f32::max),
+        BlendMode::ColorDodge => sep(|b, s| {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }),
+        BlendMode::ColorBurn => sep(|b, s| {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }),
+        BlendMode::HardLight => sep(hard_light),
+        BlendMode::SoftLight => sep(|b, s| {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }),
+        BlendMode::Difference => sep(|b, s| (b - s).abs()),
+        BlendMode::Exclusion => sep(|b, s| b + s - 2.0 * b * s),
+        BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        BlendMode::Color => set_lum(cs, lum(cb)),
+        BlendMode::Luminosity => set_lum(cb, lum(cs)),
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 && l - n > 1e-9 {
+        out = out.map(|v| l + (v - l) * l / (l - n));
+    }
+    if x > 1.0 && x - l > 1e-9 {
+        out = out.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+    }
+    out
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color(c.map(|v| v + d))
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (mx, mn) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    if mx - mn <= 1e-9 {
+        return [0.0; 3];
+    }
+    c.map(|v| (v - mn) * s / (mx - mn))
 }
 
 fn premul(c: Color) -> [f32; 4] {

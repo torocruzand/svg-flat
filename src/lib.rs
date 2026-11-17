@@ -52,8 +52,9 @@ pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
 pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
-    ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Mask, MaskKind, Paint,
-    PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, LayerCommand, LinearGradient, Mask,
+    MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand, TextOutline, TextRequest,
+    VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};

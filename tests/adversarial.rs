@@ -395,3 +395,18 @@ fn scene_command_budget_caps_amplification() {
         .count();
     assert_eq!(draws, 100);
 }
+
+#[test]
+fn non_scaling_stroke_copies_are_charged() {
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 100 100"><defs><path id="p" vector-effect="non-scaling-stroke" stroke="black" fill="none" d="M0 0"#,
+    );
+    for i in 0..20_000 {
+        let _ = write!(s, " L{} {}", i % 100, (i * 3) % 100);
+    }
+    s.push_str(r#""/></defs>"#);
+    s.push_str(&r##"<use href="#p"/>"##.repeat(150));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.flatten(256, 256, Color::BLACK));
+}

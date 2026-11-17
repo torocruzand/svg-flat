@@ -24,6 +24,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `markerWidth`/`markerHeight`, `viewBox` and overflow clipping. Marker
   cycles are rejected and nesting is capped.
 
+- Painting: `paint-order`, `vector-effect: non-scaling-stroke`,
+  `shape-rendering` (`crispEdges` / `optimizeSpeed` disable anti-aliasing;
+  `FillCommand::anti_alias`, `StrokeCommand::anti_alias`), `mix-blend-mode`
+  with all 16 CSS blend modes (`BlendMode`, `LayerCommand::blend`) and
+  `isolation`.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.
