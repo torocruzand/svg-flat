@@ -31,7 +31,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod encoding;
 pub mod geometry;
+mod inflate;
 mod lexer;
 pub mod path;
 pub mod raster;
@@ -64,8 +66,18 @@ use xml::{NodeId, NodeKind};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SvgError {
-    /// The input is not valid UTF-8.
-    InvalidUtf8,
+    /// The input is not valid in its encoding (UTF-8, UTF-16).
+    InvalidEncoding,
+    /// The XML declaration names an encoding svg4rust does not support.
+    UnsupportedEncoding {
+        /// The declared encoding (lower-cased, truncated).
+        encoding: String,
+    },
+    /// A gzip-compressed (`.svgz`) input is corrupt.
+    Decompress {
+        /// Description.
+        message: &'static str,
+    },
     /// The input exceeds [`ParseOptions::max_input_bytes`].
     InputTooLarge {
         /// Configured limit.
@@ -130,7 +142,9 @@ pub enum SvgError {
 impl fmt::Display for SvgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SvgError::InvalidUtf8 => write!(f, "input is not valid UTF-8"),
+            SvgError::InvalidEncoding => write!(f, "input is not valid in its text encoding"),
+            SvgError::UnsupportedEncoding { encoding } => write!(f, "unsupported encoding: {encoding}"),
+            SvgError::Decompress { message } => write!(f, "invalid gzip data: {message}"),
             SvgError::InputTooLarge { limit } => write!(f, "input exceeds {limit} bytes"),
             SvgError::Xml { position, message } => write!(f, "XML error at byte {position}: {message}"),
             SvgError::NotSvg => write!(f, "root element is not <svg>"),
@@ -248,20 +262,24 @@ impl SvgDocument {
         Self::parse_with_options(svg, &ParseOptions::default())
     }
 
-    /// Parses an SVG document from UTF-8 bytes.
+    /// Parses an SVG document from raw bytes: plain or gzip-compressed
+    /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or ISO-8859-1 /
+    /// Windows-1252 when the XML declaration says so.
     pub fn from_bytes(data: &[u8]) -> Result<SvgDocument, SvgError> {
         Self::from_bytes_with_options(data, &ParseOptions::default())
     }
 
-    /// Parses an SVG document from UTF-8 bytes with custom options.
+    /// Like [`from_bytes`](Self::from_bytes) with custom options. The
+    /// decompressed size of `.svgz` input is bounded by
+    /// [`ParseOptions::max_input_bytes`].
     pub fn from_bytes_with_options(data: &[u8], options: &ParseOptions) -> Result<SvgDocument, SvgError> {
         if data.len() > options.max_input_bytes {
             return Err(SvgError::InputTooLarge {
                 limit: options.max_input_bytes,
             });
         }
-        let s = std::str::from_utf8(data).map_err(|_| SvgError::InvalidUtf8)?;
-        Self::parse_with_options(s, options)
+        let s = encoding::decode(data, options)?;
+        Self::parse_with_options(&s, options)
     }
 
     /// Parses an SVG document with custom options.
@@ -736,7 +754,7 @@ mod tests {
         assert_eq!(SvgDocument::parse("<html/>").unwrap_err(), SvgError::NotSvg);
         assert_eq!(
             SvgDocument::from_bytes(b"<svg>\xff</svg>").unwrap_err(),
-            SvgError::InvalidUtf8
+            SvgError::InvalidEncoding
         );
     }
 }
