@@ -217,47 +217,11 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         edges: Vec::new(),
         crossings: Vec::new(),
         luts: LutCache::default(),
+        floor: 0,
+        nesting: 0,
     };
-    r.live_bytes = view.area() * LAYER_BYTES_PER_PIXEL;
-    r.real_layers = 1;
-    r.stack.push(Entry::Real(Layer::new(view, 1.0, None)));
-    let bounds = layer_bounds(&scene.commands, view);
-    let mut push_index = 0usize;
-    let mut skip_depth = 0usize;
-
-    for cmd in &scene.commands {
-        if r.cancelled() {
-            return Err(SvgError::Cancelled);
-        }
-        if skip_depth > 0 {
-            match cmd {
-                SceneCommand::PushLayer(_) => {
-                    push_index += 1;
-                    skip_depth += 1;
-                }
-                SceneCommand::PopLayer => skip_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match cmd {
-            SceneCommand::Fill(f) => r.fill(f)?,
-            SceneCommand::Stroke(s) => r.stroke(s)?,
-            SceneCommand::PushLayer(l) => {
-                let b = bounds.get(push_index).copied().flatten();
-                push_index += 1;
-                match b {
-                    Some(rect) => r.push_layer(l, rect),
-                    None => skip_depth = 1,
-                }
-            }
-            SceneCommand::PopLayer => r.pop_layer(),
-        }
-    }
-    while r.stack.len() > 1 {
-        r.pop_layer();
-    }
-    let Some(Entry::Real(base)) = r.stack.first() else {
+    let base = r.render_isolated(&scene.commands, view)?;
+    let Some(base) = base else {
         return Ok(pm);
     };
     for (dst, src) in pm
@@ -511,7 +475,15 @@ struct Renderer<'a> {
     edges: Vec<Edge>,
     crossings: Vec<(f32, i32)>,
     luts: LutCache,
+    /// Stack depth that `PopLayer` may not go below (the base of the
+    /// command list currently being run).
+    floor: usize,
+    /// Current nesting of isolated sub-renders (masks, pattern tiles).
+    nesting: usize,
 }
+
+/// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
+const MAX_SUBRENDER_NESTING: usize = 8;
 
 /// Gradient lookup tables shared between draws of the same gradient,
 /// keyed by stop-list identity and opacity.
@@ -595,6 +567,79 @@ fn target_and_modifiers(stack: &mut [Entry]) -> Option<(&mut Layer, Modifiers<'_
 }
 
 impl Renderer<'_> {
+    /// Renders `commands` into a fresh transparent layer covering `rect`
+    /// and returns it. The current layer stack is preserved. Returns
+    /// `Ok(None)` if the nesting or memory limits do not allow it.
+    fn render_isolated(&mut self, commands: &[SceneCommand], rect: IRect) -> Result<Option<Layer>, SvgError> {
+        let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
+        let first = self.stack.is_empty();
+        // The very first (base) canvas is always allowed; it is bounded by MAX_PIXELS.
+        if !first
+            && (self.nesting >= MAX_SUBRENDER_NESTING
+                || self.live_bytes.saturating_add(bytes) > self.limits.max_layer_bytes)
+        {
+            return Ok(None);
+        }
+        let saved_stack = core::mem::take(&mut self.stack);
+        let saved_floor = self.floor;
+        self.nesting += 1;
+        self.live_bytes += bytes;
+        self.real_layers += 1;
+        self.stack.push(Entry::Real(Layer::new(rect, 1.0, None)));
+        self.floor = 1;
+        let result = self.run(commands, rect);
+        while self.stack.len() > 1 {
+            self.pop_layer();
+        }
+        let layer = match self.stack.pop() {
+            Some(Entry::Real(l)) => Some(l),
+            _ => None,
+        };
+        self.live_bytes -= bytes;
+        self.real_layers -= 1;
+        self.nesting -= 1;
+        self.stack = saved_stack;
+        self.floor = saved_floor;
+        result.map(|()| layer)
+    }
+
+    /// Executes a command list on top of the current stack.
+    fn run(&mut self, commands: &[SceneCommand], view: IRect) -> Result<(), SvgError> {
+        let bounds = layer_bounds(commands, view);
+        let mut push_index = 0usize;
+        let mut skip_depth = 0usize;
+        for cmd in commands {
+            if self.cancelled() {
+                return Err(SvgError::Cancelled);
+            }
+            if skip_depth > 0 {
+                match cmd {
+                    SceneCommand::PushLayer(_) => {
+                        push_index += 1;
+                        skip_depth += 1;
+                    }
+                    SceneCommand::PopLayer => skip_depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            match cmd {
+                SceneCommand::Fill(f) => self.fill(f)?,
+                SceneCommand::Stroke(s) => self.stroke(s)?,
+                SceneCommand::PushLayer(l) => {
+                    let b = bounds.get(push_index).copied().flatten();
+                    push_index += 1;
+                    match b {
+                        Some(rect) => self.push_layer(l, rect),
+                        None => skip_depth = 1,
+                    }
+                }
+                SceneCommand::PopLayer => self.pop_layer(),
+            }
+        }
+        Ok(())
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
@@ -758,7 +803,7 @@ impl Renderer<'_> {
     }
 
     fn pop_layer(&mut self) {
-        if self.stack.len() <= 1 {
+        if self.stack.len() <= self.floor.max(1) {
             return;
         }
         match self.stack.pop() {
@@ -1306,6 +1351,8 @@ mod tests {
             edges: Vec::new(),
             crossings: Vec::new(),
             luts: LutCache::default(),
+            floor: 0,
+            nesting: 0,
         };
         let rect = IRect {
             x0: 0,
