@@ -1,0 +1,141 @@
+# AGENTS.md — rules for AI coding agents (and humans) working on svg4rust
+
+This file is the canonical instruction set for automated contributors
+(Claude Code, Copilot, Cursor, Codex, Aider, …). `CLAUDE.md` and
+`.github/copilot-instructions.md` point here. Read it fully before changing
+anything.
+
+## What this project is
+
+`svg4rust` is a **zero-dependency, `#![forbid(unsafe_code)]` Rust library**
+that parses SVG (including `.svgz`), resolves it into a renderer-agnostic
+vector draw list (`VectorScene`), and rasterizes it on the CPU into RGBA8
+(`Pixmap`). It processes **untrusted input**: every SVG must be assumed
+hostile.
+
+## Priority order (non-negotiable)
+
+When goals conflict, decide in this order:
+
+1. **Security**: no panics, no unbounded memory or time, no external I/O,
+   on any input.
+2. **Efficiency**: bounded allocations, linear-time parsing, no needless
+   copies.
+3. **Compatibility**: SVG 1.1 / SVG 2 behaviour as implemented by browsers.
+4. **Speed**: raw throughput.
+
+A faster or more feature-complete change that weakens 1 or 2 is rejected.
+
+## Hard rules
+
+- **No dependencies.** `[dependencies]` and `[dev-dependencies]` stay empty.
+  Do not add crates, build scripts, proc macros or git submodules. If you
+  think one is needed, stop and ask a maintainer.
+- **No `unsafe`.** It is forbidden at the crate level; never relax this.
+- **No panics on input.** `unwrap`, `expect`, `panic!`, `unreachable!`,
+  `todo!` and `unimplemented!` are denied by lints in library code. Be
+  careful with slice indexing, integer arithmetic (use `saturating_*` /
+  `checked_*` where values come from input), `as` casts from floats (clamp
+  first; NaN must be handled) and division (guard zero).
+- **No external access.** Never read files, open sockets, follow URLs, or
+  resolve `href`s other than local `#fragment`s. External references are
+  rejected or ignored according to `ParseOptions::reject_external_references`.
+- **Every loop, recursion and allocation driven by input must be bounded**
+  by a limit in `ParseOptions` / `RenderLimits`, a module constant, or a
+  budget (see "Resource limits" below). Recursion depth must have an
+  explicit bound. Prefer iterative algorithms.
+- **No breaking changes to the public API** without a CHANGELOG entry under
+  "Changed" and a semver-appropriate version bump.
+- **Toolchain**: Rust 1.100 (`rust-toolchain.toml`), edition 2024. Use
+  modern idioms (let-chains, `let … else`, `is_some_and`, `as_chunks`,
+  `Vec::from_fn`, `#[expect(…, reason = "…")]` instead of `#[allow]`).
+
+## Repository map
+
+| Path | Purpose |
+|---|---|
+| `src/lib.rs` | `SvgDocument`, `ParseOptions`, `RenderOptions`, `SvgError`, CSS cascade, reference-graph validation |
+| `src/xml.rs` | Non-recursive XML tokenizer and tree builder (no entity expansion) |
+| `src/encoding.rs` | gzip detection, BOM / UTF-16 / Latin-1 / Windows-1252 decoding |
+| `src/inflate.rs` | Hardened DEFLATE / gzip / zlib decoder |
+| `src/lexer.rs` | Shared number and list micro-syntax lexer |
+| `src/style.rs` | Colors, paints, lengths, CSS declarations and selectors |
+| `src/transform.rs` | Affine transforms, `viewBox`, `preserveAspectRatio` |
+| `src/path.rs` | Path model and SVG path-data parser (arcs become cubics) |
+| `src/geometry.rs` | Points, rects, adaptive and culled Bézier flattening |
+| `src/stroke.rs` | Stroke expansion: dashes, joins, caps, point budget |
+| `src/scene.rs` | `VectorScene` types and the document → scene builder |
+| `src/raster.rs` | Scanline anti-aliasing rasterizer, layers, `Pixmap`, PNG writer |
+| `tests/render.rs` | Analytic pixel tests (expected values derived from geometry) |
+| `tests/golden.rs` | Golden-image regression tests (`tests/golden/*.pam`) |
+| `tests/security.rs` | Malformed / cyclic / external-reference input |
+| `tests/adversarial.rs` | Regression tests for every DoS vector ever found |
+| `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
+| `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
+
+## Resource limits (where the bounds live)
+
+| Concern | Bound |
+|---|---|
+| Input size, nodes, depth, attributes | `ParseOptions::{max_input_bytes, max_nodes, max_depth, max_attributes}` |
+| Decompressed `.svgz` size | `max_input_bytes`, enforced inside `inflate` |
+| Reference fan-out (`<use>`, `clip-path`), weighted by geometry size | `ParseOptions::max_expanded_nodes` |
+| CSS matching | `ParseOptions::max_css_work`; values over `style::MAX_PROPERTY_LEN` are ignored |
+| Builder work (element visits, bbox walks, gradient resolution) | `Builder::budget` (= `max_expanded_nodes`) |
+| Gradient stops, dash entries, cached gradients | `MAX_GRADIENT_STOPS`, `MAX_DASH_ENTRIES`, `MAX_CACHED_GRADIENTS` |
+| Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` |
+| Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
+| Output size | `raster::MAX_PIXELS` |
+| Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |
+
+A new feature that iterates over input **must** hook into one of these, or
+add a new documented limit with a test.
+
+## Definition of done
+
+Run all of the following; every one must pass with zero warnings:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo test --release --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+```
+
+Also:
+
+- **Attack your change.** For each new loop, allocation or recursion, write a
+  hostile input (huge counts, deep nesting, NaN/∞, enormous coordinates,
+  self-references) and add it to `tests/adversarial.rs` with a time bound.
+- **New rendering behaviour** needs an analytic test in `tests/render.rs`
+  (compute the expected pixels from geometry). Golden images are only for
+  regression; regenerate them with `UPDATE_GOLDEN=1 cargo test --test golden`
+  **only** when an intentional rendering change was verified visually, and
+  say so in the PR.
+- **Docs**: update `CHANGELOG.md` (Unreleased) and, if user-visible, the
+  README feature table. Public items need doc comments (`missing_docs` is
+  denied).
+
+## Style
+
+- Small, focused commits with imperative subjects ("Add pattern paint").
+- Comments explain *why* (invariants, spec references, security
+  reasoning), not *what*.
+- Keep functions short; extract helpers rather than nesting deeply.
+- Floating point: use `f32` for geometry (GPU-friendly), `f64` where
+  precision matters (arc conversion, inversion).
+- Never silently change output for valid documents without a test that
+  proves the new output is more correct.
+
+## Things agents must not do
+
+- Do not push, tag, publish to crates.io, or edit GitHub settings unless a
+  maintainer explicitly asks in the current conversation.
+- Do not weaken, delete or "fix" tests to make them pass; fix the code or
+  explain why the test is wrong.
+- Do not raise default limits to make a hostile test pass.
+- Do not commit generated artifacts other than intentional golden images
+  and test fixtures under `tests/`.
+- Do not add telemetry, network access, file-system access, or `std::process`
+  use to the library.
