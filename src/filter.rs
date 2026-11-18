@@ -25,6 +25,7 @@ const MAX_OCTAVES: u32 = 10;
 
 /// A filter chain applied to a layer.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Filter {
     /// Filter region in user space.
     pub region: Rect,
@@ -36,6 +37,7 @@ pub struct Filter {
 
 /// One filter primitive.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FilterPrimitive {
     /// The operation.
     pub kind: FilterKind,
@@ -44,6 +46,29 @@ pub struct FilterPrimitive {
     /// Operate in linearRGB (`color-interpolation-filters`, the default)
     /// rather than sRGB.
     pub linear_rgb: bool,
+}
+
+impl Filter {
+    /// A filter chain over `region` (user space) with `transform` (user →
+    /// device pixels).
+    pub fn new(region: Rect, transform: Transform, primitives: Vec<FilterPrimitive>) -> Self {
+        Filter {
+            region,
+            transform,
+            primitives,
+        }
+    }
+}
+
+impl FilterPrimitive {
+    /// A primitive with the given subregion, operating in linearRGB.
+    pub fn new(kind: FilterKind, subregion: Rect) -> Self {
+        FilterPrimitive {
+            kind,
+            subregion,
+            linear_rgb: true,
+        }
+    }
 }
 
 /// A primitive input.

@@ -24,10 +24,7 @@ fn zip_bomb_is_rejected_quickly() {
     assert!(matches!(err, SvgError::InputTooLarge { .. }), "{err:?}");
     assert!(t.elapsed() < common::time_bound());
     // A tighter limit stops even earlier.
-    let opts = ParseOptions {
-        max_input_bytes: 4096,
-        ..ParseOptions::default()
-    };
+    let opts = ParseOptions::default().max_input_bytes(4096);
     assert_eq!(
         SvgDocument::from_bytes_with_options(BOMB, &opts).unwrap_err(),
         SvgError::InputTooLarge { limit: 4096 }

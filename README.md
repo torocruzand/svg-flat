@@ -90,7 +90,7 @@ impl GlyphOutliner for MyFonts {
     }
 }
 
-let opts = RenderOptions { glyph_outliner: Some(&MyFonts), ..Default::default() };
+let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
 // doc.render_rgba_with_options(w, h, color, &opts) / doc.flatten_with_options(...)
 ```
 

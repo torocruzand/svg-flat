@@ -142,6 +142,7 @@ impl Pixmap {
 /// Resource limits applied while rasterizing. They bound memory and work
 /// for hostile scenes; legitimate documents stay far below them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RenderLimits {
     /// Maximum number of edges in a single flattened fill or stroke outline.
     /// Strokes exceeding it are retried with bevel joins and butt caps, and
@@ -170,8 +171,16 @@ impl Default for RenderLimits {
     }
 }
 
+setters!(RenderLimits {
+    max_path_edges: usize,
+    max_layer_depth: usize,
+    max_layer_bytes: usize,
+    max_scene_commands: usize,
+});
+
 /// Options for [`render_scene_with_options`].
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct RasterOptions<'a> {
     /// Curve flattening tolerance in device pixels (clamped to `0.01..=10`;
     /// non-positive or non-finite values mean the default `0.1`).
@@ -182,6 +191,12 @@ pub struct RasterOptions<'a> {
     /// stops at the next check and returns [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
 }
+
+setters!(RasterOptions<'a> {
+    tolerance: f32,
+    limits: RenderLimits,
+    cancel: Option<&'a AtomicBool>,
+});
 
 /// Renders a scene into a pixmap with default limits. `tolerance` is the
 /// curve flattening tolerance in device pixels.

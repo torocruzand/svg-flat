@@ -533,10 +533,7 @@ impl GlyphOutliner for BoxOutliner {
                 ));
             }
         }
-        Some(TextOutline {
-            path,
-            advance: w * req.text.chars().count() as f32,
-        })
+        Some(TextOutline::new(path, w * req.text.chars().count() as f32))
     }
 }
 
@@ -549,10 +546,7 @@ fn text_via_glyph_outliner() {
     .unwrap();
     // Without an outliner text is skipped.
     assert_eq!(alpha_sum(&doc.render_rgba(100, 20, Color::BLACK)), 0.0);
-    let opts = RenderOptions {
-        glyph_outliner: Some(&BoxOutliner),
-        ..Default::default()
-    };
+    let opts = RenderOptions::default().glyph_outliner(Some(&BoxOutliner));
     let pm = doc.render_rgba_with_options(100, 20, Color::BLACK, &opts).unwrap();
     // "ab cd" = 5 chars * 5 = 25 wide, centered at 50 => starts at 37.5.
     assert_eq!(px(&pm, 39, 10), [255, 0, 0, 255]); // 'a'
@@ -952,20 +946,14 @@ fn switch_and_conditional_processing() {
     assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 1, 0)[3], 0, "systemLanguage applies outside <switch> too");
     assert_eq!(px(&pm, 2, 0), [0, 0, 255, 255], "user 'en' matches 'en-GB'");
-    let fr = RenderOptions {
-        languages: &["fr-CA"],
-        ..RenderOptions::default()
-    };
+    let fr = RenderOptions::default().languages(&["fr-CA"]);
     let pm = doc.render_rgba_with_options(3, 1, Color::BLACK, &fr).unwrap();
     assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "fr-CA matches 'fr'");
 }
 
 /// Glyph boxes 5 wide (advance 5) for every character, 10 tall.
 fn box_opts() -> RenderOptions<'static> {
-    RenderOptions {
-        glyph_outliner: Some(&BoxOutliner),
-        ..RenderOptions::default()
-    }
+    RenderOptions::default().glyph_outliner(Some(&BoxOutliner))
 }
 
 #[test]

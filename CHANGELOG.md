@@ -12,6 +12,16 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Changed (phase 5: release readiness)
+- API freeze for future additions: option structs (`ParseOptions`,
+  `RenderOptions`, `RenderLimits`, `RasterOptions`, `StrokeStyle`) and
+  scene types (`VectorScene`, `FillCommand`, `StrokeCommand`,
+  `LayerCommand`, `ImageCommand`, `ClipPath`, `ClipShape`, `Mask`,
+  `PatternPaint`, `GradientStop`, `LinearGradient`, `RadialGradient`,
+  `TextRequest`, `TextOutline`, `Filter`, `FilterPrimitive`) are
+  `#[non_exhaustive]`, so new fields are not breaking changes. Build options
+  with chainable setters (`ParseOptions::default().max_depth(64)`) or by
+  assigning fields on a `default()` value, and scene types with the new
+  `new` constructors.
 - Default `ParseOptions::max_depth` lowered from 256 to 128, and heavy
   builder helpers kept out of line: the deepest accepted document now needs
   95 KiB of stack in release builds (was 207 KiB) and 239 KiB in debug (was

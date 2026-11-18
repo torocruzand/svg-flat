@@ -34,6 +34,24 @@
 mod color4;
 mod css;
 mod encoding;
+/// Generates builder-style setters (`options.field(value)`) for structs
+/// that are `#[non_exhaustive]` and therefore cannot be built with struct
+/// literals outside this crate.
+macro_rules! setters {
+    ($ty:ident $(<$lt:lifetime>)? { $($field:ident : $fty:ty),* $(,)? }) => {
+        impl $(<$lt>)? $ty $(<$lt>)? {
+            $(
+                #[doc = concat!("Sets the `", stringify!($field), "` field (builder style).")]
+                #[must_use]
+                pub fn $field(mut self, value: $fty) -> Self {
+                    self.$field = value;
+                    self
+                }
+            )*
+        }
+    };
+}
+
 pub mod filter;
 pub mod geometry;
 pub mod image;
@@ -173,6 +191,7 @@ impl std::error::Error for SvgError {}
 
 /// Limits and policies applied while parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseOptions {
     /// Maximum input size in bytes.
     pub max_input_bytes: usize,
@@ -213,9 +232,29 @@ impl Default for ParseOptions {
     }
 }
 
+setters!(ParseOptions {
+    max_input_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    max_expanded_nodes: usize,
+    max_attributes: usize,
+    max_css_work: usize,
+    reject_external_references: bool,
+});
+
+setters!(RenderOptions<'a> {
+    tolerance: f32,
+    glyph_outliner: Option<&'a dyn GlyphOutliner>,
+    limits: RenderLimits,
+    cancel: Option<&'a AtomicBool>,
+    image_decoder: Option<&'a dyn ImageDecoder>,
+    languages: &'a [&'a str],
+});
+
 /// Options for [`SvgDocument::flatten_with_options`] and
 /// [`SvgDocument::render_rgba_with_options`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct RenderOptions<'a> {
     /// Curve flattening tolerance in device pixels (CPU rasterizer).
     pub tolerance: f32,
