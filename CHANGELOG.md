@@ -12,6 +12,9 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Added (phase 7: stability)
+- `MAX_DEPTH_CEILING` (512): `ParseOptions::max_depth` is clamped to it, so
+  no configuration can make rendering recurse deep enough to overflow a
+  default 2 MiB thread stack (an overflow aborts the process).
 - Scene building honours `RenderOptions::cancel` (polled every 256 element
   visits), and the new `SvgDocument::try_flatten_with_options` reports
   cancellation as `SvgError::Cancelled`; previously only rasterization

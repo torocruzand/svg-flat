@@ -161,6 +161,15 @@ impl fmt::Display for SvgError {
 
 impl std::error::Error for SvgError {}
 
+/// Hard ceiling for [`ParseOptions::max_depth`].
+///
+/// Rendering recurses once per nesting level and a stack overflow aborts
+/// the process, so the depth limit is clamped to this value whatever the
+/// options say. At 512 levels rendering needs under 1 MiB of stack (about
+/// 0.9 MiB in debug builds, less in release), which fits the default 2 MiB
+/// thread stack.
+pub const MAX_DEPTH_CEILING: usize = 512;
+
 /// Limits and policies applied while parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -170,6 +179,7 @@ pub struct ParseOptions {
     /// Maximum number of XML nodes (elements + text nodes).
     pub max_nodes: usize,
     /// Maximum nesting depth, both in the XML tree and through references.
+    /// Values above [`MAX_DEPTH_CEILING`] are clamped to it.
     ///
     /// Rendering recurses once per level: budget roughly 1 KiB of stack per
     /// level in release builds and 2 KiB in debug builds (the default of
@@ -315,6 +325,12 @@ impl SvgDocument {
 
     /// Parses an SVG document with custom options.
     pub fn parse_with_options(svg: &str, options: &ParseOptions) -> Result<SvgDocument, SvgError> {
+        // Rendering recurses per nesting level: no setting may lift the
+        // depth above the ceiling that keeps stack use under ~1 MiB.
+        let options = &ParseOptions {
+            max_depth: options.max_depth.min(MAX_DEPTH_CEILING),
+            ..options.clone()
+        };
         if svg.len() > options.max_input_bytes {
             return Err(SvgError::InputTooLarge {
                 limit: options.max_input_bytes,

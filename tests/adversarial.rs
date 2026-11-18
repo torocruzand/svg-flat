@@ -567,3 +567,31 @@ fn scene_building_is_cancellable() {
     assert!(was_cancelled);
     assert!(took < full, "cancelled build took {took:?}, full build {full:?}");
 }
+
+#[test]
+fn depth_ceiling_cannot_be_lifted() {
+    let doc = |depth: usize| {
+        format!(
+            r#"<svg viewBox="0 0 1 1">{}<rect width="1" height="1"/>{}</svg>"#,
+            "<g>".repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+    let lifted = ParseOptions::default().max_depth(1_000_000);
+    // Beyond the ceiling: rejected even though the options allow it.
+    assert_eq!(
+        SvgDocument::parse_with_options(&doc(600), &lifted).unwrap_err(),
+        SvgError::TooDeep {
+            limit: svg_std::MAX_DEPTH_CEILING
+        }
+    );
+    // At the ceiling: renders on a standard 2 MiB thread.
+    let parsed = SvgDocument::parse_with_options(&doc(svg_std::MAX_DEPTH_CEILING - 3), &lifted).unwrap();
+    let pm = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parsed.render_rgba(8, 8, Color::BLACK))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(pm.pixel(4, 4).unwrap().a, 255);
+}
