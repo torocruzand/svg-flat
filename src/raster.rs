@@ -1404,6 +1404,34 @@ fn blend_row(
 /// Composites `layer` into `dst` with the layer's opacity and clip.
 fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
     let r = layer.rect;
+    // Fast path: plain source-over of an unclipped layer inside `dst`.
+    if layer.blend == BlendMode::Normal
+        && layer.clip.is_none()
+        && mods.is_trivial()
+        && r.x0 >= dst.rect.x0
+        && r.x1 <= dst.rect.x1
+        && r.y0 >= dst.rect.y0
+        && r.y1 <= dst.rect.y1
+    {
+        let f = layer.opacity;
+        for y in r.y0..r.y1 {
+            let src = &layer.data[(y - r.y0) * r.w() * 4..(y - r.y0 + 1) * r.w() * 4];
+            let o = ((y - dst.rect.y0) * dst.rect.w() + (r.x0 - dst.rect.x0)) * 4;
+            let dline = &mut dst.data[o..o + r.w() * 4];
+            for (d, s) in dline.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                if s[3] == 0 {
+                    continue;
+                }
+                let sa = s[3] as f32 / U16_SCALE * f;
+                let inv = 1.0 - sa;
+                for k in 0..3 {
+                    d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+                }
+                d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+            }
+        }
+        return;
+    }
     for y in r.y0..r.y1 {
         if y < dst.rect.y0 || y >= dst.rect.y1 {
             continue;
