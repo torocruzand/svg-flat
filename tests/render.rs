@@ -1402,3 +1402,15 @@ fn clip_path_on_clip_path_children() {
     let svg = r##"<svg width="20" height="20"><clipPath id="e"/><clipPath id="c"><rect width="20" height="20" clip-path="url(#e)"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
     assert_eq!(alpha_sum(&render(svg, 20, 20)), 0.0);
 }
+
+#[test]
+fn untyped_data_uri_svg_image_is_sniffed() {
+    let inner = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10'/%3E%3C/svg%3E";
+    for uri in [format!("data:,{inner}"), format!("data:image/svg+xml,{inner}")] {
+        let svg = format!(r#"<svg width="10" height="10"><image width="10" height="10" href="{uri}"/></svg>"#);
+        assert_eq!(px(&render(&svg, 10, 10), 5, 5)[3], 255, "{uri}");
+    }
+    // Plain text is not an image.
+    let svg = r#"<svg width="10" height="10"><image width="10" height="10" href="data:,hello%20svg"/></svg>"#;
+    assert_eq!(alpha_sum(&render(svg, 10, 10)), 0.0);
+}

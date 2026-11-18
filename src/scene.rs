@@ -746,6 +746,17 @@ fn clip_size(c: &ClipPath) -> usize {
     own.saturating_add(c.clip.as_deref().map_or(0, clip_size))
 }
 
+/// Sniffs SVG content in a `data:` URI without a media type: gzip data, or
+/// markup with an `<svg` tag in its first KiB.
+fn looks_like_svg(data: &[u8]) -> bool {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let head = &data[..data.len().min(1024)];
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    text.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && text.windows(4).any(|w| w == b"<svg")
+}
+
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
 
@@ -2372,7 +2383,7 @@ impl Builder<'_, '_> {
                 let png = uri.data.starts_with(b"\x89PNG");
                 if png || uri.mime == "image/png" {
                     crate::image::decode_png(&uri.data).map(|p| ImageSource::Raster(Arc::new(p)))
-                } else if uri.mime == "image/svg+xml" {
+                } else if uri.mime == "image/svg+xml" || (uri.mime == "text/plain" && looks_like_svg(&uri.data)) {
                     if self.image_depth > 0 {
                         return None; // SVG images inside SVG images are not rendered
                     }
