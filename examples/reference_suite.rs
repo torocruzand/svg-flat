@@ -20,8 +20,8 @@ use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use svg_std::image::decode_png;
-use svg_std::{Color, SvgDocument};
+use svg_flat::image::decode_png;
+use svg_flat::{Color, SvgDocument};
 
 /// Score at or below which a test counts as matching.
 const MATCH_THRESHOLD: f64 = 0.01;

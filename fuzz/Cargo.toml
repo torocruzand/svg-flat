@@ -1,12 +1,12 @@
 [package]
-name = "svg-std-fuzz"
+name = "svg-flat-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Grammar-based fuzzer for svg-std (development only, never published)"
+description = "Grammar-based fuzzer for svg-flat (development only, never published)"
 
 [dependencies]
-svg-std = { path = ".." }
+svg-flat = { path = ".." }
 
 # Fuzz with the checks that turn silent bugs into findings.
 [profile.release]

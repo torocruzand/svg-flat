@@ -12,7 +12,7 @@
 //! inspected visually when it was created.
 
 use std::path::PathBuf;
-use svg_std::{Color, SvgDocument};
+use svg_flat::{Color, SvgDocument};
 
 const CASES: &[(&str, u32, u32, &str)] = &[
     (

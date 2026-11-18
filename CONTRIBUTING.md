@@ -1,4 +1,4 @@
-# Contributing to svg-std
+# Contributing to svg-flat
 
 Thanks for your interest! This project parses untrusted input, so the bar
 for robustness is high, but the workflow is simple.
@@ -16,8 +16,8 @@ for robustness is high, but the workflow is simple.
 ## Getting started
 
 ```sh
-git clone https://github.com/torocruzand/svg-std
-cd svg-std
+git clone https://github.com/torocruzand/svg-flat
+cd svg-flat
 cargo test            # rust-toolchain.toml selects Rust 1.100 automatically
 ```
 

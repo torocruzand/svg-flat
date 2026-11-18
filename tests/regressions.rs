@@ -6,7 +6,7 @@
 
 mod common;
 
-use svg_std::{Color, SvgDocument};
+use svg_flat::{Color, SvgDocument};
 
 #[test]
 fn regression_corpus_never_panics() {

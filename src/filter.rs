@@ -280,7 +280,7 @@ pub enum FilterKind {
         /// Channel for y.
         y_channel: usize,
     },
-    /// A primitive svg-std does not implement (lighting, `feImage`):
+    /// A primitive svg-flat does not implement (lighting, `feImage`):
     /// transparent output.
     Unsupported,
 }

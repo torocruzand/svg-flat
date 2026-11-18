@@ -1,6 +1,6 @@
 //! Malformed, malicious and edge-case input: must return errors, never panic.
 
-use svg_std::{Color, ParseOptions, SvgDocument, SvgError};
+use svg_flat::{Color, ParseOptions, SvgDocument, SvgError};
 
 #[test]
 fn cyclic_use_is_rejected() {
