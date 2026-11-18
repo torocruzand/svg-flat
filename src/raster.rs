@@ -888,15 +888,17 @@ impl Renderer<'_> {
                     continue;
                 }
                 let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-                // Edges entirely above, below or right of the rect never
-                // affect coverage inside it.
-                if q.y <= top || p.y >= bottom || p.x.min(q.x) >= right {
+                // Edges entirely above or below the rect never affect it.
+                if q.y <= top || p.y >= bottom {
                     continue;
                 }
-                // Edges entirely left only contribute winding: flatten them
-                // onto a vertical line just left of the rect.
+                // Edges entirely left or right only contribute winding (or
+                // close spans): flatten them onto a vertical line just
+                // outside the rect so the scan can stay narrow.
                 let (x0, dxdy) = if p.x.max(q.x) < left {
                     (left - 1.0, 0.0)
+                } else if p.x.min(q.x) >= right {
+                    (right + 1.0, 0.0)
                 } else {
                     let d = (q.x - p.x) / (q.y - p.y);
                     (p.x, if d.is_finite() { d } else { 0.0 })
@@ -1124,6 +1126,24 @@ fn scan(
     }
     let y_start = (miny.floor().max(rect.y0 as f32) as usize).min(rect.y1);
     let y_end = (maxy.ceil().max(0.0) as usize).min(rect.y1);
+    // Narrow the scan to the edges' horizontal extent: work per row is then
+    // proportional to the shape's width, not the target's.
+    let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
+    for e in edges {
+        let x1 = e.x0 + (e.y1 - e.y0) * e.dxdy;
+        minx = minx.min(e.x0.min(x1));
+        maxx = maxx.max(e.x0.max(x1));
+    }
+    let x_lo = (minx.floor().max(rect.x0 as f32) as usize).min(rect.x1);
+    let x_hi = ((maxx.ceil() + 1.0).max(0.0) as usize).clamp(x_lo, rect.x1);
+    if x_lo >= x_hi {
+        return Ok(());
+    }
+    let rect = IRect {
+        x0: x_lo,
+        x1: x_hi,
+        ..rect
+    };
     let mw = rect.w();
     let mut direct = vec![0f32; mw + 1];
     let mut delta = vec![0f32; mw + 2];
@@ -1138,8 +1158,6 @@ fn scan(
         if (py - y_start).is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(SvgError::Cancelled);
         }
-        direct.fill(0.0);
-        delta.fill(0.0);
         let (mut lo, mut hi) = (mw, 0usize);
         for s in 0..SUBSAMPLES {
             let sy = py as f32 + (s as f32 + 0.5) * w_sub;
@@ -1191,12 +1209,15 @@ fn scan(
             }
         }
         if lo < hi {
-            let mut acc: f32 = delta[..lo].iter().sum();
+            // Accumulators are zero outside [lo, hi + 1] (cleared below).
+            let mut acc = 0.0f32;
             for x in lo..hi {
                 acc += delta[x];
                 row[x] = (direct[x] + acc).clamp(0.0, 1.0);
             }
             emit(py, rect.x0 + lo, &row[lo..hi]);
+            direct[lo..=hi.min(mw)].fill(0.0);
+            delta[lo..=(hi + 1).min(mw + 1)].fill(0.0);
         }
     }
     Ok(())
