@@ -1368,3 +1368,12 @@ fn root_transform_applies_after_view_box_about_center() {
     assert_eq!(px(&pm, 5, 5)[3], 0);
     assert_eq!(px(&pm, 15, 5)[3], 255);
 }
+
+#[test]
+fn nested_svg_transform_applies() {
+    let svg = r#"<svg width="20" height="20"><svg width="5" height="5" transform="translate(10 10)"><rect width="10" height="10"/></svg></svg>"#;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 2, 2)[3], 0);
+    assert_eq!(px(&pm, 12, 12)[3], 255);
+    assert_eq!(px(&pm, 16, 16)[3], 0); // clipped to the 5×5 viewport
+}

@@ -1515,7 +1515,8 @@ impl Builder<'_, '_> {
             return;
         }
         let style = self.cascade(parent, id, vp);
-        let local = if name == "svg" { t } else { t * self.transform_attr(id) };
+        // SVG 2 allows `transform` on nested `<svg>` elements too.
+        let local = t * self.transform_attr(id);
 
         let is_shape = SHAPES.contains(&name);
         let has_fill = style.fill != SpecPaint::None;
