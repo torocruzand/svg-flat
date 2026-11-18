@@ -198,6 +198,13 @@ pub struct ParseOptions {
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
     /// When `false`, they are silently ignored instead.
     pub reject_external_references: bool,
+    /// Reject documents whose references form a cycle (`<use>`,
+    /// `clip-path`, `mask`, markers, patterns, filters, gradient `href`)
+    /// with [`SvgError::CyclicReference`]. When `false`, the cycle is cut
+    /// where it closes: the reference that would re-enter an element being
+    /// rendered draws nothing, as browsers do. Rendering stays bounded
+    /// either way.
+    pub reject_cyclic_references: bool,
     /// The color scheme `@media (prefers-color-scheme: …)` rules in
     /// `<style>` sheets are evaluated against. Defaults to light.
     pub color_scheme: ColorScheme,
@@ -224,6 +231,7 @@ impl Default for ParseOptions {
             max_attributes: 1024,
             max_css_work: 50_000_000,
             reject_external_references: true,
+            reject_cyclic_references: true,
             color_scheme: ColorScheme::Light,
         }
     }
@@ -237,6 +245,7 @@ setters!(ParseOptions {
     max_attributes: usize,
     max_css_work: usize,
     reject_external_references: bool,
+    reject_cyclic_references: bool,
     color_scheme: ColorScheme,
 });
 
@@ -873,7 +882,9 @@ impl SvgDocument {
                         state[child] = 1;
                         stack.push((child, 0));
                     }
-                    1 => {
+                    // A back edge: a cycle. Lenient mode drops the edge (the
+                    // builder's reference stacks cut it at render time).
+                    1 if self.options.reject_cyclic_references => {
                         let id = self.attr(child, "id").unwrap_or("").to_string();
                         return Err(SvgError::CyclicReference { id });
                     }
