@@ -8,7 +8,7 @@
 
 use std::fmt::Write;
 use std::time::{Duration, Instant};
-use svg4rust::{Color, SvgDocument};
+use svg_std::{Color, SvgDocument};
 
 const ICON: &str = include_str!("../tests/data/settings.svg");
 

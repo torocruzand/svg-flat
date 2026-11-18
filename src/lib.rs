@@ -64,7 +64,7 @@ use xml::{NodeId, NodeKind};
 pub enum SvgError {
     /// The input is not valid in its encoding (UTF-8, UTF-16).
     InvalidEncoding,
-    /// The XML declaration names an encoding svg4rust does not support.
+    /// The XML declaration names an encoding svg-std does not support.
     UnsupportedEncoding {
         /// The declared encoding (lower-cased, truncated).
         encoding: String,

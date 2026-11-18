@@ -7,7 +7,7 @@ mod common;
 
 use common::timed;
 use std::sync::atomic::AtomicBool;
-use svg4rust::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
+use svg_std::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
 
 #[test]
 fn offscreen_curve_excursions_are_culled() {
@@ -171,7 +171,7 @@ fn gradient_stops_are_capped_and_shared() {
         if let SceneCommand::Fill(f) = cmd
             && let Paint::LinearGradient(g) = &f.paint
         {
-            assert_eq!(g.stops.len(), svg4rust::scene::MAX_GRADIENT_STOPS);
+            assert_eq!(g.stops.len(), svg_std::scene::MAX_GRADIENT_STOPS);
             let p = std::sync::Arc::as_ptr(&g.stops);
             assert_eq!(*first.get_or_insert(p), p, "stops must be shared, not copied");
         }
@@ -400,11 +400,11 @@ fn backtracking_selectors_are_budgeted() {
 
 struct TinyOutliner;
 
-impl svg4rust::GlyphOutliner for TinyOutliner {
-    fn outline(&self, req: &svg4rust::TextRequest<'_>) -> Option<svg4rust::TextOutline> {
+impl svg_std::GlyphOutliner for TinyOutliner {
+    fn outline(&self, req: &svg_std::TextRequest<'_>) -> Option<svg_std::TextOutline> {
         let n = req.text.chars().count() as f32;
-        Some(svg4rust::TextOutline::new(
-            svg4rust::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
+        Some(svg_std::TextOutline::new(
+            svg_std::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
             n,
         ))
     }

@@ -2,7 +2,7 @@
 //! hand through the constructors (as GPU or custom pipelines do).
 
 use std::sync::Arc;
-use svg4rust::{
+use svg_std::{
     ClipPath, ClipShape, Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint, ParseOptions,
     Path, Pixmap, RasterOptions, RenderLimits, SceneCommand, StrokeCommand, StrokeStyle, SvgDocument, SvgError,
     Transform, VectorScene, render_scene,

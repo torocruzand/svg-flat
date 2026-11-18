@@ -6,7 +6,7 @@
 
 #![allow(clippy::print_stderr, reason = "command-line tool reporting to the user")]
 
-use svg4rust::{Color, SvgDocument};
+use svg_std::{Color, SvgDocument};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
