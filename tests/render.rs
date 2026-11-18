@@ -533,10 +533,7 @@ impl GlyphOutliner for BoxOutliner {
                 ));
             }
         }
-        Some(TextOutline {
-            path,
-            advance: w * req.text.chars().count() as f32,
-        })
+        Some(TextOutline::new(path, w * req.text.chars().count() as f32))
     }
 }
 
@@ -549,10 +546,7 @@ fn text_via_glyph_outliner() {
     .unwrap();
     // Without an outliner text is skipped.
     assert_eq!(alpha_sum(&doc.render_rgba(100, 20, Color::BLACK)), 0.0);
-    let opts = RenderOptions {
-        glyph_outliner: Some(&BoxOutliner),
-        ..Default::default()
-    };
+    let opts = RenderOptions::default().glyph_outliner(Some(&BoxOutliner));
     let pm = doc.render_rgba_with_options(100, 20, Color::BLACK, &opts).unwrap();
     // "ab cd" = 5 chars * 5 = 25 wide, centered at 50 => starts at 37.5.
     assert_eq!(px(&pm, 39, 10), [255, 0, 0, 255]); // 'a'
@@ -952,20 +946,14 @@ fn switch_and_conditional_processing() {
     assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 1, 0)[3], 0, "systemLanguage applies outside <switch> too");
     assert_eq!(px(&pm, 2, 0), [0, 0, 255, 255], "user 'en' matches 'en-GB'");
-    let fr = RenderOptions {
-        languages: &["fr-CA"],
-        ..RenderOptions::default()
-    };
+    let fr = RenderOptions::default().languages(&["fr-CA"]);
     let pm = doc.render_rgba_with_options(3, 1, Color::BLACK, &fr).unwrap();
     assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "fr-CA matches 'fr'");
 }
 
 /// Glyph boxes 5 wide (advance 5) for every character, 10 tall.
 fn box_opts() -> RenderOptions<'static> {
-    RenderOptions {
-        glyph_outliner: Some(&BoxOutliner),
-        ..RenderOptions::default()
-    }
+    RenderOptions::default().glyph_outliner(Some(&BoxOutliner))
 }
 
 #[test]
@@ -1163,4 +1151,22 @@ fn filter_turbulence_is_deterministic_and_invalid_refs_hide() {
             .iter()
             .all(|p| !(p[0] > 200 && p[1] < 50 && p[3] == 255))
     );
+}
+
+#[test]
+fn large_coordinate_offsets_stay_precise() {
+    // Map-style data: integer coordinates around 1e7, a viewBox zooming
+    // into a 10-unit window. In f32, `a*x + e` cancels catastrophically
+    // (5e8 - 5e8) and shapes land tens of pixels off.
+    let svg = format!(
+        r#"<svg {SVG} viewBox="10000000 20000000 10 10" width="512" height="512">
+             <rect x="10000002" y="20000002" width="4" height="4" fill="red"/>
+           </svg>"#
+    );
+    let pm = render(&svg, 512, 512);
+    // The rect spans 2..6 units = 102.4..307.2 px on both axes.
+    assert_eq!(px(&pm, 104, 104), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 305, 305), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 100, 200)[3], 0);
+    assert_eq!(px(&pm, 310, 200)[3], 0);
 }

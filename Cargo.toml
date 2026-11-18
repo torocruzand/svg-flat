@@ -10,7 +10,8 @@ documentation = "https://docs.rs/svg4rust"
 readme = "README.md"
 keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
 categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
-exclude = [".github/"]
+# Repository-only files (CI, logos referenced by absolute URL, agent rules).
+exclude = [".github/", "assets/", "AGENTS.md", "CLAUDE.md"]
 
 [dependencies]
 # Intentionally empty: svg4rust is built on `std` only.

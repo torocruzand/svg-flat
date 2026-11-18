@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 /// A resolved, renderer-agnostic draw list.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct VectorScene {
     /// Target width in pixels.
     pub width: u32,
@@ -68,6 +69,7 @@ pub enum SceneCommand {
 /// Draws `image`: its pixel grid `(0, 0)–(width, height)` is mapped to
 /// device pixels by `transform`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ImageCommand {
     /// Straight-alpha RGBA pixels (shared between uses).
     pub image: Arc<Pixmap>,
@@ -95,6 +97,7 @@ enum ImageSource {
 
 /// Fills `path` (in user space) transformed by `transform` (user → pixels).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FillCommand {
     /// Geometry in user space (shared: `<use>` instances reference the same path).
     pub path: Arc<Path>,
@@ -110,6 +113,7 @@ pub struct FillCommand {
 
 /// Strokes `path` (in user space); stroke geometry is in user units.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct StrokeCommand {
     /// Geometry in user space (shared: `<use>` instances reference the same path).
     pub path: Arc<Path>,
@@ -125,6 +129,7 @@ pub struct StrokeCommand {
 
 /// Parameters of an isolated compositing layer.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct LayerCommand {
     /// Group opacity (0..=1).
     pub opacity: f32,
@@ -200,6 +205,7 @@ pub enum MaskKind {
 /// A mask: content rendered offscreen whose luminance (or alpha) scales
 /// the layer's coverage, restricted to `region`.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct Mask {
     /// Luminance or alpha mask.
     pub kind: MaskKind,
@@ -213,6 +219,7 @@ pub struct Mask {
 
 /// A clip region: the union of `shapes`, intersected with `clip` if present.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct ClipPath {
     /// Shapes whose union forms the clip region (empty = clip everything).
     pub shapes: Vec<ClipShape>,
@@ -222,6 +229,7 @@ pub struct ClipPath {
 
 /// One clip shape.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ClipShape {
     /// Geometry in its own user space.
     pub path: Arc<Path>,
@@ -248,6 +256,7 @@ pub enum Paint {
 /// A pattern paint: `commands` drawn into a `tile.width() × tile.height()`
 /// tile which repeats over the plane.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PatternPaint {
     /// The tile rectangle in pattern space; its origin is where tile-local
     /// (0, 0) lands, and the tile repeats with its width and height.
@@ -275,6 +284,7 @@ pub enum SpreadMethod {
 
 /// A gradient color stop (opacity already folded into alpha).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct GradientStop {
     /// Offset in `0..=1`, non-decreasing across stops.
     pub offset: f32,
@@ -286,6 +296,7 @@ pub struct GradientStop {
 /// gradient space to the user space of the painted path (it already
 /// includes `objectBoundingBox` mapping and `gradientTransform`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct LinearGradient {
     /// Start x.
     pub x1: f32,
@@ -309,6 +320,7 @@ pub struct LinearGradient {
 /// A (two-point conical) radial gradient; see [`LinearGradient`] for the
 /// coordinate conventions.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct RadialGradient {
     /// End circle center x.
     pub cx: f32,
@@ -656,6 +668,7 @@ pub const MAX_GRADIENT_STOPS: usize = 1024;
 
 /// A request to outline a run of text, passed to a [`GlyphOutliner`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct TextRequest<'a> {
     /// The text (whitespace already collapsed).
     pub text: &'a str,
@@ -671,6 +684,7 @@ pub struct TextRequest<'a> {
 
 /// Glyph outlines for a run of text.
 #[derive(Clone, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct TextOutline {
     /// Outlines in user units, with the origin at the start of the baseline
     /// and y pointing down.
@@ -685,6 +699,161 @@ pub struct TextOutline {
 pub trait GlyphOutliner {
     /// Returns outlines for `request`, or `None` if the text can't be shaped.
     fn outline(&self, request: &TextRequest<'_>) -> Option<TextOutline>;
+}
+
+// Constructors for scene types (they are `#[non_exhaustive]`, so code
+// outside this crate builds them through these).
+
+impl VectorScene {
+    /// A scene of `width × height` pixels with the given commands.
+    pub fn new(width: u32, height: u32, commands: Vec<SceneCommand>) -> Self {
+        VectorScene {
+            width,
+            height,
+            commands,
+        }
+    }
+}
+
+impl FillCommand {
+    /// An anti-aliased fill.
+    pub fn new(path: impl Into<Arc<Path>>, transform: Transform, paint: Paint, rule: FillRule) -> Self {
+        FillCommand {
+            path: path.into(),
+            transform,
+            paint,
+            rule,
+            anti_alias: true,
+        }
+    }
+}
+
+impl StrokeCommand {
+    /// An anti-aliased stroke.
+    pub fn new(path: impl Into<Arc<Path>>, transform: Transform, paint: Paint, style: StrokeStyle) -> Self {
+        StrokeCommand {
+            path: path.into(),
+            transform,
+            paint,
+            style,
+            anti_alias: true,
+        }
+    }
+}
+
+impl ImageCommand {
+    /// A smoothly sampled image placed by `transform` (image pixels → device).
+    pub fn new(image: Arc<Pixmap>, transform: Transform) -> Self {
+        ImageCommand {
+            image,
+            transform,
+            smooth: true,
+        }
+    }
+}
+
+impl LayerCommand {
+    /// A layer with `opacity` and no clip, mask, filter or blending.
+    pub fn new(opacity: f32) -> Self {
+        LayerCommand {
+            opacity,
+            clip: None,
+            mask: None,
+            blend: BlendMode::Normal,
+            filter: None,
+        }
+    }
+}
+
+impl ClipPath {
+    /// The union of `shapes`.
+    pub fn new(shapes: Vec<ClipShape>) -> Self {
+        ClipPath { shapes, clip: None }
+    }
+}
+
+impl ClipShape {
+    /// A clip shape.
+    pub fn new(path: impl Into<Arc<Path>>, transform: Transform, rule: FillRule) -> Self {
+        ClipShape {
+            path: path.into(),
+            transform,
+            rule,
+        }
+    }
+}
+
+impl Mask {
+    /// A mask rendered from `commands`, without a region or nested mask.
+    pub fn new(kind: MaskKind, commands: Vec<SceneCommand>) -> Self {
+        Mask {
+            kind,
+            region: None,
+            commands,
+            mask: None,
+        }
+    }
+}
+
+impl PatternPaint {
+    /// A fully opaque pattern.
+    pub fn new(tile: Rect, transform: Transform, commands: impl Into<Arc<[SceneCommand]>>) -> Self {
+        PatternPaint {
+            tile,
+            transform,
+            commands: commands.into(),
+            opacity: 1.0,
+        }
+    }
+}
+
+impl GradientStop {
+    /// A stop at `offset` (0..=1).
+    pub fn new(offset: f32, color: Color) -> Self {
+        GradientStop { offset, color }
+    }
+}
+
+impl LinearGradient {
+    /// A padded, untransformed, opaque linear gradient.
+    pub fn new(x1: f32, y1: f32, x2: f32, y2: f32, stops: impl Into<Arc<[GradientStop]>>) -> Self {
+        LinearGradient {
+            x1,
+            y1,
+            x2,
+            y2,
+            stops: stops.into(),
+            spread: SpreadMethod::Pad,
+            transform: Transform::IDENTITY,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl RadialGradient {
+    /// A padded, untransformed, opaque radial gradient with the focal point
+    /// at the center.
+    pub fn new(cx: f32, cy: f32, r: f32, stops: impl Into<Arc<[GradientStop]>>) -> Self {
+        RadialGradient {
+            cx,
+            cy,
+            r,
+            fx: cx,
+            fy: cy,
+            fr: 0.0,
+            stops: stops.into(),
+            spread: SpreadMethod::Pad,
+            transform: Transform::IDENTITY,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl TextOutline {
+    /// Outlines (origin at the start of the baseline, y down) and advance.
+    pub fn new(path: Path, advance: f32) -> Self {
+        TextOutline { path, advance }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -834,7 +1003,7 @@ struct Builder<'d, 'o> {
     /// for content rendered from paint servers).
     cur_depth: usize,
     /// Rendered pattern content keyed by (content owner, content transform).
-    pattern_cache: HashMap<(NodeId, [u32; 6]), Arc<[SceneCommand]>>,
+    pattern_cache: HashMap<(NodeId, [u64; 6]), Arc<[SceneCommand]>>,
     current_color: Color,
     /// Root viewport size (for `transform-origin` percentages).
     root_size: (f32, f32),
@@ -1009,6 +1178,9 @@ impl Builder<'_, '_> {
             .filter(|v| v.is_finite())
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
     /// the element is invisible (opacity 0), else whether a layer was pushed.
     fn begin_effects(
@@ -1070,6 +1242,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn cascade(&self, parent: &Style, id: NodeId, vp: Viewport) -> Style {
         let doc = self.doc;
         let mut s = parent.clone();
@@ -1464,6 +1639,9 @@ impl Builder<'_, '_> {
         self.emit_stroke(path, style, t, vp, paint_opacity, false);
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn emit_fill(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
             return;
@@ -1486,6 +1664,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Emits the stroke. With `non_scaling` (`vector-effect:
     /// non-scaling-stroke`) the geometry is pre-transformed to device space
     /// so stroke width and dashes are in device pixels.
@@ -1649,7 +1830,7 @@ impl Builder<'_, '_> {
                 content_t.e,
                 content_t.f,
             ]
-            .map(f32::to_bits),
+            .map(f64::to_bits),
         );
         let commands = match self.pattern_cache.get(&key) {
             Some(c) => Arc::clone(c),
@@ -1999,6 +2180,9 @@ impl Builder<'_, '_> {
         decoded
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn render_image(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport) {
         let Some(source) = self.image_source(id) else { return };
         let (iw, ih) = match &source {
@@ -2093,6 +2277,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.
     fn render_markers(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, depth: usize) {
         if style.markers.iter().all(Option::is_none) {
@@ -3104,6 +3291,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn render_text(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         for (path, st) in self.text_paths(id, style, vp) {
             self.emit_path(&Arc::new(path), &st, t, vp, paint_opacity);

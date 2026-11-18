@@ -6,6 +6,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Nothing has been published to crates.io yet: the first release will be
+**0.1.0**. Until then this section records development history; the
+"Changed" entries describe changes between development snapshots, not
+breaking changes for crate users.
+
+### Changed (phase 5: release readiness)
+- The README is the crate documentation (its Rust examples run as
+  doctests), uses absolute links so images and documents work on
+  crates.io and docs.rs, and the published package excludes
+  repository-only files (CI, logos, agent rules).
+- API freeze for future additions: option structs (`ParseOptions`,
+  `RenderOptions`, `RenderLimits`, `RasterOptions`, `StrokeStyle`) and
+  scene types (`VectorScene`, `FillCommand`, `StrokeCommand`,
+  `LayerCommand`, `ImageCommand`, `ClipPath`, `ClipShape`, `Mask`,
+  `PatternPaint`, `GradientStop`, `LinearGradient`, `RadialGradient`,
+  `TextRequest`, `TextOutline`, `Filter`, `FilterPrimitive`) are
+  `#[non_exhaustive]`, so new fields are not breaking changes. Build options
+  with chainable setters (`ParseOptions::default().max_depth(64)`) or by
+  assigning fields on a `default()` value, and scene types with the new
+  `new` constructors.
+- Default `ParseOptions::max_depth` lowered from 256 to 128, and heavy
+  builder helpers kept out of line: the deepest accepted document now needs
+  95 KiB of stack in release builds (was 207 KiB) and 239 KiB in debug (was
+  463 KiB). Documented in `ParseOptions::max_depth` and `SECURITY.md`.
+- `Transform` components are `f64` (constructors take `impl Into<f64>`):
+  composing large translations with scales no longer loses precision
+  (a `viewBox` at map coordinates around 1e7 was off by tens of pixels).
+
 ### Performance (phase 4)
 - Scan conversion is limited to each shape's horizontal extent and clears
   only touched accumulator cells (edges right of the target are collapsed
@@ -164,8 +192,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Layers composite in premultiplied 16-bit precision (deep opacity nesting
   is now accurate).
 
-## [0.1.0] - 2026-11-17
-
-### Added
-- Initial release: SVG parser, `VectorScene` emitter and anti-aliased CPU
-  rasterizer with zero dependencies.
+### Initial development snapshot (2026-11-17, not published)
+- SVG parser, `VectorScene` emitter and anti-aliased CPU rasterizer with
+  zero dependencies.

@@ -142,6 +142,7 @@ impl Pixmap {
 /// Resource limits applied while rasterizing. They bound memory and work
 /// for hostile scenes; legitimate documents stay far below them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RenderLimits {
     /// Maximum number of edges in a single flattened fill or stroke outline.
     /// Strokes exceeding it are retried with bevel joins and butt caps, and
@@ -170,8 +171,16 @@ impl Default for RenderLimits {
     }
 }
 
+setters!(RenderLimits {
+    max_path_edges: usize,
+    max_layer_depth: usize,
+    max_layer_bytes: usize,
+    max_scene_commands: usize,
+});
+
 /// Options for [`render_scene_with_options`].
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct RasterOptions<'a> {
     /// Curve flattening tolerance in device pixels (clamped to `0.01..=10`;
     /// non-positive or non-finite values mean the default `0.1`).
@@ -182,6 +191,12 @@ pub struct RasterOptions<'a> {
     /// stops at the next check and returns [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
 }
+
+setters!(RasterOptions<'a> {
+    tolerance: f32,
+    limits: RenderLimits,
+    cancel: Option<&'a AtomicBool>,
+});
 
 /// Renders a scene into a pixmap with default limits. `tolerance` is the
 /// curve flattening tolerance in device pixels.
@@ -620,8 +635,8 @@ impl Renderer<'_> {
             return Ok(None);
         }
         // Tile resolution: device pixels per pattern unit along each axis.
-        let sx = (total.a * total.a + total.b * total.b).sqrt();
-        let sy = (total.c * total.c + total.d * total.d).sqrt();
+        let sx = (total.a * total.a + total.b * total.b).sqrt() as f32;
+        let sy = (total.c * total.c + total.d * total.d).sqrt() as f32;
         let mut tw = (tw0 * sx).ceil();
         let mut th = (th0 * sy).ceil();
         if !(tw.is_finite() && th.is_finite()) {
@@ -1357,7 +1372,8 @@ fn blend_row(
             inv, p0, d, inv_len2, ..
         } => {
             let p = inv.apply(Point::new(x0 as f32 + 0.5, y as f32 + 0.5));
-            Some(((p - *p0).dot(*d) * inv_len2, (inv.a * d.x + inv.b * d.y) * inv_len2))
+            let step = (inv.a * d.x as f64 + inv.b * d.y as f64) as f32 * inv_len2;
+            Some(((p - *p0).dot(*d) * inv_len2, step))
         }
         _ => None,
     };

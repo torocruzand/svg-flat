@@ -35,6 +35,7 @@ pub enum LineJoin {
 
 /// Stroke parameters (in user units).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct StrokeStyle {
     /// Stroke width.
     pub width: f32,
@@ -49,6 +50,25 @@ pub struct StrokeStyle {
     /// Dash offset.
     pub dash_offset: f32,
 }
+
+impl StrokeStyle {
+    /// A solid stroke of `width` with default caps, joins and miter limit.
+    pub fn new(width: f32) -> Self {
+        StrokeStyle {
+            width,
+            ..StrokeStyle::default()
+        }
+    }
+}
+
+setters!(StrokeStyle {
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash_array: Arc<[f32]>,
+    dash_offset: f32,
+});
 
 impl Default for StrokeStyle {
     fn default() -> Self {

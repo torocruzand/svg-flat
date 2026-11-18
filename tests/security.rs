@@ -91,18 +91,12 @@ fn deep_nesting_is_rejected_without_stack_overflow() {
 #[test]
 fn node_limit() {
     let svg = format!("<svg>{}</svg>", "<rect/>".repeat(1000));
-    let opts = ParseOptions {
-        max_nodes: 500,
-        ..Default::default()
-    };
+    let opts = ParseOptions::default().max_nodes(500);
     assert!(matches!(
         SvgDocument::parse_with_options(&svg, &opts),
         Err(SvgError::TooManyNodes { limit: 500 })
     ));
-    let opts = ParseOptions {
-        max_input_bytes: 10,
-        ..Default::default()
-    };
+    let opts = ParseOptions::default().max_input_bytes(10);
     assert!(matches!(
         SvgDocument::parse_with_options(&svg, &opts),
         Err(SvgError::InputTooLarge { .. })
@@ -122,10 +116,7 @@ fn external_references_are_rejected() {
             matches!(SvgDocument::parse(svg), Err(SvgError::ExternalReference { .. })),
             "{svg}"
         );
-        let lenient = ParseOptions {
-            reject_external_references: false,
-            ..Default::default()
-        };
+        let lenient = ParseOptions::default().reject_external_references(false);
         let doc = SvgDocument::parse_with_options(svg, &lenient).unwrap();
         let _ = doc.render_rgba(8, 8, Color::BLACK);
     }

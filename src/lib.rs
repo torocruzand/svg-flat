@@ -1,39 +1,29 @@
-//! # svg4rust
-//!
-//! A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
-//! anti-aliased software rasterizer.
-//!
-//! * **Parse** an SVG document with [`SvgDocument::parse`]. Parsing is
-//!   hardened against malicious input: node, depth and reference-expansion
-//!   limits ([`ParseOptions`]), cyclic `<use>` detection, no entity
-//!   expansion, and rejection of external references.
-//! * **Flatten** it into a resolved draw list for GPU renderers with
-//!   [`SvgDocument::flatten`] → [`VectorScene`].
-//! * **Rasterize** it on the CPU with [`SvgDocument::render_rgba`] →
-//!   [`Pixmap`] (tight straight-alpha `RGBA8`).
-//!
-//! ```
-//! use svg4rust::{Color, SvgDocument};
-//!
-//! let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-//!     <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
-//! </svg>"#;
-//! let doc = SvgDocument::parse(svg).unwrap();
-//!
-//! // CPU: a 48x48 RGBA8 image, with `currentColor` = red.
-//! let pixmap = doc.render_rgba(48, 48, Color::rgb(255, 0, 0));
-//! assert_eq!(pixmap.data().len(), 48 * 48 * 4);
-//!
-//! // GPU: a resolved list of paths, paints and layers.
-//! let scene = doc.flatten(48, 48, Color::BLACK);
-//! assert!(!scene.commands.is_empty());
-//! ```
+// The README is the crate documentation (its Rust examples run as doctests).
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod color4;
 mod css;
 mod encoding;
+/// Generates builder-style setters (`options.field(value)`) for structs
+/// that are `#[non_exhaustive]` and therefore cannot be built with struct
+/// literals outside this crate.
+macro_rules! setters {
+    ($ty:ident $(<$lt:lifetime>)? { $($field:ident : $fty:ty),* $(,)? }) => {
+        impl $(<$lt>)? $ty $(<$lt>)? {
+            $(
+                #[doc = concat!("Sets the `", stringify!($field), "` field (builder style).")]
+                #[must_use]
+                pub fn $field(mut self, value: $fty) -> Self {
+                    self.$field = value;
+                    self
+                }
+            )*
+        }
+    };
+}
+
 pub mod filter;
 pub mod geometry;
 pub mod image;
@@ -173,12 +163,18 @@ impl std::error::Error for SvgError {}
 
 /// Limits and policies applied while parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseOptions {
     /// Maximum input size in bytes.
     pub max_input_bytes: usize,
     /// Maximum number of XML nodes (elements + text nodes).
     pub max_nodes: usize,
     /// Maximum nesting depth, both in the XML tree and through references.
+    ///
+    /// Rendering recurses once per level: budget roughly 1 KiB of stack per
+    /// level in release builds and 2 KiB in debug builds (the default of
+    /// 128 needs about 100 KiB / 250 KiB). Lower it when rendering on
+    /// threads with small stacks.
     pub max_depth: usize,
     /// Maximum total weight after expanding all `<use>` and `clip-path`
     /// references. Every element weighs 1 plus 1 per 16 bytes of geometry
@@ -199,7 +195,7 @@ impl Default for ParseOptions {
         ParseOptions {
             max_input_bytes: 64 * 1024 * 1024,
             max_nodes: 1_000_000,
-            max_depth: 256,
+            max_depth: 128,
             max_expanded_nodes: 8_000_000,
             max_attributes: 1024,
             max_css_work: 50_000_000,
@@ -208,9 +204,29 @@ impl Default for ParseOptions {
     }
 }
 
+setters!(ParseOptions {
+    max_input_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    max_expanded_nodes: usize,
+    max_attributes: usize,
+    max_css_work: usize,
+    reject_external_references: bool,
+});
+
+setters!(RenderOptions<'a> {
+    tolerance: f32,
+    glyph_outliner: Option<&'a dyn GlyphOutliner>,
+    limits: RenderLimits,
+    cancel: Option<&'a AtomicBool>,
+    image_decoder: Option<&'a dyn ImageDecoder>,
+    languages: &'a [&'a str],
+});
+
 /// Options for [`SvgDocument::flatten_with_options`] and
 /// [`SvgDocument::render_rgba_with_options`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct RenderOptions<'a> {
     /// Curve flattening tolerance in device pixels (CPU rasterizer).
     pub tolerance: f32,

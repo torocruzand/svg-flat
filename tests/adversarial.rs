@@ -3,20 +3,11 @@
 //! is rejected or completes within generous bounds.
 
 use std::fmt::Write;
+mod common;
+
+use common::timed;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
 use svg4rust::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
-
-/// Generous wall-clock bound: these cases took seconds to minutes (or
-/// exhausted memory) before hardening and take milliseconds after.
-const BOUND: Duration = Duration::from_secs(10);
-
-fn timed<T>(f: impl FnOnce() -> T) -> T {
-    let t = Instant::now();
-    let out = f();
-    assert!(t.elapsed() < BOUND, "took {:?}", t.elapsed());
-    out
-}
 
 #[test]
 fn offscreen_curve_excursions_are_culled() {
@@ -50,7 +41,9 @@ fn deep_opacity_nesting_uses_bounded_layers() {
     s.push_str(r#"<rect width="10" height="10" fill="blue"/>"#);
     s.push_str(&"</g>".repeat(250));
     s.push_str("</svg>");
-    let doc = SvgDocument::parse(&s).unwrap();
+    // Deeper than the default max_depth (128): opt in explicitly.
+    let opts = ParseOptions::default().max_depth(300);
+    let doc = SvgDocument::parse_with_options(&s, &opts).unwrap();
     let pm = timed(|| doc.render_rgba(512, 512, Color::BLACK));
     // 0.99^250 ≈ 0.081 => alpha ≈ 21.
     let a = pm.pixel(256, 256).unwrap().a;
@@ -62,13 +55,7 @@ fn layer_memory_budget_degrades_gracefully() {
     let svg =
         r#"<svg viewBox="0 0 10 10"><g opacity="0.5"><g opacity="0.5"><rect width="10" height="10"/></g></g></svg>"#;
     let doc = SvgDocument::parse(svg).unwrap();
-    let opts = RenderOptions {
-        limits: RenderLimits {
-            max_layer_bytes: 64 * 64 * 4, // only the base canvas fits
-            ..RenderLimits::default()
-        },
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_layer_bytes(64 * 64 * 4)); // only the base canvas fits
     let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
     // Opacity is still applied (0.25), just per draw instead of per group.
     let a = pm.pixel(32, 32).unwrap().a;
@@ -133,10 +120,7 @@ fn css_fan_out_hits_work_budget() {
         let _ = write!(s, r#"<rect class="{class_attr}"/>"#);
     }
     s.push_str("</svg>");
-    let opts = ParseOptions {
-        max_css_work: 100_000,
-        ..ParseOptions::default()
-    };
+    let opts = ParseOptions::default().max_css_work(100_000);
     let err = timed(|| SvgDocument::parse_with_options(&s, &opts)).unwrap_err();
     assert_eq!(err, SvgError::StyleTooComplex { limit: 100_000 });
     // With the default budget it parses fine.
@@ -218,10 +202,7 @@ fn long_dash_arrays_are_rejected() {
 fn rendering_is_cancellable() {
     let doc = SvgDocument::parse(r#"<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#).unwrap();
     let cancel = AtomicBool::new(true);
-    let opts = RenderOptions {
-        cancel: Some(&cancel),
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().cancel(Some(&cancel));
     assert_eq!(
         doc.render_rgba_with_options(64, 64, Color::BLACK, &opts),
         Err(SvgError::Cancelled)
@@ -236,13 +217,7 @@ fn fill_edge_budget_skips_monster_paths() {
     }
     s.push_str(r#""/></svg>"#);
     let doc = SvgDocument::parse(&s).unwrap();
-    let opts = RenderOptions {
-        limits: RenderLimits {
-            max_path_edges: 1000,
-            ..RenderLimits::default()
-        },
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_path_edges(1000));
     let pm = doc.render_rgba_with_options(32, 32, Color::BLACK, &opts).unwrap();
     assert!(pm.data().iter().all(|&b| b == 0), "over-budget fill must be skipped");
 }
@@ -291,13 +266,7 @@ fn deep_mask_chains_and_mask_floods_are_bounded() {
 fn over_budget_masked_layer_is_hidden_not_revealed() {
     let svg = r##"<svg viewBox="0 0 10 10"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="10" fill="black"/></mask><rect width="10" height="10" fill="red" mask="url(#m)"/></svg>"##;
     let doc = SvgDocument::parse(svg).unwrap();
-    let opts = RenderOptions {
-        limits: RenderLimits {
-            max_layer_bytes: 64 * 64 * 8, // only the base canvas fits
-            ..RenderLimits::default()
-        },
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_layer_bytes(64 * 64 * 8)); // only the base canvas fits
     let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
     assert!(pm.data().iter().all(|&b| b == 0), "a black mask must hide the element");
 }
@@ -380,13 +349,7 @@ fn scene_command_budget_caps_amplification() {
     s.push_str(&r##"<use href="#r"/>"##.repeat(1000));
     s.push_str("</svg>");
     let doc = SvgDocument::parse(&s).unwrap();
-    let opts = RenderOptions {
-        limits: RenderLimits {
-            max_scene_commands: 100,
-            ..RenderLimits::default()
-        },
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_scene_commands(100));
     let scene = doc.flatten_with_options(10, 10, Color::BLACK, &opts);
     let draws = scene
         .commands
@@ -417,9 +380,9 @@ fn backtracking_selectors_are_budgeted() {
     let mut s = String::from("<svg><style>");
     s.push_str(&"g ".repeat(30));
     s.push_str("rect.miss { fill: red }</style>");
-    s.push_str(&"<g>".repeat(250));
+    s.push_str(&"<g>".repeat(120));
     s.push_str(&r#"<rect class="miss"/>"#.repeat(200));
-    s.push_str(&"</g>".repeat(250));
+    s.push_str(&"</g>".repeat(120));
     s.push_str("</svg>");
     let r = timed(|| SvgDocument::parse(&s));
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
@@ -440,10 +403,10 @@ struct TinyOutliner;
 impl svg4rust::GlyphOutliner for TinyOutliner {
     fn outline(&self, req: &svg4rust::TextRequest<'_>) -> Option<svg4rust::TextOutline> {
         let n = req.text.chars().count() as f32;
-        Some(svg4rust::TextOutline {
-            path: svg4rust::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
-            advance: n,
-        })
+        Some(svg4rust::TextOutline::new(
+            svg4rust::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
+            n,
+        ))
     }
 }
 
@@ -460,10 +423,7 @@ fn per_glyph_text_floods_are_bounded() {
         "y".repeat(n)
     );
     let doc = SvgDocument::parse(&s).unwrap();
-    let opts = RenderOptions {
-        glyph_outliner: Some(&TinyOutliner),
-        ..RenderOptions::default()
-    };
+    let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
     timed(|| doc.render_rgba_with_options(128, 128, Color::BLACK, &opts).unwrap());
 }
 
@@ -528,4 +488,31 @@ fn crossing_sort_worst_cases_are_bounded() {
     s.push_str(r#""/></svg>"#);
     let doc = SvgDocument::parse(&s).unwrap();
     timed(|| doc.render_rgba(512, 512, Color::BLACK));
+}
+
+#[test]
+fn maximum_nesting_fits_a_small_thread_stack() {
+    // The deepest document the default limits accept (nested groups, each
+    // with opacity and a mask) must render on a 512 KiB thread.
+    // Expanded depth = svg + groups + rect, plus the mask subtree (mask,
+    // rect) referenced from the innermost group.
+    let depth = ParseOptions::default().max_depth - 4;
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 10 10"><defs><mask id="m"><rect width="10" height="10" fill="white"/></mask></defs>"#,
+    );
+    s.push_str(&r#"<g opacity="0.99" mask="url(#m)">"#.repeat(depth));
+    s.push_str(r#"<rect width="10" height="10"/>"#);
+    s.push_str(&"</g>".repeat(depth));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || doc.render_rgba(64, 64, Color::BLACK))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(pm.width(), 64);
+    // One level more than the limit is rejected at parse time.
+    let deep = format!("<svg>{}{}</svg>", "<g>".repeat(200), "</g>".repeat(200));
+    assert!(matches!(SvgDocument::parse(&deep), Err(SvgError::TooDeep { .. })));
 }

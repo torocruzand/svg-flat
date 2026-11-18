@@ -1,6 +1,8 @@
 //! Input formats: `.svgz` (gzip), text encodings, and decompression attacks.
 
-use std::time::{Duration, Instant};
+mod common;
+
+use std::time::Instant;
 use svg4rust::{Color, ParseOptions, SvgDocument, SvgError};
 
 const SVG: &[u8] = include_bytes!("data/settings.svg");
@@ -20,12 +22,9 @@ fn zip_bomb_is_rejected_quickly() {
     let t = Instant::now();
     let err = SvgDocument::from_bytes(BOMB).unwrap_err();
     assert!(matches!(err, SvgError::InputTooLarge { .. }), "{err:?}");
-    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(t.elapsed() < common::time_bound());
     // A tighter limit stops even earlier.
-    let opts = ParseOptions {
-        max_input_bytes: 4096,
-        ..ParseOptions::default()
-    };
+    let opts = ParseOptions::default().max_input_bytes(4096);
     assert_eq!(
         SvgDocument::from_bytes_with_options(BOMB, &opts).unwrap_err(),
         SvgError::InputTooLarge { limit: 4096 }
