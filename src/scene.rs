@@ -552,6 +552,31 @@ fn hue_rotate_matrix(deg: f32) -> [f32; 20] {
 }
 
 /// Splits `a(…) b(…)` into (name, args) pairs, honouring nested parens.
+/// Checks the argument syntax of one entry of a `filter` list (`url()` and
+/// the CSS filter functions). Unknown functions are invalid.
+fn css_filter_syntax_ok(name: &str, args: &str) -> bool {
+    let a = args.trim();
+    let amount = || {
+        a.is_empty()
+            || a.strip_suffix('%')
+                .map_or_else(|| parse_single_number(a), parse_single_number)
+                .is_some_and(|v| v >= 0.0)
+    };
+    match name {
+        "url" => true,
+        "blur" => a.is_empty() || Length::parse(a).is_some_and(|l| l.value >= 0.0),
+        "grayscale" | "sepia" | "saturate" | "invert" | "opacity" | "brightness" | "contrast" => amount(),
+        // An angle needs a unit, except zero.
+        "hue-rotate" => {
+            a.is_empty()
+                || parse_single_number(a) == Some(0.0)
+                || (a.ends_with(char::is_alphabetic) && parse_angle(a).is_some())
+        }
+        "drop-shadow" => true,
+        _ => false,
+    }
+}
+
 fn split_functions(s: &str) -> Option<Vec<(&str, &str)>> {
     let mut out = Vec::new();
     let mut rest = s.trim();
@@ -2503,7 +2528,13 @@ impl Builder<'_, '_> {
             .node_bbox(id, vp, depth)
             .filter(|b| b.width() >= 0.0 && b.height() >= 0.0);
         let mut chain = FilterChain::default();
-        for (name, args) in split_functions(value)? {
+        let funcs = split_functions(value)?;
+        // CSS: one malformed filter function makes the whole property
+        // invalid, so no filter applies.
+        if !funcs.iter().all(|&(name, args)| css_filter_syntax_ok(name, args)) {
+            return Some(None);
+        }
+        for (name, args) in funcs {
             if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
                 return None;
             }

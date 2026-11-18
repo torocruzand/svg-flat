@@ -1301,3 +1301,31 @@ fn symbol_group_effects_apply() {
     assert_eq!(px(&pm, 2, 5)[3], 255);
     assert_eq!(px(&pm, 7, 5)[3], 0);
 }
+
+#[test]
+fn invalid_filter_function_list_is_ignored() {
+    let draw = |f: &str| {
+        let svg = format!(
+            r#"<svg width="10" height="10"><rect width="10" height="10" fill="rgb(46,139,87)" filter="{f}"/></svg>"#
+        );
+        px(&render(&svg, 10, 10), 5, 5)
+    };
+    let plain = [46, 139, 87, 255];
+    for f in [
+        "hue-rotate(45)",
+        "grayscale() hue-rotate(random) opacity(0.5)",
+        "opacity(-1)",
+        "frobnicate(1)",
+        "blur(-2)",
+    ] {
+        assert!(near(draw(f), plain, 1), "{f}: {:?}", draw(f));
+    }
+    for f in [
+        "hue-rotate(45deg)",
+        "grayscale()",
+        "opacity(50%)",
+        "hue-rotate(0) invert()",
+    ] {
+        assert!(!near(draw(f), plain, 4), "{f}");
+    }
+}
