@@ -1353,3 +1353,18 @@ fn mask_color_interpolation_linear_rgb() {
     let lin = draw(r#"color-interpolation="linearRGB""#);
     assert!((53..=57).contains(&lin), "{lin}");
 }
+
+#[test]
+fn root_transform_applies_after_view_box_about_center() {
+    // scale(0.5) about the canvas center: the 20×20 canvas content shrinks to 5..15.
+    let svg = r#"<svg width="20" height="20" viewBox="0 0 10 10" transform="scale(0.5)"><rect width="10" height="10"/></svg>"#;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 4, 10)[3], 0);
+    assert_eq!(px(&pm, 6, 10)[3], 255);
+    assert_eq!(px(&pm, 14, 14)[3], 255);
+    assert_eq!(px(&pm, 16, 10)[3], 0);
+    let svg = r#"<svg width="20" height="20" transform="translate(5 0)" transform-origin="0 0"><rect width="5" height="5"/></svg>"#;
+    let pm = render(svg, 40, 40);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+    assert_eq!(px(&pm, 15, 5)[3], 255);
+}

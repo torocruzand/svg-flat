@@ -1181,8 +1181,21 @@ impl Builder<'_, '_> {
         if doc.prop(root, "display") == Some("none") {
             return;
         }
-        let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
-        let t = base * self.transform_attr(root);
+        let ar = doc.aspect_ratio();
+        // The root `transform` applies in the canvas, after the viewBox
+        // mapping; as for any CSS box its origin defaults to the center.
+        let root_t = self.transform_with_origin(root, (dw, dh), Some("50% 50%"));
+        let t = if root_t.is_identity() || !(dw > 0.0 && dh > 0.0) {
+            view_box_transform(&vb, ar, w, h)
+        } else {
+            let canvas = ViewBox {
+                x: 0.0,
+                y: 0.0,
+                width: dw,
+                height: dh,
+            };
+            view_box_transform(&canvas, ar, w, h) * root_t * view_box_transform(&vb, ar, dw, dh)
+        };
         let style = self.cascade(&Style::initial(color), root, vp);
         let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
@@ -1247,6 +1260,13 @@ impl Builder<'_, '_> {
     /// around `transform-origin` (lengths or keywords; percentages refer to
     /// the root viewport, the SVG `view-box` reference box).
     fn transform_attr(&self, id: NodeId) -> Transform {
+        let (vw, vh) = self.root_size;
+        self.transform_with_origin(id, (vw, vh), None)
+    }
+
+    /// The `transform` of `id` about its `transform-origin` (resolved
+    /// against `reference`, defaulting to `default_origin` or `0 0`).
+    fn transform_with_origin(&self, id: NodeId, reference: (f32, f32), default_origin: Option<&str>) -> Transform {
         let doc = self.doc;
         let Some(t) = doc
             .prop(id, "transform")
@@ -1255,8 +1275,12 @@ impl Builder<'_, '_> {
         else {
             return Transform::IDENTITY;
         };
-        let (vw, vh) = self.root_size;
-        with_origin(t, doc.prop(id, "transform-origin"), (vw, vh), (0.0, 0.0))
+        with_origin(
+            t,
+            doc.prop(id, "transform-origin").or(default_origin),
+            reference,
+            (0.0, 0.0),
+        )
     }
 
     fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
