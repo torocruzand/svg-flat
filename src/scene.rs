@@ -3062,21 +3062,35 @@ impl Builder<'_, '_> {
                         .into_iter()
                         .take(crate::filter::MAX_KERNEL * crate::filter::MAX_KERNEL + 1)
                         .collect();
-                    FilterKind::ConvolveMatrix {
-                        input: input("in", chain),
-                        order_x: ox,
-                        order_y: oy,
-                        kernel,
-                        divisor: num("divisor", 0.0),
-                        bias: num("bias", 0.0),
-                        target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
-                        target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
-                        edge: match fa("edgeMode").map(str::trim) {
-                            Some("wrap") => EdgeMode::Wrap,
-                            Some("none") => EdgeMode::None,
-                            _ => EdgeMode::Duplicate,
-                        },
-                        preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                    // An explicit zero divisor or a target outside the kernel
+                    // is an error: transparent output.
+                    let target_ok = |n: &str, order: usize| {
+                        fa(n)
+                            .and_then(parse_single_number)
+                            .is_none_or(|v| v >= 0.0 && v < order as f32 && v.fract() == 0.0)
+                    };
+                    if fa("divisor").and_then(parse_single_number) == Some(0.0)
+                        || !target_ok("targetX", ox)
+                        || !target_ok("targetY", oy)
+                    {
+                        FilterKind::Unsupported
+                    } else {
+                        FilterKind::ConvolveMatrix {
+                            input: input("in", chain),
+                            order_x: ox,
+                            order_y: oy,
+                            kernel,
+                            divisor: num("divisor", 0.0),
+                            bias: num("bias", 0.0),
+                            target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
+                            target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
+                            edge: match fa("edgeMode").map(str::trim) {
+                                Some("wrap") => EdgeMode::Wrap,
+                                Some("none") => EdgeMode::None,
+                                _ => EdgeMode::Duplicate,
+                            },
+                            preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                        }
                     }
                 }
                 "feDisplacementMap" => {

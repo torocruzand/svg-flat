@@ -1569,3 +1569,18 @@ fn composite_lighter_adds() {
     let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="rgb(0,128,0)"/><feComposite operator="lighter" in2="SourceGraphic"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
     assert!(near(px(&render(svg, 4, 4), 2, 2), [255, 128, 0, 255], 1));
 }
+
+#[test]
+fn convolve_matrix_errors_are_transparent() {
+    for attrs in [
+        r#"divisor="0""#,
+        r#"targetX="-1""#,
+        r#"targetY="3""#,
+        r#"targetX="1.5""#,
+    ] {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feConvolveMatrix kernelMatrix="0 0 0 0 1 0 0 0 0" {attrs}/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#
+        );
+        assert_eq!(px(&render(&svg, 4, 4), 2, 2)[3], 0, "{attrs}");
+    }
+}
