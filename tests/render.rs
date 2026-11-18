@@ -1170,3 +1170,19 @@ fn large_coordinate_offsets_stay_precise() {
     assert_eq!(px(&pm, 100, 200)[3], 0);
     assert_eq!(px(&pm, 310, 200)[3], 0);
 }
+
+#[test]
+fn gradient_stops_interpolate_unpremultiplied() {
+    // Transparent white fading to opaque blue: half-way the color is the
+    // mean of white and blue (light blue) at 50% alpha, not pure blue.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="101" height="1"><linearGradient id="g" gradientUnits="userSpaceOnUse" x2="101">
+                 <stop offset="0" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="blue"/>
+               </linearGradient><rect width="101" height="1" fill="url(#g)"/></svg>"#
+        ),
+        101,
+        1,
+    );
+    assert!(near(px(&pm, 50, 0), [128, 128, 255, 128], 3), "{:?}", px(&pm, 50, 0));
+}

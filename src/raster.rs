@@ -1761,7 +1761,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
-/// (O(stops + LUT_SIZE)), interpolating premultiplied colors.
+/// (O(stops + LUT_SIZE)).
 fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
     let Some((first, last)) = stops.first().zip(stops.last()) else {
         return vec![[0.0; 4]; LUT_SIZE];
@@ -1785,12 +1785,17 @@ fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
         } else {
             1.0
         };
-        let (a, b) = (premul(s0.color), premul(s1.color));
+        // SVG gradients interpolate unpremultiplied color (as resvg and
+        // the major browsers do), then premultiply: a transparent white
+        // stop fading into blue tints the middle of the ramp.
+        let (a, b) = (s0.color, s1.color);
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k) / 255.0;
+        let alpha = mix(a.a, b.a);
         [
-            a[0] + (b[0] - a[0]) * k,
-            a[1] + (b[1] - a[1]) * k,
-            a[2] + (b[2] - a[2]) * k,
-            a[3] + (b[3] - a[3]) * k,
+            mix(a.r, b.r) * alpha,
+            mix(a.g, b.g) * alpha,
+            mix(a.b, b.b) * alpha,
+            alpha,
         ]
     })
 }
