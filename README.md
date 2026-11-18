@@ -8,6 +8,14 @@
 A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
 anti-aliased software rasterizer.
 
+> [!NOTE]
+> This project was created using "vibe coding": its code, tests and
+> documentation were written by an AI coding assistant
+> ([Claude Code](https://claude.com/claude-code)) under the maintainer's
+> direction. Every change goes through unit, pixel, adversarial and fuzz
+> testing, but please review it as you would any new dependency before
+> relying on it in production.
+
 - **Zero dependencies.** `[dependencies]` is empty. The XML tokenizer, CSS
   color/style resolver, path parser, affine math, Bézier flattening, stroker
   and rasterizer are all written against `std`.
