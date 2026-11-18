@@ -627,6 +627,7 @@ impl SvgDocument {
             if let NodeKind::Element { name, attrs } = &self.nodes[id].kind {
                 for a in attrs {
                     if let Some(pn) = style::presentation_name(&a.name)
+                        && !style::CSS_ONLY_PROPERTIES.contains(&pn)
                         && a.value.len() <= style::MAX_PROPERTY_LEN
                     {
                         set_prop(&mut list, pn, &Arc::from(a.value.trim()));

@@ -1186,3 +1186,39 @@ fn gradient_stops_interpolate_unpremultiplied() {
     );
     assert!(near(px(&pm, 50, 0), [128, 128, 255, 128], 3), "{:?}", px(&pm, 50, 0));
 }
+
+#[test]
+fn css_only_properties_ignore_attributes() {
+    // `mix-blend-mode` and `isolation` are CSS properties, not presentation
+    // attributes: as attributes they must have no effect.
+    let mk = |attr: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="yellow"/><rect width="1" height="1" fill="blue" {attr}/></svg>"#
+            ),
+            1,
+            1,
+        );
+        px(&pm, 0, 0)
+    };
+    assert_eq!(
+        mk(r#"mix-blend-mode="multiply""#),
+        [0, 0, 255, 255],
+        "attribute ignored"
+    );
+    assert_eq!(
+        mk(r#"style="mix-blend-mode: multiply""#),
+        [0, 0, 0, 255],
+        "property applies"
+    );
+    // An `isolation` attribute does not isolate: the child still blends
+    // with the backdrop outside the group.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="yellow"/><g isolation="isolate"><rect width="1" height="1" fill="blue" style="mix-blend-mode: multiply"/></g></svg>"#
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 0, 255]);
+}
