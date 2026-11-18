@@ -1,6 +1,6 @@
 # Security policy
 
-svg4rust is designed to process **untrusted SVG files**. Any input that
+svg-std is designed to process **untrusted SVG files**. Any input that
 makes it panic, hang, use unbounded memory, or access anything outside the
 document is a security bug.
 
@@ -11,7 +11,7 @@ Only the latest released version receives security fixes until 1.0.
 ## Reporting a vulnerability
 
 Please report privately through GitHub's
-[private vulnerability reporting](https://github.com/torocruzand/svg4rust/security/advisories/new).
+[private vulnerability reporting](https://github.com/torocruzand/svg-std/security/advisories/new).
 Include:
 
 - the SVG (or a generator script) that triggers the issue,

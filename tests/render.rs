@@ -1,15 +1,15 @@
 //! Analytic rendering tests: expected pixel values are derived from geometry,
 //! not from previously rendered output.
 
-use svg4rust::{
+use svg_std::{
     Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOutline, TextRequest,
 };
 
-fn render(svg: &str, w: u32, h: u32) -> svg4rust::Pixmap {
+fn render(svg: &str, w: u32, h: u32) -> svg_std::Pixmap {
     SvgDocument::parse(svg).expect("parse").render_rgba(w, h, Color::BLACK)
 }
 
-fn px(pm: &svg4rust::Pixmap, x: u32, y: u32) -> [u8; 4] {
+fn px(pm: &svg_std::Pixmap, x: u32, y: u32) -> [u8; 4] {
     let c = pm.pixel(x, y).unwrap();
     [c.r, c.g, c.b, c.a]
 }
@@ -18,7 +18,7 @@ fn near(a: [u8; 4], b: [u8; 4], tol: u8) -> bool {
     a.iter().zip(b.iter()).all(|(x, y)| x.abs_diff(*y) <= tol)
 }
 
-fn alpha_sum(pm: &svg4rust::Pixmap) -> f64 {
+fn alpha_sum(pm: &svg_std::Pixmap) -> f64 {
     pm.data().as_chunks::<4>().0.iter().map(|p| p[3] as f64 / 255.0).sum()
 }
 

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         **Security issues** (panics, hangs, memory blow-ups triggered by an SVG) must be reported privately:
-        see [SECURITY.md](https://github.com/torocruzand/svg4rust/blob/main/SECURITY.md).
+        see [SECURITY.md](https://github.com/torocruzand/svg-std/blob/main/SECURITY.md).
   - type: textarea
     id: svg
     attributes:
@@ -19,7 +19,7 @@ body:
     id: code
     attributes:
       label: Code
-      description: How you call svg4rust (output size, options).
+      description: How you call svg-std (output size, options).
       render: rust
   - type: textarea
     id: expected
@@ -31,5 +31,5 @@ body:
   - type: input
     id: version
     attributes:
-      label: svg4rust version and Rust version
-      placeholder: "svg4rust 0.1.0, rustc 1.100.0"
+      label: svg-std version and Rust version
+      placeholder: "svg-std 0.1.0, rustc 1.100.0"

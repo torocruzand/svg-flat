@@ -3,7 +3,7 @@
 mod common;
 
 use std::time::Instant;
-use svg4rust::{Color, ParseOptions, SvgDocument, SvgError};
+use svg_std::{Color, ParseOptions, SvgDocument, SvgError};
 
 const SVG: &[u8] = include_bytes!("data/settings.svg");
 const SVGZ: &[u8] = include_bytes!("data/settings.svgz");

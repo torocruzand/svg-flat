@@ -11,6 +11,14 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Changed (rename)
+- The crate is renamed from `svg4rust` to **`svg-std`** (`use svg_std::…`)
+  and the repository moved to `github.com/torocruzand/svg-std`: the name
+  states its defining property (built on `std` only, no dependencies, no
+  `unsafe`) and avoids the `4rust` suffix usually used for bindings. The
+  test time-scale variable is now `SVG_STD_TEST_TIME_SCALE`, and the logos
+  were replaced.
+
 ### Added (phase 6: CI and test infrastructure)
 - `fuzz/`: the grammar-based fuzzer as an unpublished std-only crate.
 - CI: wasm32 build, 20k-case fuzz smoke test per PR, coverage report, and

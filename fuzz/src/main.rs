@@ -1,4 +1,4 @@
-//! Grammar-based and mutation fuzzer for svg4rust (std only, never published).
+//! Grammar-based and mutation fuzzer for svg-std (std only, never published).
 //!
 //! Generates random SVG documents from a grammar covering every supported
 //! element, attribute family and CSS feature, mutates half of them at the
@@ -12,7 +12,7 @@
 use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
-use svg4rust::{Color, RenderOptions, SvgDocument};
+use svg_std::{Color, RenderOptions, SvgDocument};
 
 struct Rng(u64);
 impl Rng {
