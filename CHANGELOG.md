@@ -11,6 +11,35 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 9: remaining features)
+- Filters: `feDiffuseLighting` and `feSpecularLighting` with
+  `feDistantLight`, `fePointLight` and `feSpotLight` (`LightSource`), and
+  `feImage` for local elements and `data:` images (`FilterKind::Image`;
+  at most 4 rendered per filter, nesting capped at 2, cycles rejected).
+  `feComposite operator="lighter"`.
+- CSS: `:not()`, `:is()`, `:where()`, `:nth-child()`, `:nth-last-child()`,
+  `:nth-of-type()`, `:nth-last-of-type()`, `:first-of-type`,
+  `:last-of-type`, `:only-of-type` (sibling positions precomputed in
+  O(n)), and `@media` queries with `prefers-color-scheme`
+  (`ParseOptions::color_scheme`, `ColorScheme`).
+- `color-interpolation: linearRGB` on gradients
+  (`LinearGradient::linear_rgb`, `RadialGradient::linear_rgb`).
+- Encodings: Windows-1250, Windows-1251, ISO-8859-2, ISO-8859-15, KOI8-R.
+- `ParseOptions::reject_cyclic_references(false)`: an opt-in lenient
+  policy that renders cyclic documents, cutting each cycle where it
+  closes.
+- Reference suite: 86.3% of the non-text resvg tests match (was 79.6%).
+
+### Fixed (phase 9)
+- Element `opacity` is applied after a filter, and only once with a
+  blend mode (it was folded into the paint in both cases).
+- Filter errors follow other renderers: an unknown `in` reads the
+  default input; a zero or negative `feMorphology` radius passes the
+  input through; an explicit zero `divisor` or an out-of-range target in
+  `feConvolveMatrix` gives transparent output; `feColorMatrix saturate`
+  is clamped to 0..1; `currentColor` in `flood-color` and
+  `lighting-color` resolves within the filter.
+
 ### Changed (rename to svg-flat)
 - The crate is renamed from `svg-std` to **`svg-flat`** (`use svg_flat::…`)
   and the repository moved to `github.com/torocruzand/svg-flat`: `-std`

@@ -103,7 +103,7 @@ Without an outliner, text is skipped.
 |---|---|
 | Entity expansion ("billion laughs" via `<!ENTITY>`) | DOCTYPE is skipped. Only the five predefined entities and numeric references are decoded. |
 | Reference expansion (`<use>` fan-out) | The expanded size of the reference graph is computed exactly (memoized) and capped by `max_expanded_nodes`. |
-| Cycles (`<use>`, `clip-path`, gradient `href`) | Detected at parse time: `SvgError::CyclicReference` |
+| Cycles (`<use>`, `clip-path`, `mask`, markers, patterns, filters, `feImage`, gradient `href`) | Detected at parse time: `SvgError::CyclicReference`. Opt-in `ParseOptions::reject_cyclic_references(false)` renders them instead, cutting each cycle where it closes. |
 | Stack overflow | The XML parser and validator don't recurse. Nesting depth, including through references, is capped by `max_depth`. |
 | External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes`. CRC-32 is verified and Huffman tables are validated strictly. |
