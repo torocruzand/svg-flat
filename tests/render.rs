@@ -1222,3 +1222,45 @@ fn css_only_properties_ignore_attributes() {
     );
     assert_eq!(px(&pm, 0, 0), [0, 0, 0, 255]);
 }
+
+#[test]
+fn transform_origin_keywords_and_paint_servers() {
+    // One-value `center` centers on both axes; `bottom` alone sets y.
+    let rotate = |origin: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="20" height="20"><rect x="8" y="8" width="4" height="2" transform="rotate(180)" transform-origin="{origin}"/></svg>"#
+            ),
+            20,
+            20,
+        )
+    };
+    // rotate(180) around (10, 10): (8..12, 8..10) -> (8..12, 10..12)
+    let c = rotate("center");
+    assert_eq!(px(&c, 10, 11)[3], 255);
+    assert_eq!(px(&c, 10, 9)[3], 0);
+    // around (10, 20) ("bottom" = center bottom): -> (8..12, 30..32), off canvas
+    assert!(rotate("bottom").data().iter().all(|&b| b == 0));
+    // around (0, 10) ("left"): -> (-12..-8, 10..12), off canvas
+    assert!(rotate("left").data().iter().all(|&b| b == 0));
+    // keyword order may be swapped: "top left" == "left top" == (0, 0)
+    assert_eq!(rotate("top left"), rotate("left top"));
+
+    // On a gradient in bounding-box units, "center" is the middle of the box:
+    // a horizontal ramp flipped by scale(-1, 1) around it runs right to left.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="10" height="1"><linearGradient id="g" gradientTransform="scale(-1 1)" transform-origin="center">
+                 <stop offset="0" stop-color="black"/><stop offset="1" stop-color="white"/></linearGradient>
+               <rect width="10" height="1" fill="url(#g)"/></svg>"#
+        ),
+        10,
+        1,
+    );
+    assert!(
+        px(&pm, 0, 0)[0] > 200 && px(&pm, 9, 0)[0] < 55,
+        "{:?} {:?}",
+        px(&pm, 0, 0),
+        px(&pm, 9, 0)
+    );
+}

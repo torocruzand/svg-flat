@@ -609,6 +609,47 @@ fn split_css_tokens(s: &str) -> Vec<&str> {
     out
 }
 
+/// Parses a CSS `transform-origin` (one or two values; keywords or
+/// lengths, in either order for keywords) into a point, resolving
+/// percentages and keywords against `reference` (width, height). A third
+/// (z) value is ignored. Returns `None` if the value is invalid.
+fn parse_origin(value: &str, reference: (f32, f32)) -> Option<(f32, f32)> {
+    let parts: Vec<&str> = value.split_ascii_whitespace().take(4).collect();
+    let is_x_kw = |p: &str| matches!(p, "left" | "right");
+    let is_y_kw = |p: &str| matches!(p, "top" | "bottom");
+    let (x, y) = match parts.as_slice() {
+        [] => return None,
+        [one] if is_y_kw(one) => ("center", *one),
+        [one] => (*one, "center"),
+        [a, b, ..] if is_y_kw(a) || is_x_kw(b) => (*b, *a),
+        [a, b, ..] => (*a, *b),
+    };
+    let axis = |v: &str, r: f32, start: &str, end: &str| -> Option<f32> {
+        match v {
+            "center" => Some(r / 2.0),
+            _ if v == start => Some(0.0),
+            _ if v == end => Some(r),
+            _ => Length::parse(v).map(|l| l.resolve(16.0, r)).filter(|v| v.is_finite()),
+        }
+    };
+    Some((
+        axis(x, reference.0, "left", "right")?,
+        axis(y, reference.1, "top", "bottom")?,
+    ))
+}
+
+/// Applies `transform-origin` to a transform: `T(o) · t · T(-o)`.
+fn with_origin(t: Transform, origin: Option<&str>, reference: (f32, f32), offset: (f32, f32)) -> Transform {
+    let Some((ox, oy)) = origin.and_then(|v| parse_origin(v, reference)) else {
+        return t;
+    };
+    let (ox, oy) = (ox + offset.0, oy + offset.1);
+    if ox == 0.0 && oy == 0.0 {
+        return t;
+    }
+    Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
+}
+
 /// Parses `paint-order` (`normal`, or a permutation prefix of
 /// `fill`/`stroke`/`markers`; omitted items follow in default order).
 fn parse_paint_order(s: &str) -> Option<[u8; 3]> {
@@ -1185,25 +1226,8 @@ impl Builder<'_, '_> {
         else {
             return Transform::IDENTITY;
         };
-        let Some(origin) = doc.prop(id, "transform-origin") else {
-            return t;
-        };
         let (vw, vh) = self.root_size;
-        let mut parts = origin.split_ascii_whitespace();
-        let axis = |v: Option<&str>, reference: f32| -> f32 {
-            match v {
-                Some("left" | "top") | None => 0.0,
-                Some("center") => reference / 2.0,
-                Some("right" | "bottom") => reference,
-                Some(l) => Length::parse(l).map_or(0.0, |l| l.resolve(16.0, reference)),
-            }
-        };
-        let ox = axis(parts.next(), vw);
-        let oy = axis(parts.next(), vh);
-        if !(ox.is_finite() && oy.is_finite()) || (ox == 0.0 && oy == 0.0) {
-            return t;
-        }
-        Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
+        with_origin(t, doc.prop(id, "transform-origin"), (vw, vh), (0.0, 0.0))
     }
 
     fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
@@ -1887,6 +1911,13 @@ impl Builder<'_, '_> {
             }
         };
         let transform = attr("patternTransform").and_then(Transform::parse).unwrap_or_default();
+        // transform-origin: the bounding box for objectBoundingBox patterns
+        // (the tile is already in user space), the viewport otherwise.
+        let (reference, offset) = match (bbox_units, bbox) {
+            (true, Some(b)) => ((b.width(), b.height()), (b.x0, b.y0)),
+            _ => ((vp.w, vp.h), (0.0, 0.0)),
+        };
+        let transform = with_origin(transform, doc.prop(id, "transform-origin"), reference, offset);
         Some(Paint::Pattern(PatternPaint {
             tile: Rect::from_xywh(x, y, w, h),
             transform,
@@ -1971,6 +2002,10 @@ impl Builder<'_, '_> {
 
         let bbox_units = attr("gradientUnits").map(str::trim) != Some("userSpaceOnUse");
         let gt = attr("gradientTransform").and_then(Transform::parse).unwrap_or_default();
+        // transform-origin is resolved in gradient space: the unit square for
+        // objectBoundingBox gradients, the viewport otherwise.
+        let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
+        let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
