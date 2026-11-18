@@ -11,6 +11,37 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 8: reference suite)
+- `examples/reference_suite.rs` renders a suite of SVG + reference PNG
+  pairs and reports how many match. A weekly workflow runs it on the
+  resvg test suite (pinned commit): no panics, no hangs (slowest test
+  4 ms), and 79.6% of the non-text tests match (was 71.6%). The 44
+  rejected documents are by design (reference cycles, external
+  references, one `windows-1251` file).
+- Masks honour `color-interpolation: linearRGB` (`Mask::linear_rgb`).
+- `clip-path` on the children of a `<clipPath>` (`ClipShape::clip`).
+  Shapes per resolved clip are capped at 65 536, shared copies included.
+- `data:` URIs without a media type are sniffed for SVG content.
+
+### Fixed (phase 8)
+- Gradient stops are interpolated unpremultiplied, as the spec requires.
+- `isolation` and `mix-blend-mode` are CSS-only: XML attributes of those
+  names are ignored.
+- `transform-origin` follows CSS syntax (one or two values, keywords in
+  either order) and applies to `gradientTransform` and `patternTransform`.
+- `<ellipse>`: a missing or negative `rx`/`ry` is `auto` (SVG 2).
+- A `<symbol>` instantiated by `<use>` applies its own opacity, clip,
+  mask and filter.
+- A filter list with a malformed entry (unknown function, negative
+  amount, unitless `hue-rotate` angle, bad `drop-shadow()` arguments) is
+  ignored and the element renders unfiltered; it was hidden or partly
+  filtered.
+- Non-invertible `gradientTransform` / `patternTransform` values are
+  ignored instead of hiding the paint.
+- `transform` on the root `<svg>` applies in canvas space after the
+  viewBox mapping, about the center; `transform` on nested `<svg>`
+  elements is honoured; a `<use>`d `<svg>` keeps its `x` and `y`.
+
 ### Added (phase 7: stability)
 - CI: an informational API-compatibility job (`cargo semver-checks`
   against the PR's base branch) flags accidental breaking changes.
