@@ -2971,6 +2971,13 @@ impl Builder<'_, '_> {
                             k3: num("k3", 0.0),
                             k4: num("k4", 0.0),
                         },
+                        // Filter Effects 2: `lighter` adds the inputs.
+                        Some("lighter") => CompositeOp::Arithmetic {
+                            k1: 0.0,
+                            k2: 1.0,
+                            k3: 1.0,
+                            k4: 0.0,
+                        },
                         _ => CompositeOp::Over,
                     };
                     FilterKind::Composite {
