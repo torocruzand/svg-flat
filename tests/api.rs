@@ -1,0 +1,91 @@
+//! Public API contract: thread-safety guarantees and building scenes by
+//! hand through the constructors (as GPU or custom pipelines do).
+
+use std::sync::Arc;
+use svg4rust::{
+    ClipPath, ClipShape, Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint, ParseOptions,
+    Path, Pixmap, RasterOptions, RenderLimits, SceneCommand, StrokeCommand, StrokeStyle, SvgDocument, SvgError,
+    Transform, VectorScene, render_scene,
+};
+
+/// Compile-time assertion: these types can be shared across threads.
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn core_types_are_send_and_sync() {
+    assert_send_sync::<SvgDocument>();
+    assert_send_sync::<VectorScene>();
+    assert_send_sync::<SceneCommand>();
+    assert_send_sync::<Pixmap>();
+    assert_send_sync::<SvgError>();
+    assert_send_sync::<ParseOptions>();
+    assert_send_sync::<RenderLimits>();
+    assert_send_sync::<RasterOptions<'static>>();
+}
+
+#[test]
+fn documents_render_concurrently() {
+    let doc = Arc::new(
+        SvgDocument::parse(r#"<svg viewBox="0 0 2 2"><rect width="1" height="1" fill="red"/></svg>"#).unwrap(),
+    );
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let doc = Arc::clone(&doc);
+            std::thread::spawn(move || doc.render_rgba(8, 8, Color::BLACK))
+        })
+        .collect();
+    let first = doc.render_rgba(8, 8, Color::BLACK);
+    for h in handles {
+        assert_eq!(h.join().unwrap(), first);
+    }
+}
+
+#[test]
+fn scenes_can_be_built_by_hand() {
+    let stops: Vec<GradientStop> = vec![
+        GradientStop::new(0.0, Color::rgb(255, 0, 0)),
+        GradientStop::new(1.0, Color::rgb(0, 0, 255)),
+    ];
+    let gradient = LinearGradient::new(0.0, 0.0, 10.0, 0.0, stops);
+    let mut layer = LayerCommand::new(1.0);
+    layer.clip = Some(ClipPath::new(vec![ClipShape::new(
+        Path::rect(0.0, 0.0, 5.0, 10.0, 0.0, 0.0),
+        Transform::IDENTITY,
+        FillRule::NonZero,
+    )]));
+    let scene = VectorScene::new(
+        10,
+        10,
+        vec![
+            SceneCommand::PushLayer(layer),
+            SceneCommand::Fill(FillCommand::new(
+                Path::rect(0.0, 0.0, 10.0, 10.0, 0.0, 0.0),
+                Transform::IDENTITY,
+                Paint::LinearGradient(gradient),
+                FillRule::NonZero,
+            )),
+            SceneCommand::PopLayer,
+            SceneCommand::Stroke(StrokeCommand::new(
+                // Edges at x = 6 and 9; a 2-wide stroke covers 5..7 and 8..10.
+                Path::rect(6.0, 2.0, 3.0, 6.0, 0.0, 0.0),
+                Transform::IDENTITY,
+                Paint::Solid(Color::BLACK),
+                StrokeStyle::new(2.0),
+            )),
+        ],
+    );
+    let pm = render_scene(&scene, 0.1);
+    let left = pm.pixel(0, 5).unwrap();
+    assert!(left.r > 200 && left.b < 50, "{left:?}");
+    assert_eq!(pm.pixel(7, 5).unwrap().a, 0, "gradient clipped away, inside the stroke");
+    assert_eq!(pm.pixel(6, 5).unwrap(), Color::BLACK, "left stroke edge");
+    assert_eq!(pm.pixel(9, 5).unwrap(), Color::BLACK, "right stroke edge");
+
+    // Options are built with chainable setters.
+    let opts = ParseOptions::default().max_depth(32).reject_external_references(false);
+    assert_eq!(opts.max_depth, 32);
+    let raster = RasterOptions::default()
+        .tolerance(0.05)
+        .limits(RenderLimits::default().max_layer_depth(4));
+    assert_eq!(raster.limits.max_layer_depth, 4);
+}
