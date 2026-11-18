@@ -44,7 +44,13 @@ cannot happen. Whitespace-only text is kept only inside text elements.
 
 ## 4. Scene building (`scene.rs`)
 
-A recursive walk; depth is bounded by validation plus a margin. Each element
+An iterative walk over an explicit, heap-allocated task stack (render an
+element, render the children of an element from index *n*, close a layer,
+leave a `<use>`), so thread stack use does not grow with nesting. The
+bounding-box walk is iterative too, and cuts reference cycles kept in
+lenient mode. Paint servers, markers, masks and `feImage` content start a
+nested walk; each kind is capped by a small constant (`MAX_*_NESTING`),
+independent of `max_depth`, which bounds only the work stacks. Each element
 visit, bounding-box visit and gradient resolution spends from a shared
 `budget`.
 
@@ -67,6 +73,16 @@ gradient→user transform, and strokes carry their style in user units.
 1. **Layer bounds pass.** One linear pass computes each layer's device
    bounding box (content ∪, ∩ clip ∩ viewport). Empty layers are skipped
    entirely; the others allocate only their box.
+   * **Filter edge bleed.** A filter near an edge must see content just
+     outside the canvas. When filter regions extend past it, the scene is
+     shifted by a whole-pixel offset (at most `MAX_FILTER_BLEED` per side)
+     so the canvas sits inside a larger "world"; the base layer stays
+     canvas-sized. A filtered layer (and what it contains) may extend into
+     the margin by the widest amount that keeps it within 4× its
+     canvas-clipped area (or 2¹⁸ px), `MAX_FILTER_PIXELS` and
+     `max_layer_bytes`. If the filter still runs out of memory it is
+     retried on the canvas-clipped part, so bleed never loses output.
+     `composite` clips layers to their parent.
 2. **Fill.**
    * The path is transformed to device space.
    * It is flattened with `flatten_culled`: curve pieces whose control hull

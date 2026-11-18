@@ -11,6 +11,27 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Changed (phase 10: core architecture)
+- Scene building no longer recurses per nesting level: the scene walk and
+  the bounding-box walk run on heap-allocated work stacks, so any document
+  the limits accept renders on a small thread stack (tests use 256 KiB).
+  Paint servers, markers, masks and `feImage` still start nested walks,
+  each capped by a small constant independent of `max_depth`.
+- `MAX_DEPTH_CEILING` raised from 512 to 4096. It is now a resource bound
+  (work-stack size, reference chains), not a stack-overflow guard; the
+  stack-size guidance in `ParseOptions::max_depth`, `SECURITY.md` and the
+  README is gone.
+- Filters see content beyond the canvas edges ("edge bleed"): a blur near
+  an edge pulls in off-canvas content and `feOffset` shifts it in. Filtered
+  layers may extend past the canvas within `MAX_FILTER_BLEED`, 4x their
+  canvas-clipped area, `MAX_FILTER_PIXELS` and `max_layer_bytes`; a filter
+  that runs out of memory is retried on the canvas-clipped part.
+
+### Fixed (phase 10)
+- In lenient-cycle mode, a branching `<use>` cycle under a filtered or
+  masked element no longer exhausts the element budget in the
+  bounding-box walk (which left the document blank).
+
 ### Added (phase 9: remaining features)
 - Filters: `feDiffuseLighting` and `feSpecularLighting` with
   `feDistantLight`, `fePointLight` and `feSpotLight` (`LightSource`), and
