@@ -12,6 +12,9 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Added (phase 7: stability)
+- Regression corpus: `tests/data/regressions/` holds minimized inputs that
+  once crashed or hung (seeded with the four filter overflows found during
+  development); `tests/regressions.rs` replays each one.
 - `MAX_DEPTH_CEILING` (512): `ParseOptions::max_depth` is clamped to it, so
   no configuration can make rendering recurse deep enough to overflow a
   default 2 MiB thread stack (an overflow aborts the process).

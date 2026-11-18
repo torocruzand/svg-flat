@@ -1,0 +1,9 @@
+<!-- Dangling, self- and type-mismatched references of every kind. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+  <linearGradient id="g" href="#g"><stop offset="nan" stop-color="url(#g)"/></linearGradient>
+  <pattern id="p" width="0" height="-1"/>
+  <rect width="5" height="5" fill="url(#p)" stroke="url(#g)" mask="url(#g)" clip-path="url(#p)" filter="url(#g) url(#missing)"/>
+  <use href="#"/><use href=""/><image href="data:image/png;base64,====" width="1" height="1"/>
+  <text><textPath href="#g">x</textPath></text>
+  <polyline points="1 1 2 2" marker-start="url(#p)" marker-end="url(#)"/>
+</svg>
