@@ -239,15 +239,19 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         .zip(base.data.as_chunks::<4>().0)
     {
         let a = src[3] as u32;
+        if a == 65535 {
+            // Opaque: a constant divisor the compiler turns into a multiply.
+            let c8 = |c: u16| ((c as u32 * 255 + 32767) / 65535) as u8;
+            *dst = [c8(src[0]), c8(src[1]), c8(src[2]), 255];
+            continue;
+        }
         let a8 = ((a * 255 + 32767) / 65535) as u8;
         if a8 == 0 {
             continue;
         }
-        let un = |c: u16| ((c as u32 * 255 + a / 2) / a).min(255) as u8;
-        dst[0] = un(src[0]);
-        dst[1] = un(src[1]);
-        dst[2] = un(src[2]);
-        dst[3] = a8;
+        let k = 255.0 / a as f32;
+        let un = |c: u16| (c as f32 * k + 0.5).min(255.0) as u8;
+        *dst = [un(src[0]), un(src[1]), un(src[2]), a8];
     }
     Ok(pm)
 }
@@ -1384,6 +1388,11 @@ fn blend_row(
         }
         let o = (line + x - r.x0) * 4;
         let d = &mut layer.data[o..o + 4];
+        if sa >= 1.0 {
+            // Opaque: no need to read the destination.
+            d.copy_from_slice(&[to_u16(src[0] * c), to_u16(src[1] * c), to_u16(src[2] * c), u16::MAX]);
+            continue;
+        }
         let inv = 1.0 - sa;
         for k in 0..3 {
             d[k] = to_u16(src[k] * c + d[k] as f32 / U16_SCALE * inv);
