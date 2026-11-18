@@ -74,6 +74,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tests/golden.rs` | Golden-image regression tests (`tests/golden/*.pam`) |
 | `tests/security.rs` | Malformed / cyclic / external-reference input |
 | `tests/adversarial.rs` | Regression tests for every DoS vector ever found |
+| `tests/regressions.rs` | Replays `tests/data/regressions/*.svg`: every input that ever crashed or hung |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
 | `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
@@ -124,6 +125,9 @@ Also:
   `common::timed` (30 s bound, scalable with `SVG_STD_TEST_TIME_SCALE`).
   Size inputs so they run in well under a second locally: CI runners are
   several times slower.
+- **Fuzz findings and crash reports** become regression inputs: minimize
+  the document, add it to `tests/data/regressions/` with a leading XML
+  comment describing the original failure, then fix the bug.
 - **New rendering behaviour** needs an analytic test in `tests/render.rs`
   (compute the expected pixels from geometry). Golden images are only for
   regression; regenerate them with `UPDATE_GOLDEN=1 cargo test --test golden`

@@ -1,0 +1,11 @@
+<!-- Non-finite and extreme values everywhere: must never panic. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 -5 x" width="-10" height="NaN">
+  <path d="M 10 10 L 20 Q Q Q 1e40 1e40 Z z A 1 1 0 2 2 3 3"/>
+  <path d="M0,0 A 1e30 1e-30 400 1 1 1e38 -1e38"/>
+  <rect width="1e38" height="1e38" rx="-5" transform="scale(1e30) rotate(nan)"/>
+  <line stroke="red" stroke-width="1e30" stroke-dasharray="0.0000001 0.0000001" x2="1e10"/>
+  <g style="transform: rotate(1e30deg) translateX(3.4e38px); transform-origin: 1e30px 50%">
+    <circle r="1e-30" stroke="blue" stroke-width="1e30"/>
+  </g>
+  <text x="1e38 nan" rotate="1e30">x</text>
+</svg>

@@ -516,3 +516,82 @@ fn maximum_nesting_fits_a_small_thread_stack() {
     let deep = format!("<svg>{}{}</svg>", "<g>".repeat(200), "</g>".repeat(200));
     assert!(matches!(SvgDocument::parse(&deep), Err(SvgError::TooDeep { .. })));
 }
+
+#[test]
+fn scene_building_is_cancellable() {
+    // A document whose scene takes a while to build: markers on many vertices.
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><marker id="m" markerWidth="4" markerHeight="4">"#);
+    for i in 0..20 {
+        let _ = write!(s, r#"<circle cx="{}" cy="1" r="1"/>"#, i % 4);
+    }
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    for i in 0..40_000 {
+        let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+
+    // Already cancelled: nothing is built.
+    let cancel = AtomicBool::new(true);
+    let opts = RenderOptions::default().cancel(Some(&cancel));
+    assert_eq!(
+        doc.try_flatten_with_options(64, 64, Color::BLACK, &opts),
+        Err(SvgError::Cancelled)
+    );
+    assert!(
+        doc.flatten_with_options(64, 64, Color::BLACK, &opts)
+            .commands
+            .is_empty()
+    );
+
+    // Cancelled from another thread while building: stops early.
+    let full = std::time::Instant::now();
+    let complete = doc.flatten(64, 64, Color::BLACK);
+    let full = full.elapsed();
+    assert!(complete.commands.len() > 100_000);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&cancel);
+    let doc = std::sync::Arc::new(doc);
+    let worker = {
+        let doc = std::sync::Arc::clone(&doc);
+        std::thread::spawn(move || {
+            let opts = RenderOptions::default().cancel(Some(&flag));
+            let t = std::time::Instant::now();
+            let r = doc.try_flatten_with_options(64, 64, Color::BLACK, &opts);
+            (r.is_err(), t.elapsed())
+        })
+    };
+    std::thread::sleep(full / 10);
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (was_cancelled, took) = worker.join().unwrap();
+    assert!(was_cancelled);
+    assert!(took < full, "cancelled build took {took:?}, full build {full:?}");
+}
+
+#[test]
+fn depth_ceiling_cannot_be_lifted() {
+    let doc = |depth: usize| {
+        format!(
+            r#"<svg viewBox="0 0 1 1">{}<rect width="1" height="1"/>{}</svg>"#,
+            "<g>".repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+    let lifted = ParseOptions::default().max_depth(1_000_000);
+    // Beyond the ceiling: rejected even though the options allow it.
+    assert_eq!(
+        SvgDocument::parse_with_options(&doc(600), &lifted).unwrap_err(),
+        SvgError::TooDeep {
+            limit: svg_std::MAX_DEPTH_CEILING
+        }
+    );
+    // At the ceiling: renders on a standard 2 MiB thread.
+    let parsed = SvgDocument::parse_with_options(&doc(svg_std::MAX_DEPTH_CEILING - 3), &lifted).unwrap();
+    let pm = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parsed.render_rgba(8, 8, Color::BLACK))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(pm.pixel(4, 4).unwrap().a, 255);
+}

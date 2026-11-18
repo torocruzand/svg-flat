@@ -11,6 +11,20 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 7: stability)
+- CI: an informational API-compatibility job (`cargo semver-checks`
+  against the PR's base branch) flags accidental breaking changes.
+- Regression corpus: `tests/data/regressions/` holds minimized inputs that
+  once crashed or hung (seeded with the four filter overflows found during
+  development); `tests/regressions.rs` replays each one.
+- `MAX_DEPTH_CEILING` (512): `ParseOptions::max_depth` is clamped to it, so
+  no configuration can make rendering recurse deep enough to overflow a
+  default 2 MiB thread stack (an overflow aborts the process).
+- Scene building honours `RenderOptions::cancel` (polled every 256 element
+  visits), and the new `SvgDocument::try_flatten_with_options` reports
+  cancellation as `SvgError::Cancelled`; previously only rasterization
+  could be cancelled.
+
 ### Changed (rename)
 - The crate is renamed from `svg4rust` to **`svg-std`** (`use svg_std::…`)
   and the repository moved to `github.com/torocruzand/svg-std`: the name

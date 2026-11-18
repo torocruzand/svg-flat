@@ -88,3 +88,18 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - run: cargo llvm-cov --all-targets --summary-only
+
+  semver:
+    name: API compatibility (informational)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      # Nothing is published yet: compare against the PR's base branch.
+      - run: cargo semver-checks --baseline-rev "origin/${{ github.base_ref }}"
