@@ -1377,3 +1377,13 @@ fn nested_svg_transform_applies() {
     assert_eq!(px(&pm, 12, 12)[3], 255);
     assert_eq!(px(&pm, 16, 16)[3], 0); // clipped to the 5×5 viewport
 }
+
+#[test]
+fn use_of_svg_keeps_its_position() {
+    let svg = r##"<svg width="20" height="20"><defs><svg id="s" x="10" y="10" width="5" height="5"><rect width="20" height="20"/></svg></defs><use href="#s" width="8" height="8"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+    assert_eq!(px(&pm, 11, 11)[3], 255);
+    assert_eq!(px(&pm, 17, 17)[3], 255); // use width/height override the svg's
+    assert_eq!(px(&pm, 19, 19)[3], 0);
+}

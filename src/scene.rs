@@ -1648,11 +1648,20 @@ impl Builder<'_, '_> {
                         .length_attr(id, "height", style.font_size, vp.h)
                         .or_else(|| self.length_attr(target, "height", style.font_size, vp.h))
                         .unwrap_or(vp.h);
+                    // A referenced `<svg>` keeps its own position.
+                    let (sx, sy) = if doc.name(target) == "svg" {
+                        (
+                            self.length_attr(target, "x", style.font_size, vp.w).unwrap_or(0.0),
+                            self.length_attr(target, "y", style.font_size, vp.h).unwrap_or(0.0),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
                     let tt = t2 * self.transform_attr(target);
                     // The instantiated symbol is a group: its own opacity,
                     // clip-path, mask and filter apply.
                     if let Some(pushed) = self.begin_effects(target, &tt, vp, false, depth + 1) {
-                        self.render_viewport(target, &tstyle, tt, Rect::from_xywh(0.0, 0.0, w, h), depth + 1);
+                        self.render_viewport(target, &tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
                         if pushed {
                             self.commands.push(SceneCommand::PopLayer);
                         }
