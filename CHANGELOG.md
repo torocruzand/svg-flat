@@ -12,6 +12,8 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Added (phase 7: stability)
+- CI: an informational API-compatibility job (`cargo semver-checks`
+  against the PR's base branch) flags accidental breaking changes.
 - Regression corpus: `tests/data/regressions/` holds minimized inputs that
   once crashed or hung (seeded with the four filter overflows found during
   development); `tests/regressions.rs` replays each one.
