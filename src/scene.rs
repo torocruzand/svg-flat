@@ -1357,8 +1357,10 @@ impl Builder<'_, '_> {
     // Kept out of line so its locals don't enlarge the recursive
     // `render_node` frame (bounds stack use per nesting level).
     #[inline(never)]
-    /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
-    /// the element is invisible (opacity 0), else whether a layer was pushed.
+    /// Pushes a layer for opacity, clip, mask, filter or blending if needed.
+    /// Returns `None` if the element is invisible (opacity 0), else whether a
+    /// layer was pushed and whether opacity was folded into the paint (the
+    /// caller then applies it per paint).
     fn begin_effects(
         &mut self,
         id: NodeId,
