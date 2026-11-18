@@ -280,9 +280,78 @@ pub enum FilterKind {
         /// Channel for y.
         y_channel: usize,
     },
-    /// A primitive svg-flat does not implement (lighting, `feImage`):
-    /// transparent output.
+    /// `feDiffuseLighting`.
+    DiffuseLighting {
+        /// Input (its alpha channel is the bump map).
+        input: FilterInput,
+        /// `surfaceScale`.
+        surface_scale: f32,
+        /// `diffuseConstant` (kd ≥ 0).
+        diffuse_constant: f32,
+        /// The light source, in user space.
+        light: LightSource,
+        /// `lighting-color` (alpha ignored).
+        color: Color,
+    },
+    /// `feSpecularLighting`.
+    SpecularLighting {
+        /// Input (its alpha channel is the bump map).
+        input: FilterInput,
+        /// `surfaceScale`.
+        surface_scale: f32,
+        /// `specularConstant` (ks ≥ 0).
+        specular_constant: f32,
+        /// `specularExponent` (1 to 128).
+        specular_exponent: f32,
+        /// The light source, in user space.
+        light: LightSource,
+        /// `lighting-color` (alpha ignored).
+        color: Color,
+    },
+    /// A primitive svg-flat does not implement: transparent output.
     Unsupported,
+}
+
+/// A light source for the lighting primitives. Positions are in the
+/// filtered element's user space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum LightSource {
+    /// `feDistantLight` (angles in degrees).
+    Distant {
+        /// Direction in the x-y plane, clockwise from the x axis.
+        azimuth: f32,
+        /// Angle above the x-y plane.
+        elevation: f32,
+    },
+    /// `fePointLight`.
+    Point {
+        /// Position.
+        x: f32,
+        /// Position.
+        y: f32,
+        /// Height above the surface.
+        z: f32,
+    },
+    /// `feSpotLight`.
+    Spot {
+        /// Position.
+        x: f32,
+        /// Position.
+        y: f32,
+        /// Height above the surface.
+        z: f32,
+        /// The point the light points at.
+        points_at_x: f32,
+        /// The point the light points at.
+        points_at_y: f32,
+        /// The point the light points at.
+        points_at_z: f32,
+        /// Focus: the cone falls off as `cos^specular_exponent`.
+        specular_exponent: f32,
+        /// Half-angle of the light cone in degrees, if limited.
+        limiting_cone_angle: Option<f32>,
+    },
 }
 
 impl FilterKind {
@@ -300,6 +369,7 @@ impl FilterKind {
             | FilterKind::Blend { input, input2, .. }
             | FilterKind::DisplacementMap { input, input2, .. } => vec![*input, *input2],
             FilterKind::Merge { inputs } => inputs.clone(),
+            FilterKind::DiffuseLighting { input, .. } | FilterKind::SpecularLighting { input, .. } => vec![*input],
             FilterKind::Flood { .. } | FilterKind::Turbulence { .. } | FilterKind::Unsupported => Vec::new(),
         }
     }
@@ -639,6 +709,56 @@ pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes
                 let (src, map) = (get(*input, &results), get(*input2, &results).to_space(false));
                 displace(&src, &map, scale * sx, scale * sy, *x_channel, *y_channel)
             }
+            FilterKind::DiffuseLighting {
+                input,
+                surface_scale,
+                diffuse_constant,
+                light,
+                color,
+            } => {
+                let space = LightSpace {
+                    t,
+                    origin,
+                    scale: (sx + sy) / 2.0,
+                };
+                let c = premul_color(Color::rgb(color.r, color.g, color.b), lin);
+                lighting(
+                    &get(*input, &results),
+                    &sub,
+                    *surface_scale,
+                    &space.light(light),
+                    [c[0], c[1], c[2]],
+                    Shading::Diffuse { kd: *diffuse_constant },
+                    lin,
+                )
+            }
+            FilterKind::SpecularLighting {
+                input,
+                surface_scale,
+                specular_constant,
+                specular_exponent,
+                light,
+                color,
+            } => {
+                let space = LightSpace {
+                    t,
+                    origin,
+                    scale: (sx + sy) / 2.0,
+                };
+                let c = premul_color(Color::rgb(color.r, color.g, color.b), lin);
+                lighting(
+                    &get(*input, &results),
+                    &sub,
+                    *surface_scale,
+                    &space.light(light),
+                    [c[0], c[1], c[2]],
+                    Shading::Specular {
+                        ks: *specular_constant,
+                        exponent: *specular_exponent,
+                    },
+                    lin,
+                )
+            }
             FilterKind::Unsupported => Buf::new(w, h, lin),
         };
         out.linear = lin;
@@ -656,6 +776,184 @@ pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes
     let mut out = results.pop().flatten()?.to_space(false);
     out.mask_to(&region);
     Some(out)
+}
+
+/// Maps light positions from user space to buffer pixels.
+struct LightSpace {
+    t: Transform,
+    origin: (f32, f32),
+    /// Average user → pixel scale, applied to heights.
+    scale: f32,
+}
+
+/// A light source in buffer pixels.
+enum PxLight {
+    /// Unit vector towards the light.
+    Distant([f32; 3]),
+    Point([f32; 3]),
+    Spot {
+        pos: [f32; 3],
+        /// Unit vector from the light towards its target.
+        dir: [f32; 3],
+        exponent: f32,
+        /// Cosine of the cone half-angle.
+        cos_cone: Option<f32>,
+    },
+}
+
+impl LightSpace {
+    fn point(&self, x: f32, y: f32, z: f32) -> [f32; 3] {
+        let p = self.t.apply(Point::new(x, y));
+        [p.x - self.origin.0, p.y - self.origin.1, z * self.scale]
+    }
+
+    fn light(&self, l: &LightSource) -> PxLight {
+        match *l {
+            LightSource::Distant { azimuth, elevation } => {
+                let (az, el) = (azimuth.to_radians(), elevation.to_radians());
+                PxLight::Distant([az.cos() * el.cos(), az.sin() * el.cos(), el.sin()])
+            }
+            LightSource::Point { x, y, z } => PxLight::Point(self.point(x, y, z)),
+            LightSource::Spot {
+                x,
+                y,
+                z,
+                points_at_x,
+                points_at_y,
+                points_at_z,
+                specular_exponent,
+                limiting_cone_angle,
+            } => {
+                let pos = self.point(x, y, z);
+                let at = self.point(points_at_x, points_at_y, points_at_z);
+                PxLight::Spot {
+                    pos,
+                    dir: normalize([at[0] - pos[0], at[1] - pos[1], at[2] - pos[2]]),
+                    // A non-positive focus is treated as 1, as other renderers do.
+                    exponent: if specular_exponent > 0.0 {
+                        specular_exponent
+                    } else {
+                        1.0
+                    },
+                    cos_cone: limiting_cone_angle.map(|a| a.abs().min(90.0).to_radians().cos()),
+                }
+            }
+        }
+    }
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n > 0.0 && n.is_finite() {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[derive(Clone, Copy)]
+enum Shading {
+    Diffuse { kd: f32 },
+    Specular { ks: f32, exponent: f32 },
+}
+
+/// Surface normal of the alpha bump map at (x, y), with the Sobel kernels
+/// and edge factors of the Filter Effects specification.
+fn surface_normal(alpha: &dyn Fn(usize, usize) -> f32, x: usize, y: usize, r: &PxRect, scale: f32) -> [f32; 3] {
+    // One axis: central difference inside, one-sided at the edges; rows
+    // across the axis weighted 1-2-1 where they exist.
+    let derivative = |along_x: bool| -> f32 {
+        let (p, lo, hi) = if along_x { (x, r.x0, r.x1) } else { (y, r.y0, r.y1) };
+        let (q, qlo, qhi) = if along_x { (y, r.y0, r.y1) } else { (x, r.x0, r.x1) };
+        let (a, b, span_central) = match (p > lo, p + 1 < hi) {
+            (true, true) => (p - 1, p + 1, true),
+            (false, true) => (p, p + 1, false),
+            (true, false) => (p - 1, p, false),
+            (false, false) => return 0.0,
+        };
+        let mut sum = 0.0;
+        let mut weights = 0.0;
+        for (dq, w) in [(-1i64, 1.0), (0, 2.0), (1, 1.0)] {
+            let qq = q as i64 + dq;
+            if qq < qlo as i64 || qq >= qhi as i64 {
+                continue;
+            }
+            let qq = qq as usize;
+            let (va, vb) = if along_x {
+                (alpha(a, qq), alpha(b, qq))
+            } else {
+                (alpha(qq, a), alpha(qq, b))
+            };
+            sum += w * (vb - va);
+            weights += w;
+        }
+        let factor = if span_central { 1.0 } else { 2.0 } / weights;
+        sum * factor
+    };
+    normalize([-scale * derivative(true), -scale * derivative(false), 1.0])
+}
+
+/// `feDiffuseLighting` / `feSpecularLighting` over the subregion `sub`.
+fn lighting(
+    src: &Buf,
+    sub: &PxRect,
+    surface_scale: f32,
+    light: &PxLight,
+    color: [f32; 3],
+    shading: Shading,
+    lin: bool,
+) -> Buf {
+    let (w, h) = (src.w, src.h);
+    let mut out = Buf::new(w, h, lin);
+    if sub.x0 >= sub.x1 || sub.y0 >= sub.y1 || !surface_scale.is_finite() {
+        return out;
+    }
+    let alpha = |x: usize, y: usize| src.px[y * w + x][3];
+    for y in sub.y0..sub.y1 {
+        for x in sub.x0..sub.x1 {
+            let n = surface_normal(&alpha, x, y, sub, surface_scale);
+            let z = surface_scale * alpha(x, y);
+            let (l, lc) = match *light {
+                PxLight::Distant(l) => (l, color),
+                PxLight::Point(p) => (normalize([p[0] - x as f32, p[1] - y as f32, p[2] - z]), color),
+                PxLight::Spot {
+                    pos,
+                    dir,
+                    exponent,
+                    cos_cone,
+                } => {
+                    let l = normalize([pos[0] - x as f32, pos[1] - y as f32, pos[2] - z]);
+                    let minus_l_dot_s = -dot(l, dir);
+                    let k = if minus_l_dot_s <= 0.0 || cos_cone.is_some_and(|c| minus_l_dot_s < c) {
+                        0.0
+                    } else {
+                        minus_l_dot_s.powf(exponent)
+                    };
+                    let k = if k.is_finite() { k } else { 0.0 };
+                    (l, color.map(|c| c * k))
+                }
+            };
+            out.px[y * w + x] = match shading {
+                Shading::Diffuse { kd } => {
+                    let f = (kd * dot(n, l)).max(0.0);
+                    [(f * lc[0]).min(1.0), (f * lc[1]).min(1.0), (f * lc[2]).min(1.0), 1.0]
+                }
+                Shading::Specular { ks, exponent } => {
+                    let hv = normalize([l[0], l[1], l[2] + 1.0]);
+                    let f = ks * dot(n, hv).max(0.0).powf(exponent);
+                    let f = if f.is_finite() { f } else { 0.0 };
+                    let c = lc.map(|c| (f * c).clamp(0.0, 1.0));
+                    // Alpha is the brightest channel, so `c` is premultiplied.
+                    [c[0], c[1], c[2], c[0].max(c[1]).max(c[2])]
+                }
+            };
+        }
+    }
+    out
 }
 
 fn premul_color(c: Color, linear: bool) -> [f32; 4] {

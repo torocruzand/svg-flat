@@ -1472,3 +1472,38 @@ fn gradient_color_interpolation_linear_rgb() {
     let lin = draw(r#"color-interpolation="linearRGB""#);
     assert!((185..=191).contains(&lin), "{lin}");
 }
+
+#[test]
+fn lighting_filters() {
+    let lit = |prim: &str| {
+        let svg = format!(
+            r#"<svg width="20" height="20"><filter id="f" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">{prim}</filter><rect width="20" height="20" filter="url(#f)"/></svg>"#
+        );
+        px(&render(&svg, 20, 20), 10, 10)
+    };
+    // A flat surface lit from straight above: full diffuse light.
+    assert_eq!(
+        lit(r#"<feDiffuseLighting><feDistantLight elevation="90"/></feDiffuseLighting>"#),
+        [255, 255, 255, 255]
+    );
+    // Grazing light on a flat surface: black, but opaque.
+    assert_eq!(
+        lit(r#"<feDiffuseLighting><feDistantLight elevation="0"/></feDiffuseLighting>"#),
+        [0, 0, 0, 255]
+    );
+    // lighting-color and diffuseConstant scale the result.
+    let c = lit(
+        r#"<feDiffuseLighting lighting-color="red" diffuseConstant="0.5"><feDistantLight elevation="90"/></feDiffuseLighting>"#,
+    );
+    assert!(near(c, [128, 0, 0, 255], 1), "{c:?}");
+    // Specular: alpha is the brightest channel.
+    let s = lit(r#"<feSpecularLighting lighting-color="lime"><feDistantLight elevation="90"/></feSpecularLighting>"#);
+    assert_eq!(s, [0, 255, 0, 255]);
+    // A spot light pointing away lights nothing.
+    let s = lit(
+        r#"<feDiffuseLighting><feSpotLight x="10" y="10" z="10" pointsAtX="10" pointsAtY="10" pointsAtZ="20"/></feDiffuseLighting>"#,
+    );
+    assert_eq!(s, [0, 0, 0, 255]);
+    // No light source: transparent.
+    assert_eq!(lit(r#"<feDiffuseLighting/>"#)[3], 0);
+}

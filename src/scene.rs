@@ -5,7 +5,7 @@
 //! units are resolved; each path carries the full user-space → device-pixel
 //! transform, so GPU renderers can consume it directly.
 
-use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, TransferFn};
+use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
@@ -2769,6 +2769,13 @@ impl Builder<'_, '_> {
                         .unwrap_or(FilterInput::Result(usize::MAX)), // unknown: transparent
                 }
             };
+            // `currentColor` in a primitive: the `color` the primitive
+            // inherits within the filter (the document has no parent links,
+            // so the primitive and the filter element are consulted).
+            let primitive_color = [fe, owner, fid]
+                .into_iter()
+                .find_map(|n| doc.prop(n, "color").and_then(parse_color))
+                .unwrap_or(self.current_color);
             let flood = |chain: &FilterChain| -> Color {
                 let _ = chain;
                 let c = match doc.prop(fe, "flood-color").map(str::trim) {
@@ -2793,6 +2800,74 @@ impl Builder<'_, '_> {
                     dy: num("dy", 0.0) * scale_y,
                 },
                 "feFlood" => FilterKind::Flood { color: flood(chain) },
+                "feDiffuseLighting" | "feSpecularLighting" => {
+                    let color = match doc.prop(fe, "lighting-color").map(str::trim) {
+                        Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
+                        Some(v) => parse_color(v).unwrap_or(Color::WHITE),
+                        None => Color::WHITE,
+                    };
+                    // Light positions in primitive units → user space.
+                    let diag = ((b.width().powi(2) + b.height().powi(2)) / 2.0).sqrt();
+                    let px = |v: f32| if prim_bbox { b.x0 + v * b.width() } else { v };
+                    let py = |v: f32| if prim_bbox { b.y0 + v * b.height() } else { v };
+                    let pz = |v: f32| if prim_bbox { v * diag } else { v };
+                    let light = doc.element_children(fe).find_map(|l| {
+                        let ln = |n: &str, d: f32| doc.attr(l, n).and_then(parse_single_number).unwrap_or(d);
+                        match doc.name(l) {
+                            "feDistantLight" => Some(LightSource::Distant {
+                                azimuth: ln("azimuth", 0.0),
+                                elevation: ln("elevation", 0.0),
+                            }),
+                            "fePointLight" => Some(LightSource::Point {
+                                x: px(ln("x", 0.0)),
+                                y: py(ln("y", 0.0)),
+                                z: pz(ln("z", 0.0)),
+                            }),
+                            "feSpotLight" => Some(LightSource::Spot {
+                                x: px(ln("x", 0.0)),
+                                y: py(ln("y", 0.0)),
+                                z: pz(ln("z", 0.0)),
+                                points_at_x: px(ln("pointsAtX", 0.0)),
+                                points_at_y: py(ln("pointsAtY", 0.0)),
+                                points_at_z: pz(ln("pointsAtZ", 0.0)),
+                                specular_exponent: ln("specularExponent", 1.0),
+                                limiting_cone_angle: doc.attr(l, "limitingConeAngle").and_then(parse_single_number),
+                            }),
+                            _ => None,
+                        }
+                    });
+                    let input = input("in", chain);
+                    let surface_scale = num("surfaceScale", 1.0);
+                    match (doc.name(fe), light) {
+                        (_, None) => FilterKind::Unsupported, // no light: transparent
+                        ("feDiffuseLighting", Some(light)) => {
+                            // A negative constant lights nothing: opaque black.
+                            FilterKind::DiffuseLighting {
+                                input,
+                                surface_scale,
+                                diffuse_constant: num("diffuseConstant", 1.0),
+                                light,
+                                color,
+                            }
+                        }
+                        (_, Some(light)) => {
+                            let ks = num("specularConstant", 1.0);
+                            let exponent = num("specularExponent", 1.0);
+                            if ks < 0.0 || !(1.0..=128.0).contains(&exponent) {
+                                FilterKind::Unsupported
+                            } else {
+                                FilterKind::SpecularLighting {
+                                    input,
+                                    surface_scale,
+                                    specular_constant: ks,
+                                    specular_exponent: exponent,
+                                    light,
+                                    color,
+                                }
+                            }
+                        }
+                    }
+                }
                 "feColorMatrix" => {
                     let values = fa("values").map(parse_number_list).unwrap_or_default();
                     let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
