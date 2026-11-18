@@ -2902,7 +2902,8 @@ impl Builder<'_, '_> {
                 "feColorMatrix" => {
                     let values = fa("values").map(parse_number_list).unwrap_or_default();
                     let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
-                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0)),
+                        // The SVG range is 0 to 1 (as resvg and browsers clamp).
+                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0).clamp(0.0, 1.0)),
                         "hueRotate" => hue_rotate_matrix(values.first().copied().unwrap_or(0.0)),
                         "luminanceToAlpha" => {
                             let mut m = [0.0; 20];

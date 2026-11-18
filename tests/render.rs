@@ -1551,3 +1551,15 @@ fn unknown_filter_input_falls_back_to_the_default() {
     let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feOffset in="nope"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
     assert_eq!(px(&render(svg, 4, 4), 2, 2), [255, 0, 0, 255]);
 }
+
+#[test]
+fn color_matrix_saturate_is_clamped() {
+    let draw = |v: &str| {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="{v}"/></filter><rect width="4" height="4" fill="rgb(200,100,50)" filter="url(#f)"/></svg>"#
+        );
+        px(&render(&svg, 4, 4), 2, 2)
+    };
+    assert!(near(draw("99999"), [200, 100, 50, 255], 1), "{:?}", draw("99999"));
+    assert_eq!(draw("-5"), draw("0"));
+}
