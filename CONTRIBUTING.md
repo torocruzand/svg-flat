@@ -29,6 +29,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --release --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+(cd fuzz && cargo run --release -- 100000)   # if you touched parsing or rendering
 ```
 
 Checklist:

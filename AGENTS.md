@@ -76,6 +76,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tests/adversarial.rs` | Regression tests for every DoS vector ever found |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
+| `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
 
 ## Resource limits (where the bounds live)
 
@@ -109,7 +110,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --release --all-targets
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+(cd fuzz && cargo run --release -- 100000)   # after parser/renderer changes
 ```
+
+CI additionally builds for `wasm32-unknown-unknown`, runs a 20k-case fuzz
+smoke test on every PR, reports coverage, and fuzzes 1.2M cases nightly.
 
 Also:
 
