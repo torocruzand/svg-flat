@@ -1,0 +1,15 @@
+[package]
+name = "svg4rust-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Grammar-based fuzzer for svg4rust (development only, never published)"
+
+[dependencies]
+svg4rust = { path = ".." }
+
+# Fuzz with the checks that turn silent bugs into findings.
+[profile.release]
+debug = true
+overflow-checks = true
+debug-assertions = true

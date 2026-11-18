@@ -11,6 +11,11 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 6: CI and test infrastructure)
+- `fuzz/`: the grammar-based fuzzer as an unpublished std-only crate.
+- CI: wasm32 build, 20k-case fuzz smoke test per PR, coverage report, and
+  a nightly 4 × 300k-case fuzzing workflow.
+
 ### Changed (phase 5: release readiness)
 - The README is the crate documentation (its Rust examples run as
   doctests), uses absolute links so images and documents work on
