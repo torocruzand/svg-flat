@@ -834,7 +834,7 @@ struct Builder<'d, 'o> {
     /// for content rendered from paint servers).
     cur_depth: usize,
     /// Rendered pattern content keyed by (content owner, content transform).
-    pattern_cache: HashMap<(NodeId, [u32; 6]), Arc<[SceneCommand]>>,
+    pattern_cache: HashMap<(NodeId, [u64; 6]), Arc<[SceneCommand]>>,
     current_color: Color,
     /// Root viewport size (for `transform-origin` percentages).
     root_size: (f32, f32),
@@ -1649,7 +1649,7 @@ impl Builder<'_, '_> {
                 content_t.e,
                 content_t.f,
             ]
-            .map(f32::to_bits),
+            .map(f64::to_bits),
         );
         let commands = match self.pattern_cache.get(&key) {
             Some(c) => Arc::clone(c),

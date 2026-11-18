@@ -1164,3 +1164,21 @@ fn filter_turbulence_is_deterministic_and_invalid_refs_hide() {
             .all(|p| !(p[0] > 200 && p[1] < 50 && p[3] == 255))
     );
 }
+
+#[test]
+fn large_coordinate_offsets_stay_precise() {
+    // Map-style data: integer coordinates around 1e7, a viewBox zooming
+    // into a 10-unit window. In f32, `a*x + e` cancels catastrophically
+    // (5e8 - 5e8) and shapes land tens of pixels off.
+    let svg = format!(
+        r#"<svg {SVG} viewBox="10000000 20000000 10 10" width="512" height="512">
+             <rect x="10000002" y="20000002" width="4" height="4" fill="red"/>
+           </svg>"#
+    );
+    let pm = render(&svg, 512, 512);
+    // The rect spans 2..6 units = 102.4..307.2 px on both axes.
+    assert_eq!(px(&pm, 104, 104), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 305, 305), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 100, 200)[3], 0);
+    assert_eq!(px(&pm, 310, 200)[3], 0);
+}

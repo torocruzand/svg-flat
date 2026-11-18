@@ -390,7 +390,8 @@ pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes
         return None;
     }
     let t = filter.transform;
-    let (sx, sy) = ((t.a * t.a + t.b * t.b).sqrt(), (t.c * t.c + t.d * t.d).sqrt());
+    let sx = (t.a * t.a + t.b * t.b).sqrt() as f32;
+    let sy = (t.c * t.c + t.d * t.d).sqrt() as f32;
     if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
         return None;
     }

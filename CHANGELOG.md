@@ -11,6 +11,11 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Changed (phase 5: release readiness)
+- `Transform` components are `f64` (constructors take `impl Into<f64>`):
+  composing large translations with scales no longer loses precision
+  (a `viewBox` at map coordinates around 1e7 was off by tens of pixels).
+
 ### Performance (phase 4)
 - Scan conversion is limited to each shape's horizontal extent and clears
   only touched accumulator cells (edges right of the target are collapsed

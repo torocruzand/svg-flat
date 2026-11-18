@@ -9,21 +9,25 @@ use core::ops::Mul;
 /// Maps a point `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`, i.e. the SVG
 /// `matrix(a b c d e f)` convention.
 ///
+/// Components are `f64` (like `kurbo::Affine`) so that composing a large
+/// translation with a scale — e.g. a `viewBox` at map coordinates around
+/// 1e7 — does not lose precision; points stay `f32`.
+///
 /// Multiplication composes like matrices: `(A * B).apply(p) == A.apply(B.apply(p))`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     /// Horizontal scale / x-axis x component.
-    pub a: f32,
+    pub a: f64,
     /// x-axis y component.
-    pub b: f32,
+    pub b: f64,
     /// y-axis x component.
-    pub c: f32,
+    pub c: f64,
     /// Vertical scale / y-axis y component.
-    pub d: f32,
+    pub d: f64,
     /// Horizontal translation.
-    pub e: f32,
+    pub e: f64,
     /// Vertical translation.
-    pub f: f32,
+    pub f: f64,
 }
 
 impl Default for Transform {
@@ -44,42 +48,54 @@ impl Transform {
     };
 
     /// Creates a transform from its six matrix components.
-    pub const fn new(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
-        Transform { a, b, c, d, e, f }
+    pub fn new(
+        a: impl Into<f64>,
+        b: impl Into<f64>,
+        c: impl Into<f64>,
+        d: impl Into<f64>,
+        e: impl Into<f64>,
+        f: impl Into<f64>,
+    ) -> Self {
+        Transform {
+            a: a.into(),
+            b: b.into(),
+            c: c.into(),
+            d: d.into(),
+            e: e.into(),
+            f: f.into(),
+        }
     }
 
     /// A translation.
-    pub const fn translate(tx: f32, ty: f32) -> Self {
+    pub fn translate(tx: impl Into<f64>, ty: impl Into<f64>) -> Self {
         Transform::new(1.0, 0.0, 0.0, 1.0, tx, ty)
     }
 
     /// A (possibly non-uniform) scale.
-    pub const fn scale(sx: f32, sy: f32) -> Self {
+    pub fn scale(sx: impl Into<f64>, sy: impl Into<f64>) -> Self {
         Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
     }
 
     /// A rotation by `degrees` (clockwise in the y-down SVG coordinate system).
-    pub fn rotate(degrees: f32) -> Self {
-        let r = (degrees as f64).to_radians();
-        let (s, c) = r.sin_cos();
-        Transform::new(c as f32, s as f32, -s as f32, c as f32, 0.0, 0.0)
+    pub fn rotate(degrees: impl Into<f64>) -> Self {
+        let (s, c) = degrees.into().to_radians().sin_cos();
+        Transform::new(c, s, -s, c, 0.0, 0.0)
     }
 
     /// A rotation by `degrees` around the point `(cx, cy)`.
-    pub fn rotate_around(degrees: f32, cx: f32, cy: f32) -> Self {
+    pub fn rotate_around(degrees: impl Into<f64>, cx: impl Into<f64>, cy: impl Into<f64>) -> Self {
+        let (cx, cy) = (cx.into(), cy.into());
         Transform::translate(cx, cy) * Transform::rotate(degrees) * Transform::translate(-cx, -cy)
     }
 
     /// A horizontal skew by `degrees`.
-    pub fn skew_x(degrees: f32) -> Self {
-        let t = (degrees as f64).to_radians().tan() as f32;
-        Transform::new(1.0, 0.0, t, 1.0, 0.0, 0.0)
+    pub fn skew_x(degrees: impl Into<f64>) -> Self {
+        Transform::new(1.0, 0.0, degrees.into().to_radians().tan(), 1.0, 0.0, 0.0)
     }
 
     /// A vertical skew by `degrees`.
-    pub fn skew_y(degrees: f32) -> Self {
-        let t = (degrees as f64).to_radians().tan() as f32;
-        Transform::new(1.0, t, 0.0, 1.0, 0.0, 0.0)
+    pub fn skew_y(degrees: impl Into<f64>) -> Self {
+        Transform::new(1.0, degrees.into().to_radians().tan(), 0.0, 1.0, 0.0, 0.0)
     }
 
     /// Maps the unit square onto `rect` (used for `objectBoundingBox` units).
@@ -87,23 +103,25 @@ impl Transform {
         Transform::new(rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0)
     }
 
-    /// Applies the transform to a point.
+    /// Applies the transform to a point (computed in `f64`).
     #[inline]
     pub fn apply(&self, p: Point) -> Point {
+        let (x, y) = (p.x as f64, p.y as f64);
         Point::new(
-            self.a * p.x + self.c * p.y + self.e,
-            self.b * p.x + self.d * p.y + self.f,
+            (self.a * x + self.c * y + self.e) as f32,
+            (self.b * x + self.d * y + self.f) as f32,
         )
     }
 
     /// Applies only the linear part (no translation) to a vector.
     #[inline]
     pub fn apply_vector(&self, v: Point) -> Point {
-        Point::new(self.a * v.x + self.c * v.y, self.b * v.x + self.d * v.y)
+        let (x, y) = (v.x as f64, v.y as f64);
+        Point::new((self.a * x + self.c * y) as f32, (self.b * x + self.d * y) as f32)
     }
 
     /// The determinant of the linear part.
-    pub fn determinant(&self) -> f32 {
+    pub fn determinant(&self) -> f64 {
         self.a * self.d - self.b * self.c
     }
 
@@ -117,37 +135,29 @@ impl Transform {
         [self.a, self.b, self.c, self.d, self.e, self.f]
             .iter()
             .all(|v| v.is_finite())
-            && self.determinant().abs() > f32::EPSILON * 1e-6
+            && self.determinant().abs() > 1e-12
     }
 
     /// The inverse transform, or `None` if the transform is singular.
     pub fn invert(&self) -> Option<Transform> {
-        let det = self.a as f64 * self.d as f64 - self.b as f64 * self.c as f64;
+        let det = self.determinant();
         if !det.is_finite() || det.abs() < 1e-12 {
             return None;
         }
         let inv = 1.0 / det;
-        let (a, b, c, d, e, f) = (
-            self.a as f64,
-            self.b as f64,
-            self.c as f64,
-            self.d as f64,
-            self.e as f64,
-            self.f as f64,
-        );
+        let Transform { a, b, c, d, e, f } = *self;
         let t = Transform::new(
-            (d * inv) as f32,
-            (-b * inv) as f32,
-            (-c * inv) as f32,
-            (a * inv) as f32,
-            ((c * f - d * e) * inv) as f32,
-            ((b * e - a * f) * inv) as f32,
+            d * inv,
+            -b * inv,
+            -c * inv,
+            a * inv,
+            (c * f - d * e) * inv,
+            (b * e - a * f) * inv,
         );
-        if [t.a, t.b, t.c, t.d, t.e, t.f].iter().all(|v| v.is_finite()) {
-            Some(t)
-        } else {
-            None
-        }
+        [t.a, t.b, t.c, t.d, t.e, t.f]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(t)
     }
 
     /// An upper bound of how much the transform scales lengths
@@ -156,7 +166,7 @@ impl Transform {
     pub fn max_scale(&self) -> f32 {
         let sx = (self.a * self.a + self.b * self.b).sqrt();
         let sy = (self.c * self.c + self.d * self.d).sqrt();
-        sx.max(sy)
+        sx.max(sy) as f32
     }
 
     /// Parses an SVG `transform` attribute value. Returns `None` if the
