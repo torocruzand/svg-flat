@@ -1507,3 +1507,9 @@ fn lighting_filters() {
     // No light source: transparent.
     assert_eq!(lit(r#"<feDiffuseLighting/>"#)[3], 0);
 }
+
+#[test]
+fn flood_current_color_comes_from_the_filter() {
+    let svg = r#"<svg width="4" height="4"><filter id="f" color="lime"><feFlood flood-color="currentColor"/></filter><rect width="4" height="4" color="red" filter="url(#f)"/></svg>"#;
+    assert_eq!(px(&render(svg, 4, 4), 2, 2), [0, 255, 0, 255]);
+}

@@ -2779,7 +2779,7 @@ impl Builder<'_, '_> {
             let flood = |chain: &FilterChain| -> Color {
                 let _ = chain;
                 let c = match doc.prop(fe, "flood-color").map(str::trim) {
-                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => self.current_color,
+                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
                     Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                     None => Color::BLACK,
                 };
