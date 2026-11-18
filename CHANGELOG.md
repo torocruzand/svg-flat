@@ -12,6 +12,10 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Changed (phase 5: release readiness)
+- The README is the crate documentation (its Rust examples run as
+  doctests), uses absolute links so images and documents work on
+  crates.io and docs.rs, and the published package excludes
+  repository-only files (CI, logos, agent rules).
 - API freeze for future additions: option structs (`ParseOptions`,
   `RenderOptions`, `RenderLimits`, `RasterOptions`, `StrokeStyle`) and
   scene types (`VectorScene`, `FillCommand`, `StrokeCommand`,

@@ -1,33 +1,5 @@
-//! # svg4rust
-//!
-//! A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
-//! anti-aliased software rasterizer.
-//!
-//! * **Parse** an SVG document with [`SvgDocument::parse`]. Parsing is
-//!   hardened against malicious input: node, depth and reference-expansion
-//!   limits ([`ParseOptions`]), cyclic `<use>` detection, no entity
-//!   expansion, and rejection of external references.
-//! * **Flatten** it into a resolved draw list for GPU renderers with
-//!   [`SvgDocument::flatten`] → [`VectorScene`].
-//! * **Rasterize** it on the CPU with [`SvgDocument::render_rgba`] →
-//!   [`Pixmap`] (tight straight-alpha `RGBA8`).
-//!
-//! ```
-//! use svg4rust::{Color, SvgDocument};
-//!
-//! let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-//!     <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
-//! </svg>"#;
-//! let doc = SvgDocument::parse(svg).unwrap();
-//!
-//! // CPU: a 48x48 RGBA8 image, with `currentColor` = red.
-//! let pixmap = doc.render_rgba(48, 48, Color::rgb(255, 0, 0));
-//! assert_eq!(pixmap.data().len(), 48 * 48 * 4);
-//!
-//! // GPU: a resolved list of paths, paints and layers.
-//! let scene = doc.flatten(48, 48, Color::BLACK);
-//! assert!(!scene.commands.is_empty());
-//! ```
+// The README is the crate documentation (its Rust examples run as doctests).
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
