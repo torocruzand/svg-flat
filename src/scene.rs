@@ -16,7 +16,7 @@ use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
 use crate::{RenderOptions, SvgDocument};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -2428,9 +2428,14 @@ impl Builder<'_, '_> {
     /// recursive definition would.
     fn node_bbox(&self, id: NodeId, vp: Viewport, depth: usize) -> Option<Rect> {
         let mut stack: Vec<BboxFrame> = Vec::new();
+        // Elements on the current path: reaching one again means a reference
+        // cycle (kept in lenient mode), which contributes nothing. Without
+        // this, branching cycles would spend the whole budget.
+        let mut active: HashSet<NodeId> = HashSet::new();
         let mut result: Option<Rect> = match self.bbox_enter(id, vp, depth) {
             Ok(r) => return r,
             Err(frame) => {
+                active.insert(frame.id);
                 stack.push(frame);
                 None
             }
@@ -2469,15 +2474,26 @@ impl Builder<'_, '_> {
                 BboxKind::Use { target, entered, .. } => (!core::mem::replace(entered, true)).then_some(*target),
             };
             match next {
+                Some(c) if active.contains(&c) => {
+                    result = None;
+                    delivered = true;
+                }
                 Some(c) => match self.bbox_enter(c, vp, child_depth) {
                     Ok(r) => {
                         result = r;
                         delivered = true;
                     }
-                    Err(frame) => stack.push(frame),
+                    Err(frame) => {
+                        active.insert(frame.id);
+                        stack.push(frame);
+                    }
                 },
                 None => {
-                    result = match stack.pop().map(|f| f.kind) {
+                    let frame = stack.pop();
+                    if let Some(f) = &frame {
+                        active.remove(&f.id);
+                    }
+                    result = match frame.map(|f| f.kind) {
                         Some(BboxKind::Group { acc, .. }) => acc,
                         Some(BboxKind::Use { result, .. }) => result,
                         None => None,

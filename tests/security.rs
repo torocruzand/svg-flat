@@ -115,6 +115,13 @@ fn deep_reference_chains_render_on_a_small_stack() {
     ));
     let doc = SvgDocument::parse_with_options(&chain, &opts).unwrap();
     assert_eq!(small_stack(doc).pixel(4, 4).unwrap().a, 255);
+
+    // Reference cycles accepted in lenient mode are cut by the builder,
+    // in the scene walk and in the bounding-box walk, at any depth.
+    let lenient = opts.reject_cyclic_references(false);
+    let cyclic = r##"<svg viewBox="0 0 8 8"><filter id="f"><feOffset dx="0"/></filter><g id="a" filter="url(#f)"><rect width="8" height="8"/><use href="#b"/><use href="#b"/></g><g id="b"><use href="#a"/><use href="#a"/></g></svg>"##;
+    let doc = SvgDocument::parse_with_options(cyclic, &lenient).unwrap();
+    assert_eq!(small_stack(doc).pixel(4, 4).unwrap().a, 255);
 }
 
 #[test]
