@@ -1264,3 +1264,29 @@ fn transform_origin_keywords_and_paint_servers() {
         px(&pm, 9, 0)
     );
 }
+
+#[test]
+fn ellipse_auto_radius() {
+    // A missing or negative radius is `auto` (SVG 2) and takes the other one.
+    for e in [r#"rx="5""#, r#"ry="5""#, r#"rx="-1" ry="5""#, r#"rx="5" ry="auto""#] {
+        let pm = render(
+            &format!(r#"<svg width="20" height="20"><ellipse cx="10" cy="10" {e}/></svg>"#),
+            20,
+            20,
+        );
+        assert_eq!(px(&pm, 10, 10)[3], 255, "{e}");
+        assert_eq!(px(&pm, 10, 6)[3], 255, "{e}");
+        assert_eq!(px(&pm, 6, 10)[3], 255, "{e}");
+        assert_eq!(px(&pm, 10, 2)[3], 0, "{e}");
+        assert_eq!(px(&pm, 2, 10)[3], 0, "{e}");
+    }
+    // No radius at all, both negative, or an explicit zero: nothing.
+    for e in ["", r#"rx="-1" ry="-1""#, r#"rx="0" ry="5""#, r#"rx="5" ry="0""#] {
+        let pm = render(
+            &format!(r#"<svg width="20" height="20"><ellipse cx="10" cy="10" {e}/></svg>"#),
+            20,
+            20,
+        );
+        assert_eq!(alpha_sum(&pm), 0.0, "{e}");
+    }
+}

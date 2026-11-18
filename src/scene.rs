@@ -1647,14 +1647,19 @@ impl Builder<'_, '_> {
                 Path::circle(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), r)
             }
             "ellipse" => {
-                let rx = len("rx", vp.w).filter(|v| *v > 0.0);
-                let ry = len("ry", vp.h).filter(|v| *v > 0.0);
+                // SVG 2: a missing, negative or invalid radius is `auto` and
+                // takes the other radius; an explicit zero disables rendering.
+                let rx = len("rx", vp.w).filter(|v| *v >= 0.0);
+                let ry = len("ry", vp.h).filter(|v| *v >= 0.0);
                 let (rx, ry) = match (rx, ry) {
                     (Some(a), Some(b)) => (a, b),
-                    (Some(a), None) if doc.attr(id, "ry").map(str::trim) == Some("auto") => (a, a),
-                    (None, Some(b)) if doc.attr(id, "rx").map(str::trim) == Some("auto") => (b, b),
-                    _ => return None,
+                    (Some(a), None) => (a, a),
+                    (None, Some(b)) => (b, b),
+                    (None, None) => return None,
                 };
+                if rx <= 0.0 || ry <= 0.0 {
+                    return None;
+                }
                 Path::ellipse(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), rx, ry)
             }
             "line" => {
