@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Performance (phase 4)
+- Scan conversion is limited to each shape's horizontal extent and clears
+  only touched accumulator cells (edges right of the target are collapsed
+  instead of dropped).
+- Scanline crossings stay sorted incrementally (budgeted insertion sort
+  with an O(n log n) fallback).
+- Fast paths: solid paint blending, opaque stores, incremental linear
+  gradients, plain layer compositing, and a cheaper final 16-bit to 8-bit
+  conversion.
+- `examples/bench.rs`: a zero-dependency benchmark.
+- Release-build results on an Apple-silicon laptop (before → after):
+  stroked icon at 1024 px 9.8 → 5.9 ms; 5000 translucent circles 62 →
+  22 ms; 20k-segment stroke 57 → 52 ms; 2048 px gradient + layer 34 →
+  27 ms. A worst-case crossing input went from 11.3 s to 3.3 s.
+
 ### Added (phase 3: rendering features)
 - `<mask>`: luminance and alpha (`mask-type`) masks, `maskUnits`,
   `maskContentUnits`, mask regions and nested masks (`Mask`, `MaskKind`,
