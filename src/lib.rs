@@ -398,6 +398,27 @@ impl SvgDocument {
         scene::build_scene(self, target_width, target_height, current_color, options)
     }
 
+    /// Like [`flatten_with_options`](Self::flatten_with_options), but
+    /// reports cancellation through [`RenderOptions::cancel`] as an error
+    /// instead of returning an empty scene. Scene building polls the flag
+    /// regularly, so even very large documents stop promptly.
+    pub fn try_flatten_with_options(
+        &self,
+        target_width: u32,
+        target_height: u32,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) -> Result<VectorScene, SvgError> {
+        let scene = self.flatten_with_options(target_width, target_height, current_color, options);
+        if options
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(SvgError::Cancelled);
+        }
+        Ok(scene)
+    }
+
     /// Renders the document into a straight-alpha `RGBA8` [`Pixmap`].
     ///
     /// Returns an empty (0×0) pixmap when the size is zero or exceeds

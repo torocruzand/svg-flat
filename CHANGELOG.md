@@ -11,6 +11,12 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 7: stability)
+- Scene building honours `RenderOptions::cancel` (polled every 256 element
+  visits), and the new `SvgDocument::try_flatten_with_options` reports
+  cancellation as `SvgError::Cancelled`; previously only rasterization
+  could be cancelled.
+
 ### Changed (rename)
 - The crate is renamed from `svg4rust` to **`svg-std`** (`use svg_std::…`)
   and the repository moved to `github.com/torocruzand/svg-std`: the name

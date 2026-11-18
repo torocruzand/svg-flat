@@ -656,6 +656,9 @@ fn parse_angle(s: &str) -> Option<f32> {
 /// Maximum nesting of patterns (a pattern whose content uses a pattern …).
 const MAX_PATTERN_NESTING: usize = 4;
 
+/// Budget spends between polls of `RenderOptions::cancel` while building.
+const CANCEL_CHECK_VISITS: u32 = 256;
+
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
 
@@ -1010,6 +1013,10 @@ struct Builder<'d, 'o> {
     languages: &'o [&'o str],
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
+    /// Budget spends so far (drives cancellation polling).
+    ticks: Cell<u32>,
+    /// Set when the host's cancellation flag stopped the build.
+    cancelled: Cell<bool>,
     /// Remaining fill/stroke commands that may be emitted.
     draw_budget: usize,
     max_depth: usize,
@@ -1057,6 +1064,8 @@ fn build_scene_at(
         root_size: doc.view_box().map_or(doc.size(), |v| (v.width, v.height)),
         languages: options.languages,
         budget: Cell::new(doc.max_expanded()),
+        ticks: Cell::new(0),
+        cancelled: Cell::new(false),
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
         path_cache: RefCell::new(HashMap::new()),
@@ -1064,6 +1073,18 @@ fn build_scene_at(
     };
     if width > 0 && height > 0 {
         b.render_root(width as f32, height as f32, current_color);
+    }
+    if b.cancelled.get()
+        || options
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        // Cancelled: return no commands rather than a misleading partial scene.
+        return VectorScene {
+            width,
+            height,
+            commands: Vec::new(),
+        };
     }
     VectorScene {
         width,
@@ -1127,7 +1148,22 @@ impl Builder<'_, '_> {
     }
 
     /// Consumes one unit of the element-visit budget; `false` when exhausted.
+    ///
+    /// Also polls the cancellation flag every [`CANCEL_CHECK_VISITS`]
+    /// visits; once it is set the budget is exhausted so building stops
+    /// promptly and the partial scene is discarded by the caller.
     fn spend(&self) -> bool {
+        let ticks = self.ticks.get().wrapping_add(1);
+        self.ticks.set(ticks);
+        if ticks.is_multiple_of(CANCEL_CHECK_VISITS)
+            && self
+                .options
+                .cancel
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.budget.set(0);
+            self.cancelled.set(true);
+        }
         match self.budget.get().checked_sub(1) {
             Some(b) => {
                 self.budget.set(b);
