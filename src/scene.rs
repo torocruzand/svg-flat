@@ -578,7 +578,20 @@ fn css_filter_syntax_ok(name: &str, args: &str) -> bool {
                 || parse_single_number(a) == Some(0.0)
                 || (a.ends_with(char::is_alphabetic) && parse_angle(a).is_some())
         }
-        "drop-shadow" => true,
+        // Two or three lengths and at most one color, space separated.
+        "drop-shadow" => {
+            let (mut lengths, mut colors) = (0, 0);
+            for tok in split_css_tokens(a) {
+                if Length::parse(tok).is_some() {
+                    lengths += 1;
+                } else if !tok.contains(',') && parse_color(tok).is_some() {
+                    colors += 1;
+                } else {
+                    return false;
+                }
+            }
+            (2..=3).contains(&lengths) && colors <= 1
+        }
         _ => false,
     }
 }

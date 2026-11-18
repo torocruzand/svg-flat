@@ -1317,6 +1317,11 @@ fn invalid_filter_function_list_is_ignored() {
         "opacity(-1)",
         "frobnicate(1)",
         "blur(-2)",
+        "drop-shadow()",
+        "drop-shadow(4)",
+        "drop-shadow(red, 1, 2)",
+        "drop-shadow(1 2 3 4)",
+        "drop-shadow(1 2 red blue)",
     ] {
         assert!(near(draw(f), plain, 1), "{f}: {:?}", draw(f));
     }
@@ -1325,6 +1330,7 @@ fn invalid_filter_function_list_is_ignored() {
         "grayscale()",
         "opacity(50%)",
         "hue-rotate(0) invert()",
+        "drop-shadow(1 2 3 red) invert()",
     ] {
         assert!(!near(draw(f), plain, 4), "{f}");
     }
