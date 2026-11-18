@@ -34,6 +34,7 @@
 mod color4;
 mod css;
 mod encoding;
+pub mod filter;
 pub mod geometry;
 pub mod image;
 mod inflate;
@@ -704,6 +705,19 @@ impl SvgDocument {
                         // still enforce the external-reference policy.
                         self.check_ref(h)?;
                     }
+                }
+            }
+            // Every url() in a filter list (`url(#a) blur(2px) url(#b)`).
+            if let Some(v) = self.prop(id, "filter") {
+                let mut rest = v;
+                while let Some(pos) = rest.find("url(") {
+                    let Some((target, after)) = parse_url(&rest[pos..]) else {
+                        break;
+                    };
+                    if let Some(t) = self.check_ref(target)? {
+                        slot.push(t);
+                    }
+                    rest = after;
                 }
             }
             // clip-path and mask references expand content and may form cycles.

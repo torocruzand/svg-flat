@@ -1027,3 +1027,140 @@ fn text_preserve_whitespace() {
     assert_eq!(px(&pm, 2, 10)[3], 0);
     assert_eq!(px(&pm, 11, 10)[3], 255);
 }
+
+#[test]
+fn filter_flood_offset_and_composite() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+              <filter id="flood" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
+                <feFlood flood-color="lime" flood-opacity="0.5"/>
+              </filter>
+              <filter id="off" filterUnits="userSpaceOnUse" x="10" y="0" width="10" height="10"><feOffset dx="3" dy="0"/></filter>
+              <filter id="in" filterUnits="userSpaceOnUse" x="20" y="0" width="10" height="10">
+                <feFlood flood-color="blue" result="f"/>
+                <feComposite in="f" in2="SourceAlpha" operator="in"/>
+              </filter>
+              <rect x="4" y="4" width="2" height="2" fill="red" filter="url(#flood)"/>
+              <rect x="10" width="2" height="10" fill="red" filter="url(#off)"/>
+              <rect x="22" width="3" height="10" fill="red" filter="url(#in)"/>
+            </svg>"##
+        ),
+        30,
+        10,
+    );
+    // The flood replaces the source and fills the whole filter region.
+    assert!(near(px(&pm, 1, 1), [0, 255, 0, 128], 1));
+    assert!(near(px(&pm, 5, 5), [0, 255, 0, 128], 1));
+    // Offset moves the rect right by 3.
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+    assert_eq!(px(&pm, 13, 5), [255, 0, 0, 255]);
+    // Flood clipped to the source alpha: a blue rect where the red one was.
+    assert_eq!(px(&pm, 23, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 27, 5)[3], 0);
+}
+
+#[test]
+fn filter_blur_conserves_coverage_and_spreads() {
+    let mk = |filter: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="60" height="60"><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="60" height="60">{filter}</filter>
+                   <rect x="25" y="25" width="10" height="10" filter="url(#b)"/></svg>"#
+            ),
+            60,
+            60,
+        )
+    };
+    let sharp = mk(r#"<feOffset/>"#);
+    for sd in ["1", "4"] {
+        let blurred = mk(&format!(r#"<feGaussianBlur stdDeviation="{sd}"/>"#));
+        assert!((alpha_sum(&blurred) - alpha_sum(&sharp)).abs() < 2.0, "sd {sd}");
+        assert!(px(&blurred, 22, 30)[3] > 0, "spreads outside the rect");
+        assert!(px(&blurred, 30, 30)[3] < 255 || sd == "1");
+        // Symmetric.
+        assert_eq!(px(&blurred, 20, 30)[3], px(&blurred, 39, 30)[3]);
+    }
+}
+
+#[test]
+fn filter_color_matrix_morphology_and_merge() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <filter id="gray" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/></filter>
+              <filter id="grow" filterUnits="userSpaceOnUse" x="10" y="0" width="10" height="10"><feMorphology operator="dilate" radius="2"/></filter>
+              <filter id="merge" filterUnits="userSpaceOnUse" x="20" y="0" width="20" height="10">
+                <feFlood flood-color="blue" result="bg"/>
+                <feMerge><feMergeNode in="bg"/><feMergeNode in="SourceGraphic"/></feMerge>
+              </filter>
+              <rect width="10" height="10" fill="red" filter="url(#gray)"/>
+              <rect x="14" y="4" width="2" height="2" fill="lime" filter="url(#grow)"/>
+              <rect x="25" width="5" height="10" fill="red" filter="url(#merge)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    // saturate(0) of red = 0.213 * 255 ≈ 54 gray.
+    assert!(near(px(&pm, 5, 5), [54, 54, 54, 255], 2));
+    // Dilate by 2: the 2x2 square becomes 6x6 (x 12..18).
+    assert_eq!(px(&pm, 12, 5)[1], 255);
+    assert_eq!(px(&pm, 11, 5)[3], 0);
+    // Merge: source over flood.
+    assert_eq!(px(&pm, 22, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 27, 5), [255, 0, 0, 255]);
+}
+
+#[test]
+fn css_filter_functions() {
+    let mk = |f: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="10" height="10"><rect width="10" height="10" fill="red" style="filter: {f}"/></svg>"#
+            ),
+            10,
+            10,
+        );
+        px(&pm, 5, 5)
+    };
+    assert!(near(mk("invert(1)"), [0, 255, 255, 255], 1));
+    assert!(near(mk("opacity(0.5)"), [255, 0, 0, 128], 1));
+    assert!(near(mk("grayscale(1)"), [54, 54, 54, 255], 2));
+    assert!(near(mk("brightness(0.5)"), [128, 0, 0, 255], 1));
+    assert!(near(mk("grayscale(1) invert(1)"), [201, 201, 201, 255], 2), "chained");
+    assert!(near(mk("none"), [255, 0, 0, 255], 0));
+    // drop-shadow extends beyond the element.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="20" height="20"><rect width="10" height="10" fill="red" style="filter: drop-shadow(5px 5px blue)"/></svg>"#
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 12, 12), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+}
+
+#[test]
+fn filter_turbulence_is_deterministic_and_invalid_refs_hide() {
+    let svg = format!(
+        r##"<svg {SVG} width="32" height="32">
+          <filter id="t" filterUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><feTurbulence baseFrequency="0.1" numOctaves="3" seed="7"/></filter>
+          <rect width="32" height="32" filter="url(#t)"/>
+          <rect width="32" height="32" fill="red" filter="url(#missing)"/>
+        </svg>"##
+    );
+    let a = render(&svg, 32, 32);
+    let b = render(&svg, 32, 32);
+    assert_eq!(a, b);
+    assert!(alpha_sum(&a) > 10.0);
+    // The red rect with a missing filter is not rendered.
+    assert!(
+        a.data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| !(p[0] > 200 && p[1] < 50 && p[3] == 255))
+    );
+}

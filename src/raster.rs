@@ -371,7 +371,8 @@ fn clip_bounds(clip: &ClipPath, depth: usize) -> Option<Rect> {
 
 /// A layer being measured: (index in the output, content bounds, clip
 /// bounds if the layer is clipped).
-type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>);
+/// Filtered layers use their filter region instead of their content bounds.
+type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>, Option<Rect>);
 
 /// Computes the device bounds of every layer (in `PushLayer` order): the
 /// union of its content, intersected with its clip and the viewport.
@@ -380,7 +381,8 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
     // (index into `out`, content bounds, clip bounds if clipped)
     let mut stack: Vec<OpenLayer> = Vec::new();
     let close = |stack: &mut Vec<OpenLayer>, out: &mut Vec<Option<IRect>>| {
-        if let Some((i, content, clip)) = stack.pop() {
+        if let Some((i, content, clip, fixed)) = stack.pop() {
+            let content = if fixed.is_some() { fixed } else { content };
             let r = match clip {
                 Some(c) => content.zip(c).and_then(|(a, b)| a.intersection(&b)),
                 None => content,
@@ -412,7 +414,8 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
                     (a, None) => a,
                     (None, b) => b,
                 };
-                stack.push((out.len(), None, limit));
+                let fixed = l.filter.as_ref().map(|f| f.region.transform(&f.transform));
+                stack.push((out.len(), None, limit, fixed));
                 out.push(None);
                 continue;
             }
@@ -457,6 +460,7 @@ struct Layer {
     opacity: f32,
     clip: Option<Vec<u8>>,
     blend: BlendMode,
+    filter: Option<Box<crate::filter::Filter>>,
 }
 
 impl Layer {
@@ -467,6 +471,7 @@ impl Layer {
             opacity: sanitize_opacity(opacity),
             clip,
             blend: BlendMode::Normal,
+            filter: None,
         }
     }
 }
@@ -928,13 +933,17 @@ impl Renderer<'_> {
             self.real_layers += 1;
             let mut layer = Layer::new(rect, l.opacity, clip);
             layer.blend = l.blend;
+            layer.filter = l.filter.clone();
             self.stack.push(Entry::Real(layer));
         } else {
             // Over budget: approximate by applying opacity and coverage to
             // each child draw. If even the coverage buffer does not fit, a
             // clipped/masked layer is hidden entirely rather than drawn
             // unclipped (never reveal content that was meant to be hidden).
-            let clip = if !needs_coverage {
+            let clip = if l.filter.is_some() {
+                // A filter needs its own buffer: hide rather than draw unfiltered.
+                Some((rect, Vec::new()))
+            } else if !needs_coverage {
                 None
             } else if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes {
                 self.live_bytes += clip_bytes;
@@ -948,6 +957,28 @@ impl Renderer<'_> {
             }));
         }
         Ok(())
+    }
+
+    /// Runs a filter over a layer's pixels in place (transparent on failure).
+    fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
+        let r = layer.rect;
+        let px = layer
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p.map(|c| c as f32 / U16_SCALE))
+            .collect();
+        let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
+        let budget = self.limits.max_layer_bytes.saturating_sub(self.live_bytes);
+        match crate::filter::apply(filter, &src, (r.x0 as f32, r.y0 as f32), budget) {
+            Some(out) => {
+                for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
+                    *d = s.map(to_u16);
+                }
+            }
+            None => layer.data.fill(0),
+        }
     }
 
     /// Combined clip × mask coverage of a layer over `rect`.
@@ -1014,9 +1045,12 @@ impl Renderer<'_> {
             return;
         }
         match self.stack.pop() {
-            Some(Entry::Real(layer)) => {
+            Some(Entry::Real(mut layer)) => {
                 self.live_bytes -= layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
                 self.real_layers -= 1;
+                if let Some(filter) = layer.filter.take() {
+                    self.apply_filter(&mut layer, &filter);
+                }
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
                     composite(dst, &mods, &layer);
                 }
@@ -1298,6 +1332,10 @@ fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
 /// Blends premultiplied source `s` (alpha `sa`) onto premultiplied
 /// backdrop `b` (alpha `ba`) with a CSS blend mode; returns premultiplied
 /// color: `cs·as·(1−ab) + cb·ab·(1−as) + as·ab·B(cb, cs)`.
+pub(crate) fn blend_premul(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    blend_pixel(mode, s, sa, b, ba)
+}
+
 fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
     let un = |c: [f32; 3], a: f32| {
         if a > 0.0 {
@@ -1545,6 +1583,12 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
                 ..i.clone()
             }),
             SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
+                filter: l.filter.as_ref().map(|f| {
+                    Box::new(crate::filter::Filter {
+                        transform: *extra * f.transform,
+                        ..(**f).clone()
+                    })
+                }),
                 clip: l.clip.as_ref().map(|c| clip(c, extra)),
                 mask: l.mask.as_ref().map(|m| Box::new(mask(m, extra))),
                 ..l.clone()

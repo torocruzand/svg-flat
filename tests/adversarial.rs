@@ -466,3 +466,48 @@ fn per_glyph_text_floods_are_bounded() {
     };
     timed(|| doc.render_rgba_with_options(128, 128, Color::BLACK, &opts).unwrap());
 }
+
+#[test]
+fn hostile_filters_are_bounded() {
+    let cases = [
+        r#"<feGaussianBlur stdDeviation="1e9"/>"#.to_string(),
+        r#"<feMorphology operator="dilate" radius="1e9"/>"#.to_string(),
+        r#"<feMorphology radius="-5"/>"#.to_string(),
+        r#"<feConvolveMatrix order="1000" kernelMatrix="1"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="0.05" numOctaves="1000000000"/>"#.to_string(),
+        r#"<feOffset dx="1e30" dy="-1e30"/>"#.to_string(),
+        r#"<feDisplacementMap scale="1e30" in2="SourceGraphic"/>"#.to_string(),
+        r#"<feComponentTransfer><feFuncR type="table" tableValues=""/><feFuncA type="gamma" exponent="1e30"/></feComponentTransfer>"#.to_string(),
+        r#"<feTile in="nothing"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="1e30 1e-30" stitchTiles="stitch" numOctaves="10" seed="-1e30"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="0.01" stitchTiles="stitch" numOctaves="10" x="1e20" width="5"/>"#.to_string(),
+        r#"<feDiffuseLighting><feDistantLight/></feDiffuseLighting>"#.to_string(),
+        r#"<feBlend in="a" in2="b"/>"#.repeat(200),
+    ];
+    for prims in cases {
+        let s = format!(
+            r##"<svg viewBox="0 0 100 100"><filter id="f" filterUnits="userSpaceOnUse" x="-1e9" y="-1e9" width="2e9" height="2e9">{prims}</filter><rect width="50" height="50" filter="url(#f)"/></svg>"##
+        );
+        let doc = SvgDocument::parse(&s).unwrap();
+        timed(|| doc.render_rgba(512, 512, Color::BLACK));
+    }
+
+    // Thousands of blurred elements.
+    let mut s =
+        String::from(r#"<svg viewBox="0 0 100 100"><filter id="b"><feGaussianBlur stdDeviation="1"/></filter>"#);
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="1" height="1" filter="url(#b)"/>"##,
+            i % 100,
+            i / 100
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+
+    // External references inside filter lists are rejected.
+    let s = r#"<svg><rect filter="blur(2px) url(http://evil/f.svg#x)"/></svg>"#;
+    assert!(matches!(SvgDocument::parse(s), Err(SvgError::ExternalReference { .. })));
+}

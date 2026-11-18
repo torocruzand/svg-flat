@@ -59,6 +59,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `src/encoding.rs` | gzip detection, BOM / UTF-16 / Latin-1 / Windows-1252 decoding |
 | `src/inflate.rs` | Hardened DEFLATE / gzip / zlib decoder |
 | `src/image.rs` | `data:` URIs, base64, hardened PNG decoder |
+| `src/filter.rs` | Filter effect types and the CPU implementation |
 | `src/css.rs` | Selector parsing / matching (combinators, attributes, pseudo-classes) |
 | `src/color4.rs` | CSS Color 4 functions (`lab`, `oklch`, `color()`, …) |
 | `src/lexer.rs` | Shared number and list micro-syntax lexer |
@@ -90,6 +91,8 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
 | Output size | `raster::MAX_PIXELS` |
 | Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` |
+| Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes` |
+| Images | `image::MAX_IMAGE_PIXELS`, decode once per element, SVG images one level deep |
 | Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |
 | Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |
 

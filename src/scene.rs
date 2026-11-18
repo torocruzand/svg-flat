@@ -5,6 +5,7 @@
 //! units are resolved; each path carries the full user-space → device-pixel
 //! transform, so GPU renderers can consume it directly.
 
+use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, TransferFn};
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
@@ -133,6 +134,8 @@ pub struct LayerCommand {
     pub mask: Option<Box<Mask>>,
     /// How the layer is blended onto what is below (`mix-blend-mode`).
     pub blend: BlendMode,
+    /// Filter effects applied to the layer before clip, mask and opacity.
+    pub filter: Option<Box<Filter>>,
 }
 
 /// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
@@ -429,6 +432,167 @@ fn marker_vertices(path: &Path) -> Vec<MarkerVertex> {
                 cur = end;
             }
         }
+    }
+    out
+}
+
+/// The filter primitives being assembled for one element.
+#[derive(Default)]
+struct FilterChain {
+    prims: Vec<FilterPrimitive>,
+    region: Option<Rect>,
+    /// Alpha-extraction primitives already created per source index.
+    alpha_of: HashMap<Option<usize>, usize>,
+}
+
+const IDENTITY_MATRIX: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+];
+
+impl FilterChain {
+    /// Output of the chain so far (`None`: the element's own rendering).
+    fn last_output(&self) -> Option<usize> {
+        self.prims.len().checked_sub(1)
+    }
+
+    /// `SourceGraphic` for a filter in the chain: the previous filter's output.
+    fn source(&self, start: Option<usize>) -> FilterInput {
+        start.map_or(FilterInput::SourceGraphic, FilterInput::Result)
+    }
+
+    /// `SourceAlpha` for a filter in the chain.
+    fn source_alpha(&mut self, start: Option<usize>) -> FilterInput {
+        let Some(i) = start else {
+            return FilterInput::SourceAlpha;
+        };
+        if let Some(&a) = self.alpha_of.get(&start) {
+            return FilterInput::Result(a);
+        }
+        let mut m = [0.0; 20];
+        m[18] = 1.0;
+        let sub = self
+            .prims
+            .get(i)
+            .map_or(Rect::from_xywh(0.0, 0.0, 0.0, 0.0), |p| p.subregion);
+        self.prims.push(FilterPrimitive {
+            kind: FilterKind::ColorMatrix {
+                input: FilterInput::Result(i),
+                matrix: m,
+            },
+            subregion: sub,
+            linear_rgb: false,
+        });
+        let a = self.prims.len() - 1;
+        self.alpha_of.insert(start, a);
+        FilterInput::Result(a)
+    }
+}
+
+fn saturate_matrix(s: f32) -> [f32; 20] {
+    [
+        0.213 + 0.787 * s,
+        0.715 - 0.715 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 + 0.285 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 - 0.715 * s,
+        0.072 + 0.928 * s,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+fn hue_rotate_matrix(deg: f32) -> [f32; 20] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        0.213 + c * 0.787 - s * 0.213,
+        0.715 - c * 0.715 - s * 0.715,
+        0.072 - c * 0.072 + s * 0.928,
+        0.0,
+        0.0,
+        0.213 - c * 0.213 + s * 0.143,
+        0.715 + c * 0.285 + s * 0.140,
+        0.072 - c * 0.072 - s * 0.283,
+        0.0,
+        0.0,
+        0.213 - c * 0.213 - s * 0.787,
+        0.715 - c * 0.715 + s * 0.715,
+        0.072 + c * 0.928 + s * 0.072,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+/// Splits `a(…) b(…)` into (name, args) pairs, honouring nested parens.
+fn split_functions(s: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, ch) in rest[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        if name.is_empty() || out.len() >= crate::filter::MAX_PRIMITIVES {
+            return None;
+        }
+        out.push((name, &rest[open + 1..close]));
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(out)
+}
+
+/// Splits CSS arguments on whitespace outside parentheses.
+fn split_css_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0i32, None);
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
     }
     out
 }
@@ -879,15 +1043,26 @@ impl Builder<'_, '_> {
             .and_then(BlendMode::parse)
             .unwrap_or_default();
         let isolate = self.doc.prop(id, "isolation").map(str::trim) == Some("isolate");
+        let filter = match self.doc.prop(id, "filter") {
+            Some(v) => self.build_filter(id, v, t, vp, depth)?.map(Box::new),
+            None => None,
+        };
         // Blending needs the element composited as one group.
         let fold_opacity = fold_opacity && blend == BlendMode::Normal;
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
-        if clip.is_some() || mask.is_some() || layer_opacity < 1.0 || blend != BlendMode::Normal || isolate {
+        if clip.is_some()
+            || mask.is_some()
+            || filter.is_some()
+            || layer_opacity < 1.0
+            || blend != BlendMode::Normal
+            || isolate
+        {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: layer_opacity,
                 clip,
                 mask,
                 blend,
+                filter,
             }));
             Some(true)
         } else {
@@ -1137,6 +1312,7 @@ impl Builder<'_, '_> {
                 }),
                 mask: None,
                 blend: BlendMode::Normal,
+                filter: None,
             }));
             pushed = true;
         }
@@ -1873,6 +2049,7 @@ impl Builder<'_, '_> {
                 }),
                 mask: None,
                 blend: BlendMode::Normal,
+                filter: None,
             }));
         }
         match source {
@@ -2018,6 +2195,7 @@ impl Builder<'_, '_> {
                 }),
                 mask: None,
                 blend: BlendMode::Normal,
+                filter: None,
             }));
         }
         self.marker_stack.push(marker);
@@ -2035,6 +2213,520 @@ impl Builder<'_, '_> {
             self.commands.push(SceneCommand::PopLayer);
         }
         true
+    }
+
+    /// Resolves the `filter` property. `None`: the element must not be
+    /// rendered (invalid reference). `Some(None)`: no filter.
+    fn build_filter(
+        &mut self,
+        id: NodeId,
+        value: &str,
+        t: &Transform,
+        vp: Viewport,
+        depth: usize,
+    ) -> Option<Option<Filter>> {
+        let value = value.trim();
+        if value == "none" {
+            return Some(None);
+        }
+        let bbox = self
+            .node_bbox(id, vp, depth)
+            .filter(|b| b.width() >= 0.0 && b.height() >= 0.0);
+        let mut chain = FilterChain::default();
+        for (name, args) in split_functions(value)? {
+            if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
+                return None;
+            }
+            if name == "url" {
+                let target = args.trim().trim_matches(|c| c == '"' || c == '\'');
+                let fid = self
+                    .doc
+                    .resolve_fragment(target)
+                    .filter(|&f| self.doc.name(f) == "filter")?;
+                self.filter_element(fid, bbox, vp, &mut chain)?;
+            } else {
+                self.css_filter_function(name, args, bbox, &mut chain)?;
+            }
+        }
+        if chain.prims.is_empty() {
+            return Some(None);
+        }
+        Some(Some(Filter {
+            region: chain.region?,
+            transform: *t,
+            primitives: chain.prims,
+        }))
+    }
+
+    /// Appends the primitives of a `<filter>` element to the chain.
+    fn filter_element(&mut self, fid: NodeId, bbox: Option<Rect>, vp: Viewport, chain: &mut FilterChain) -> Option<()> {
+        if !self.spend() {
+            return None;
+        }
+        let doc = self.doc;
+        let refs = self.ref_chain(fid, &["filter"]);
+        let attr = |name: &str| refs.iter().find_map(|&g| doc.attr(g, name));
+        let owner = refs.iter().copied().find(|&g| doc.element_children(g).next().is_some());
+        let bbox_units = attr("filterUnits").map(str::trim) != Some("userSpaceOnUse");
+        let prim_bbox = attr("primitiveUnits").map(str::trim) == Some("objectBoundingBox");
+        if (bbox_units || prim_bbox) && bbox.is_none_or(|b| b.width() <= 0.0 || b.height() <= 0.0) {
+            return None; // no bounding box: element not rendered
+        }
+        let b = bbox.unwrap_or(Rect::from_xywh(0.0, 0.0, 0.0, 0.0));
+        let len = |v: Option<&str>, default: f32, reference: f32, bbox_mode: bool, origin: f32, size: f32| -> f32 {
+            let l = v
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(default, crate::style::Unit::Percent));
+            if bbox_mode {
+                origin + l.resolve(16.0, 1.0) * size
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let rx = len(attr("x"), -10.0, vp.w, bbox_units, b.x0, b.width());
+        let ry = len(attr("y"), -10.0, vp.h, bbox_units, b.y0, b.height());
+        let rw = len(attr("width"), 120.0, vp.w, bbox_units, 0.0, b.width());
+        let rh = len(attr("height"), 120.0, vp.h, bbox_units, 0.0, b.height());
+        if !(rw > 0.0 && rh > 0.0) {
+            return None;
+        }
+        let region = Rect::from_xywh(rx, ry, rw, rh);
+        chain.region = Some(chain.region.map_or(region, |r| r.union(&region)));
+        let owner = owner?;
+        // Values in primitive units: user space, or fractions of the bbox.
+        let scale_x = if prim_bbox { b.width() } else { 1.0 };
+        let scale_y = if prim_bbox { b.height() } else { 1.0 };
+        let filter_linear = doc.prop(fid, "color-interpolation-filters").map(str::trim) != Some("sRGB");
+        let base = chain.prims.len();
+        let start_source = chain.last_output();
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        for fe in doc.element_children(owner) {
+            if chain.prims.len() > crate::filter::MAX_PRIMITIVES || !self.spend() {
+                return None;
+            }
+            let fa = |n: &str| doc.attr(fe, n);
+            let num = |n: &str, d: f32| fa(n).and_then(parse_single_number).unwrap_or(d);
+            let pair = |n: &str, d: f32| -> (f32, f32) {
+                let v = fa(n).map(parse_number_list).unwrap_or_default();
+                match v.as_slice() {
+                    [a] => (*a, *a),
+                    [a, b, ..] => (*a, *b),
+                    _ => (d, d),
+                }
+            };
+            let prev = if chain.prims.len() > base {
+                Some(chain.prims.len() - 1)
+            } else {
+                start_source
+            };
+            let input = |n: &str, chain: &mut FilterChain| -> FilterInput {
+                match fa(n).map(str::trim) {
+                    None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
+                    Some("SourceGraphic") => chain.source(start_source),
+                    Some("SourceAlpha") => chain.source_alpha(start_source),
+                    Some(name) => names
+                        .get(name)
+                        .map(|&i| FilterInput::Result(i))
+                        .unwrap_or(FilterInput::Result(usize::MAX)), // unknown: transparent
+                }
+            };
+            let flood = |chain: &FilterChain| -> Color {
+                let _ = chain;
+                let c = match doc.prop(fe, "flood-color").map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => self.current_color,
+                    Some(v) => parse_color(v).unwrap_or(Color::BLACK),
+                    None => Color::BLACK,
+                };
+                c.with_opacity(doc.prop(fe, "flood-opacity").and_then(parse_opacity).unwrap_or(1.0))
+            };
+            let kind = match doc.name(fe) {
+                "feGaussianBlur" => {
+                    let (sx, sy) = pair("stdDeviation", 0.0);
+                    FilterKind::GaussianBlur {
+                        input: input("in", chain),
+                        std_dev_x: sx.max(0.0) * scale_x,
+                        std_dev_y: sy.max(0.0) * scale_y,
+                    }
+                }
+                "feOffset" => FilterKind::Offset {
+                    input: input("in", chain),
+                    dx: num("dx", 0.0) * scale_x,
+                    dy: num("dy", 0.0) * scale_y,
+                },
+                "feFlood" => FilterKind::Flood { color: flood(chain) },
+                "feColorMatrix" => {
+                    let values = fa("values").map(parse_number_list).unwrap_or_default();
+                    let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
+                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0)),
+                        "hueRotate" => hue_rotate_matrix(values.first().copied().unwrap_or(0.0)),
+                        "luminanceToAlpha" => {
+                            let mut m = [0.0; 20];
+                            m[15] = 0.2125;
+                            m[16] = 0.7154;
+                            m[17] = 0.0721;
+                            m
+                        }
+                        _ if values.len() == 20 => values.try_into().unwrap_or(IDENTITY_MATRIX),
+                        _ => IDENTITY_MATRIX,
+                    };
+                    FilterKind::ColorMatrix {
+                        input: input("in", chain),
+                        matrix,
+                    }
+                }
+                "feComponentTransfer" => {
+                    let mut funcs = [const { TransferFn::Identity }; 4];
+                    for f in doc.element_children(fe) {
+                        let k = match doc.name(f) {
+                            "feFuncR" => 0,
+                            "feFuncG" => 1,
+                            "feFuncB" => 2,
+                            "feFuncA" => 3,
+                            _ => continue,
+                        };
+                        let g = |n: &str, d: f32| doc.attr(f, n).and_then(parse_single_number).unwrap_or(d);
+                        let table = || {
+                            doc.attr(f, "tableValues")
+                                .map(parse_number_list)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(1024)
+                                .collect::<Vec<f32>>()
+                        };
+                        funcs[k] = match doc.attr(f, "type").map(str::trim) {
+                            Some("table") => TransferFn::Table(table()),
+                            Some("discrete") => TransferFn::Discrete(table()),
+                            Some("linear") => TransferFn::Linear {
+                                slope: g("slope", 1.0),
+                                intercept: g("intercept", 0.0),
+                            },
+                            Some("gamma") => TransferFn::Gamma {
+                                amplitude: g("amplitude", 1.0),
+                                exponent: g("exponent", 1.0),
+                                offset: g("offset", 0.0),
+                            },
+                            _ => TransferFn::Identity,
+                        };
+                    }
+                    FilterKind::ComponentTransfer {
+                        input: input("in", chain),
+                        funcs,
+                    }
+                }
+                "feComposite" => {
+                    let op = match fa("operator").map(str::trim) {
+                        Some("in") => CompositeOp::In,
+                        Some("out") => CompositeOp::Out,
+                        Some("atop") => CompositeOp::Atop,
+                        Some("xor") => CompositeOp::Xor,
+                        Some("arithmetic") => CompositeOp::Arithmetic {
+                            k1: num("k1", 0.0),
+                            k2: num("k2", 0.0),
+                            k3: num("k3", 0.0),
+                            k4: num("k4", 0.0),
+                        },
+                        _ => CompositeOp::Over,
+                    };
+                    FilterKind::Composite {
+                        input: input("in", chain),
+                        input2: input("in2", chain),
+                        op,
+                    }
+                }
+                "feMerge" => {
+                    let mut inputs = Vec::new();
+                    for node in doc
+                        .element_children(fe)
+                        .filter(|&n| doc.name(n) == "feMergeNode")
+                        .take(256)
+                    {
+                        inputs.push(match doc.attr(node, "in").map(str::trim) {
+                            None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
+                            Some("SourceGraphic") => chain.source(start_source),
+                            Some("SourceAlpha") => chain.source_alpha(start_source),
+                            Some(n) => names
+                                .get(n)
+                                .map_or(FilterInput::Result(usize::MAX), |&i| FilterInput::Result(i)),
+                        });
+                    }
+                    FilterKind::Merge { inputs }
+                }
+                "feBlend" => FilterKind::Blend {
+                    input: input("in", chain),
+                    input2: input("in2", chain),
+                    mode: fa("mode").and_then(BlendMode::parse).unwrap_or_default(),
+                },
+                "feMorphology" => {
+                    let (rx, ry) = pair("radius", 0.0);
+                    FilterKind::Morphology {
+                        input: input("in", chain),
+                        dilate: fa("operator").map(str::trim) == Some("dilate"),
+                        rx: rx * scale_x,
+                        ry: ry * scale_y,
+                    }
+                }
+                "feTile" => {
+                    let inp = input("in", chain);
+                    let tile = match inp {
+                        FilterInput::Result(i) => chain.prims.get(i).map_or(region, |p| p.subregion),
+                        _ => region,
+                    };
+                    FilterKind::Tile { input: inp, tile }
+                }
+                "feDropShadow" => {
+                    let (sx, sy) = pair("stdDeviation", 2.0);
+                    FilterKind::DropShadow {
+                        input: input("in", chain),
+                        dx: num("dx", 2.0) * scale_x,
+                        dy: num("dy", 2.0) * scale_y,
+                        std_dev_x: sx.max(0.0) * scale_x,
+                        std_dev_y: sy.max(0.0) * scale_y,
+                        color: flood(chain),
+                    }
+                }
+                "feTurbulence" => {
+                    let (fx, fy) = pair("baseFrequency", 0.0);
+                    FilterKind::Turbulence {
+                        base_freq_x: fx,
+                        base_freq_y: fy,
+                        octaves: num("numOctaves", 1.0).clamp(0.0, 10.0) as u32,
+                        seed: num("seed", 0.0),
+                        stitch: fa("stitchTiles").map(str::trim) == Some("stitch"),
+                        fractal_noise: fa("type").map(str::trim) == Some("fractalNoise"),
+                    }
+                }
+                "feConvolveMatrix" => {
+                    let order = fa("order").map(parse_number_list).unwrap_or_default();
+                    let (ox, oy) = match order.as_slice() {
+                        [a] => (*a, *a),
+                        [a, b, ..] => (*a, *b),
+                        _ => (3.0, 3.0),
+                    };
+                    let (ox, oy) = (ox.clamp(0.0, 1000.0) as usize, oy.clamp(0.0, 1000.0) as usize);
+                    let kernel: Vec<f32> = fa("kernelMatrix")
+                        .map(parse_number_list)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(crate::filter::MAX_KERNEL * crate::filter::MAX_KERNEL + 1)
+                        .collect();
+                    FilterKind::ConvolveMatrix {
+                        input: input("in", chain),
+                        order_x: ox,
+                        order_y: oy,
+                        kernel,
+                        divisor: num("divisor", 0.0),
+                        bias: num("bias", 0.0),
+                        target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
+                        target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
+                        edge: match fa("edgeMode").map(str::trim) {
+                            Some("wrap") => EdgeMode::Wrap,
+                            Some("none") => EdgeMode::None,
+                            _ => EdgeMode::Duplicate,
+                        },
+                        preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                    }
+                }
+                "feDisplacementMap" => {
+                    let channel = |n: &str| match fa(n).map(str::trim) {
+                        Some("R") => 0,
+                        Some("G") => 1,
+                        Some("B") => 2,
+                        _ => 3,
+                    };
+                    FilterKind::DisplacementMap {
+                        input: input("in", chain),
+                        input2: input("in2", chain),
+                        scale: num("scale", 0.0) * scale_x.max(scale_y),
+                        x_channel: channel("xChannelSelector"),
+                        y_channel: channel("yChannelSelector"),
+                    }
+                }
+                n if n.starts_with("fe") => FilterKind::Unsupported,
+                _ => continue,
+            };
+            // Primitive subregion (defaults to the filter region).
+            let sub = |n: &str, d: f32, reference: f32, origin: f32, size: f32| -> f32 {
+                match fa(n).and_then(Length::parse) {
+                    Some(l) if prim_bbox => origin + l.resolve(16.0, 1.0) * size,
+                    Some(l) => l.resolve(16.0, reference),
+                    None => d,
+                }
+            };
+            let subregion = Rect::from_xywh(
+                sub("x", region.x0, vp.w, b.x0, b.width()),
+                sub("y", region.y0, vp.h, b.y0, b.height()),
+                sub("width", region.width(), vp.w, 0.0, b.width()),
+                sub("height", region.height(), vp.h, 0.0, b.height()),
+            );
+            let linear = match doc.prop(fe, "color-interpolation-filters").map(str::trim) {
+                Some("sRGB") => false,
+                Some("linearRGB") => true,
+                _ => filter_linear,
+            };
+            chain.prims.push(FilterPrimitive {
+                kind,
+                subregion,
+                linear_rgb: linear,
+            });
+            if let Some(r) = fa("result").map(str::trim).filter(|r| !r.is_empty()) {
+                names.insert(r, chain.prims.len() - 1);
+            }
+        }
+        Some(())
+    }
+
+    /// Appends a CSS filter function (`blur()`, `drop-shadow()`, …).
+    fn css_filter_function(
+        &mut self,
+        name: &str,
+        args: &str,
+        bbox: Option<Rect>,
+        chain: &mut FilterChain,
+    ) -> Option<()> {
+        let b = bbox?;
+        let source = chain.last_output();
+        let input = chain.source(source);
+        let amount = |default: f32| -> f32 {
+            let a = args.trim();
+            if a.is_empty() {
+                return default;
+            }
+            if let Some(p) = a.strip_suffix('%') {
+                parse_single_number(p).map_or(default, |v| v / 100.0)
+            } else {
+                parse_single_number(a).unwrap_or(default)
+            }
+        };
+        let matrix = |m: [f32; 20]| FilterKind::ColorMatrix { input, matrix: m };
+        let linear = |slope: f32, intercept: f32| TransferFn::Linear { slope, intercept };
+        let (kind, margin) = match name {
+            "blur" => {
+                let s = Length::parse(args.trim())
+                    .map_or(0.0, |l| l.resolve(16.0, 1.0))
+                    .max(0.0);
+                (
+                    FilterKind::GaussianBlur {
+                        input,
+                        std_dev_x: s,
+                        std_dev_y: s,
+                    },
+                    3.0 * s,
+                )
+            }
+            "brightness" => {
+                let a = amount(1.0);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [linear(a, 0.0), linear(a, 0.0), linear(a, 0.0), TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "contrast" => {
+                let a = amount(1.0);
+                let c = linear(a, 0.5 - 0.5 * a);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [c.clone(), c.clone(), c, TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "grayscale" => (matrix(saturate_matrix(1.0 - amount(1.0).clamp(0.0, 1.0))), 0.0),
+            "saturate" => (matrix(saturate_matrix(amount(1.0))), 0.0),
+            "hue-rotate" => (matrix(hue_rotate_matrix(parse_angle(args).unwrap_or(0.0))), 0.0),
+            "sepia" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                let k = 1.0 - a;
+                (
+                    matrix([
+                        0.393 + 0.607 * k,
+                        0.769 - 0.769 * k,
+                        0.189 - 0.189 * k,
+                        0.0,
+                        0.0,
+                        0.349 - 0.349 * k,
+                        0.686 + 0.314 * k,
+                        0.168 - 0.168 * k,
+                        0.0,
+                        0.0,
+                        0.272 - 0.272 * k,
+                        0.534 - 0.534 * k,
+                        0.131 + 0.869 * k,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.0,
+                    ]),
+                    0.0,
+                )
+            }
+            "invert" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                let f = TransferFn::Table(vec![a, 1.0 - a]);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [f.clone(), f.clone(), f, TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "opacity" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [
+                            TransferFn::Identity,
+                            TransferFn::Identity,
+                            TransferFn::Identity,
+                            TransferFn::Table(vec![0.0, a]),
+                        ],
+                    },
+                    0.0,
+                )
+            }
+            "drop-shadow" => {
+                // <offset-x> <offset-y> [<blur>] [<color>] in any order of color.
+                let mut lengths = Vec::new();
+                let mut color = self.current_color;
+                for tok in split_css_tokens(args) {
+                    match Length::parse(tok) {
+                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(16.0, 1.0)),
+                        _ => color = parse_color(tok).unwrap_or(color),
+                    }
+                }
+                let (dx, dy) = (lengths.first().copied()?, lengths.get(1).copied()?);
+                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0) / 2.0;
+                (
+                    FilterKind::DropShadow {
+                        input,
+                        dx,
+                        dy,
+                        std_dev_x: blur,
+                        std_dev_y: blur,
+                        color,
+                    },
+                    dx.abs().max(dy.abs()) + 3.0 * blur,
+                )
+            }
+            _ => return None,
+        };
+        let region =
+            Rect::from_xywh(b.x0, b.y0, b.width(), b.height()).outset(margin + 0.1 * b.width().max(b.height()));
+        chain.region = Some(chain.region.map_or(region, |r| r.union(&region)));
+        chain.prims.push(FilterPrimitive {
+            kind,
+            subregion: region,
+            linear_rgb: false,
+        });
+        Some(())
     }
 
     /// Resolves a `<mask>` for the element `referencing` (whose user space

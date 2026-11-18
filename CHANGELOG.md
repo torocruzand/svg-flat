@@ -61,6 +61,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   intrinsic sizes and `image-rendering`. Decoding happens once per element
   and is charged to the builder budget; external images are never fetched.
 
+- Filters (`filter::Filter`, `LayerCommand::filter`): `url()` chains and
+  CSS filter functions; `feGaussianBlur`, `feOffset`, `feFlood`,
+  `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feMerge`,
+  `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`,
+  `feConvolveMatrix`, `feDisplacementMap`, with `filterUnits`,
+  `primitiveUnits`, subregions, named results, `SourceGraphic` /
+  `SourceAlpha` and linearRGB/sRGB per primitive. Bounded: at most 64
+  primitives, 16 MPx working area, results freed after last use, O(n)
+  blur and morphology for any radius, 15×15 kernels, 10 octaves. Lighting
+  and `feImage` produce transparent output. Invalid filter references hide
+  the element. Known limitation: content outside the canvas does not
+  bleed into filters near the canvas edge.
+
 ### Security (phase 3)
 - `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
   commands, bounding amplification such as markers on every vertex.
