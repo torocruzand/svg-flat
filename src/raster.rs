@@ -1346,6 +1346,17 @@ fn blend_row(
         }
         return;
     }
+    // Linear gradients: `t` is affine in x, so step it along the row
+    // instead of transforming every pixel.
+    let linear_step = match shader {
+        Shader::Linear {
+            inv, p0, d, inv_len2, ..
+        } => {
+            let p = inv.apply(Point::new(x0 as f32 + 0.5, y as f32 + 0.5));
+            Some(((p - *p0).dot(*d) * inv_len2, (inv.a * d.x + inv.b * d.y) * inv_len2))
+        }
+        _ => None,
+    };
     for (i, &cov) in row.iter().enumerate() {
         let x = x0 + i;
         // Without anti-aliasing a pixel is in or out by its coverage.
@@ -1361,7 +1372,12 @@ fn blend_row(
         if c <= 0.0 {
             continue;
         }
-        let src = shader.shade(x as f32 + 0.5, y as f32 + 0.5);
+        let src = match (linear_step, shader) {
+            (Some((t0, dt)), Shader::Linear { lut, spread, .. }) => {
+                lut_lookup(lut, apply_spread(t0 + dt * i as f32, *spread))
+            }
+            _ => shader.shade(x as f32 + 0.5, y as f32 + 0.5),
+        };
         let sa = src[3] * c;
         if sa <= 0.0 {
             continue;
