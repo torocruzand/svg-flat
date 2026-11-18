@@ -163,12 +163,11 @@ impl std::error::Error for SvgError {}
 
 /// Hard ceiling for [`ParseOptions::max_depth`].
 ///
-/// Rendering recurses once per nesting level and a stack overflow aborts
-/// the process, so the depth limit is clamped to this value whatever the
-/// options say. At 512 levels rendering needs under 1 MiB of stack (about
-/// 0.9 MiB in debug builds, less in release), which fits the default 2 MiB
-/// thread stack.
-pub const MAX_DEPTH_CEILING: usize = 512;
+/// Rendering walks the tree with a heap-allocated work list, so thread
+/// stack use does not grow with nesting. The ceiling is a resource bound:
+/// it caps the work list (a few hundred bytes per level), `<use>` chains
+/// and the per-element ancestor walks, whatever the options say.
+pub const MAX_DEPTH_CEILING: usize = 4096;
 
 /// Limits and policies applied while parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,10 +180,9 @@ pub struct ParseOptions {
     /// Maximum nesting depth, both in the XML tree and through references.
     /// Values above [`MAX_DEPTH_CEILING`] are clamped to it.
     ///
-    /// Rendering recurses once per level: budget roughly 1 KiB of stack per
-    /// level in release builds and 2 KiB in debug builds (the default of
-    /// 128 needs about 100 KiB / 250 KiB). Lower it when rendering on
-    /// threads with small stacks.
+    /// Rendering does not recurse per level, so this is a resource bound,
+    /// not a stack-size concern: any value up to the ceiling renders on
+    /// small thread stacks.
     pub max_depth: usize,
     /// Maximum total weight after expanding all `<use>` and `clip-path`
     /// references. Every element weighs 1 plus 1 per 16 bytes of geometry
@@ -351,8 +349,7 @@ impl SvgDocument {
 
     /// Parses an SVG document with custom options.
     pub fn parse_with_options(svg: &str, options: &ParseOptions) -> Result<SvgDocument, SvgError> {
-        // Rendering recurses per nesting level: no setting may lift the
-        // depth above the ceiling that keeps stack use under ~1 MiB.
+        // No setting may lift the depth above the ceiling (a resource bound).
         let options = &ParseOptions {
             max_depth: options.max_depth.min(MAX_DEPTH_CEILING),
             ..options.clone()
@@ -549,6 +546,12 @@ impl SvgDocument {
 
     pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
         &self.nodes[id].children
+    }
+
+    pub(crate) fn is_element(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Element { .. }))
     }
 
     pub(crate) fn element_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {

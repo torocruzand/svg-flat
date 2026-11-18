@@ -89,6 +89,35 @@ fn deep_nesting_is_rejected_without_stack_overflow() {
 }
 
 #[test]
+fn deep_reference_chains_render_on_a_small_stack() {
+    let ceiling = svg_flat::MAX_DEPTH_CEILING;
+    let opts = ParseOptions::default().max_depth(ceiling).max_expanded_nodes(1 << 25);
+    let small_stack = |doc: SvgDocument| {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || doc.render_rgba(8, 8, Color::BLACK))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    // A `<use>` chain as deep as the ceiling allows; the innermost group
+    // has a filter, so the bounding-box walk follows the whole chain too.
+    let n = ceiling - 8;
+    let mut chain = String::from(
+        r##"<svg viewBox="0 0 8 8"><defs><filter id="f"><feOffset dx="0"/></filter><rect id="u0" width="8" height="8"/>"##,
+    );
+    for i in 1..n {
+        chain.push_str(&format!(r##"<use id="u{i}" href="#u{}"/>"##, i - 1));
+    }
+    chain.push_str(&format!(
+        r##"</defs><g filter="url(#f)"><use href="#u{}"/></g></svg>"##,
+        n - 1
+    ));
+    let doc = SvgDocument::parse_with_options(&chain, &opts).unwrap();
+    assert_eq!(small_stack(doc).pixel(4, 4).unwrap().a, 255);
+}
+
+#[test]
 fn node_limit() {
     let svg = format!("<svg>{}</svg>", "<rect/>".repeat(1000));
     let opts = ParseOptions::default().max_nodes(500);
