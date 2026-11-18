@@ -1,4 +1,4 @@
-# AGENTS.md — rules for AI coding agents (and humans) working on svg-std
+# AGENTS.md — rules for AI coding agents (and humans) working on svg-flat
 
 This file is the canonical instruction set for automated contributors
 (Claude Code, Copilot, Cursor, Codex, Aider, …). `CLAUDE.md` and
@@ -7,7 +7,7 @@ anything.
 
 ## What this project is
 
-`svg-std` is a **zero-dependency, `#![forbid(unsafe_code)]` Rust library**
+`svg-flat` is a **zero-dependency, `#![forbid(unsafe_code)]` Rust library**
 that parses SVG (including `.svgz`), resolves it into a renderer-agnostic
 vector draw list (`VectorScene`), and rasterizes it on the CPU into RGBA8
 (`Pixmap`). It processes **untrusted input**: every SVG must be assumed
@@ -122,7 +122,7 @@ Also:
 - **Attack your change.** For each new loop, allocation or recursion, write a
   hostile input (huge counts, deep nesting, NaN/∞, enormous coordinates,
   self-references) and add it to `tests/adversarial.rs` using
-  `common::timed` (30 s bound, scalable with `SVG_STD_TEST_TIME_SCALE`).
+  `common::timed` (30 s bound, scalable with `SVG_FLAT_TEST_TIME_SCALE`).
   Size inputs so they run in well under a second locally: CI runners are
   several times slower.
 - **Fuzz findings and crash reports** become regression inputs: minimize

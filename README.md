@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/torocruzand/svg-std/main/assets/svg-std-horizontal-dark.svg">
-    <img src="https://raw.githubusercontent.com/torocruzand/svg-std/main/assets/svg-std-horizontal.svg" alt="svg-std" width="480">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/torocruzand/svg-flat/main/assets/svg-flat-horizontal-dark.svg">
+    <img src="https://raw.githubusercontent.com/torocruzand/svg-flat/main/assets/svg-flat-horizontal.svg" alt="svg-flat" width="480">
   </picture>
 </p>
 
@@ -30,7 +30,7 @@ anti-aliased software rasterizer.
   (`softbuffer`, image encoders, …).
 
 ```rust
-use svg_std::{Color, SvgDocument};
+use svg_flat::{Color, SvgDocument};
 
 let doc = SvgDocument::parse(r#"<svg viewBox="0 0 24 24">
     <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/>
@@ -75,12 +75,12 @@ Rust **1.100** or newer (edition 2024). The repository pins the toolchain in
 
 ## Text
 
-svg-std bundles no font code. To render `<text>`, implement `GlyphOutliner`,
+svg-flat bundles no font code. To render `<text>`, implement `GlyphOutliner`,
 for example with `cosmic-text`, `rustybuzz` + `ttf-parser`, or your engine's
 font system, and pass it in `RenderOptions`:
 
 ```rust
-use svg_std::{GlyphOutliner, RenderOptions, TextOutline, TextRequest};
+use svg_flat::{GlyphOutliner, RenderOptions, TextOutline, TextRequest};
 
 struct MyFonts;
 impl GlyphOutliner for MyFonts {
@@ -114,7 +114,7 @@ Without an outliner, text is skipped.
 | Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based and mutation fuzzing found no panics. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
-[SECURITY.md](https://github.com/torocruzand/svg-std/blob/main/SECURITY.md) for the full threat model.
+[SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md) for the full threat model.
 
 ## Rasterizer
 
@@ -142,7 +142,7 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
 - **Analytic tests** (`tests/render.rs`) check pixels against values derived
   from the geometry: exact rect coverage, half-pixel anti-aliasing, πr² circle
   area, cap areas, gradient ramps, clip regions.
-- **Golden images** (`tests/golden/*.pam`) were rendered by svg-std itself
+- **Golden images** (`tests/golden/*.pam`) were rendered by svg-flat itself
   and checked by eye. They guard against regressions; they are not a
   comparison with another renderer.
 - **Reference suite**: `examples/reference_suite.rs` compares renders with
@@ -152,12 +152,12 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
 
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/torocruzand/svg-std/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/torocruzand/svg-std/blob/main/AGENTS.md) (also the
-rules for AI coding agents), [docs/ARCHITECTURE.md](https://github.com/torocruzand/svg-std/blob/main/docs/ARCHITECTURE.md) and
-the [Code of Conduct](https://github.com/torocruzand/svg-std/blob/main/CODE_OF_CONDUCT.md). Report vulnerabilities privately as
-described in [SECURITY.md](https://github.com/torocruzand/svg-std/blob/main/SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/torocruzand/svg-flat/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/torocruzand/svg-flat/blob/main/AGENTS.md) (also the
+rules for AI coding agents), [docs/ARCHITECTURE.md](https://github.com/torocruzand/svg-flat/blob/main/docs/ARCHITECTURE.md) and
+the [Code of Conduct](https://github.com/torocruzand/svg-flat/blob/main/CODE_OF_CONDUCT.md). Report vulnerabilities privately as
+described in [SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md).
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/torocruzand/svg-std/blob/main/LICENSE-APACHE) or
-[MIT license](https://github.com/torocruzand/svg-std/blob/main/LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](https://github.com/torocruzand/svg-flat/blob/main/LICENSE-APACHE) or
+[MIT license](https://github.com/torocruzand/svg-flat/blob/main/LICENSE-MIT) at your option.

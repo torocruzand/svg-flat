@@ -5,8 +5,8 @@ use std::fmt::Write;
 mod common;
 
 use std::time::Instant;
-use svg_std::image::decode_png;
-use svg_std::{Color, SvgDocument};
+use svg_flat::image::decode_png;
+use svg_flat::{Color, SvgDocument};
 
 #[test]
 fn png_fixtures_decode_exactly() {
@@ -71,7 +71,7 @@ fn b64(data: &[u8]) -> String {
 #[test]
 fn image_element_renders_png_and_svg() {
     // A 2x1 PNG: red | blue.
-    let png = svg_std::Pixmap::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255])
+    let png = svg_flat::Pixmap::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255])
         .unwrap()
         .encode_png();
     let inner =
@@ -95,7 +95,7 @@ fn image_element_renders_png_and_svg() {
 
 #[test]
 fn image_aspect_ratio() {
-    let png = svg_std::Pixmap::from_rgba(1, 1, vec![255, 0, 0, 255])
+    let png = svg_flat::Pixmap::from_rgba(1, 1, vec![255, 0, 0, 255])
         .unwrap()
         .encode_png();
     // A square image in a 20x10 viewport, centred (meet): occupies x 5..15.
@@ -143,7 +143,7 @@ fn image_bombs_and_recursion_are_bounded() {
     assert!(t.elapsed() < common::time_bound());
 
     // The same image referenced thousands of times is decoded once.
-    let big = svg_std::Pixmap::from_rgba(256, 256, vec![200; 256 * 256 * 4])
+    let big = svg_flat::Pixmap::from_rgba(256, 256, vec![200; 256 * 256 * 4])
         .unwrap()
         .encode_png();
     let mut s = format!(

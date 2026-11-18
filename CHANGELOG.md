@@ -11,6 +11,14 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Changed (rename to svg-flat)
+- The crate is renamed from `svg-std` to **`svg-flat`** (`use svg_flat::…`)
+  and the repository moved to `github.com/torocruzand/svg-flat`: `-std`
+  read as a statement about `no_std` support, which confused Rust users.
+  "flat" names what the crate does, flattening SVG into a resolved draw
+  list or pixels. The test time-scale variable is now
+  `SVG_FLAT_TEST_TIME_SCALE`, and the logos were replaced.
+
 ### Added (phase 8: reference suite)
 - `examples/reference_suite.rs` renders a suite of SVG + reference PNG
   pairs and reports how many match. A weekly workflow runs it on the

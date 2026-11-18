@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 /// Every hostile input these tests cover took minutes (or exhausted memory)
 /// before it was fixed and takes milliseconds to a few seconds after, so a
 /// generous bound catches regressions without flaking on slow CI runners.
-/// Set `SVG_STD_TEST_TIME_SCALE` (e.g. `4`) on very slow machines or under
+/// Set `SVG_FLAT_TEST_TIME_SCALE` (e.g. `4`) on very slow machines or under
 /// instrumentation such as coverage.
 pub fn time_bound() -> Duration {
-    let scale = std::env::var("SVG_STD_TEST_TIME_SCALE")
+    let scale = std::env::var("SVG_FLAT_TEST_TIME_SCALE")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)

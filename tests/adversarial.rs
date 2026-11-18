@@ -7,7 +7,7 @@ mod common;
 
 use common::timed;
 use std::sync::atomic::AtomicBool;
-use svg_std::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
+use svg_flat::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
 
 #[test]
 fn offscreen_curve_excursions_are_culled() {
@@ -171,7 +171,7 @@ fn gradient_stops_are_capped_and_shared() {
         if let SceneCommand::Fill(f) = cmd
             && let Paint::LinearGradient(g) = &f.paint
         {
-            assert_eq!(g.stops.len(), svg_std::scene::MAX_GRADIENT_STOPS);
+            assert_eq!(g.stops.len(), svg_flat::scene::MAX_GRADIENT_STOPS);
             let p = std::sync::Arc::as_ptr(&g.stops);
             assert_eq!(*first.get_or_insert(p), p, "stops must be shared, not copied");
         }
@@ -400,11 +400,11 @@ fn backtracking_selectors_are_budgeted() {
 
 struct TinyOutliner;
 
-impl svg_std::GlyphOutliner for TinyOutliner {
-    fn outline(&self, req: &svg_std::TextRequest<'_>) -> Option<svg_std::TextOutline> {
+impl svg_flat::GlyphOutliner for TinyOutliner {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
         let n = req.text.chars().count() as f32;
-        Some(svg_std::TextOutline::new(
-            svg_std::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
+        Some(svg_flat::TextOutline::new(
+            svg_flat::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
             n,
         ))
     }
@@ -582,11 +582,11 @@ fn depth_ceiling_cannot_be_lifted() {
     assert_eq!(
         SvgDocument::parse_with_options(&doc(600), &lifted).unwrap_err(),
         SvgError::TooDeep {
-            limit: svg_std::MAX_DEPTH_CEILING
+            limit: svg_flat::MAX_DEPTH_CEILING
         }
     );
     // At the ceiling: renders on a standard 2 MiB thread.
-    let parsed = SvgDocument::parse_with_options(&doc(svg_std::MAX_DEPTH_CEILING - 3), &lifted).unwrap();
+    let parsed = SvgDocument::parse_with_options(&doc(svg_flat::MAX_DEPTH_CEILING - 3), &lifted).unwrap();
     let pm = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || parsed.render_rgba(8, 8, Color::BLACK))

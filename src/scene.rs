@@ -79,7 +79,7 @@ pub struct ImageCommand {
     pub smooth: bool,
 }
 
-/// Decodes embedded raster formats svg-std does not decode itself (JPEG,
+/// Decodes embedded raster formats svg-flat does not decode itself (JPEG,
 /// GIF, WebP, …). PNG and SVG `data:` images are always handled natively.
 pub trait ImageDecoder {
     /// Decodes `data` of media type `mime` (e.g. `image/jpeg`) into a
@@ -809,7 +809,7 @@ pub struct TextOutline {
 
 /// Pluggable text shaping. Implement this with e.g. `cosmic-text`,
 /// `rustybuzz` + `ttf-parser`, or a host engine's font system to render
-/// `<text>` elements without svg-std bundling any font code.
+/// `<text>` elements without svg-flat bundling any font code.
 pub trait GlyphOutliner {
     /// Returns outlines for `request`, or `None` if the text can't be shaped.
     fn outline(&self, request: &TextRequest<'_>) -> Option<TextOutline>;
@@ -1259,7 +1259,7 @@ impl Builder<'_, '_> {
     /// `systemLanguage`; `requiredFeatures` is obsolete and always true).
     fn conditions_pass(&self, id: NodeId) -> bool {
         let doc = self.doc;
-        // svg-std implements no extensions: any listed (or an empty list) fails.
+        // svg-flat implements no extensions: any listed (or an empty list) fails.
         if doc.attr(id, "requiredExtensions").is_some() {
             return false;
         }
