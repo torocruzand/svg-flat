@@ -503,6 +503,7 @@ fn scene_output_structure() {
             SceneCommand::Stroke(_) => "stroke",
             SceneCommand::PushLayer(_) => "push",
             SceneCommand::PopLayer => "pop",
+            _ => "other",
         })
         .collect();
     assert_eq!(kinds, ["push", "fill", "stroke", "pop"]);
@@ -557,4 +558,609 @@ fn text_via_glyph_outliner() {
     assert_eq!(px(&pm, 39, 10), [255, 0, 0, 255]); // 'a'
     assert_eq!(px(&pm, 53, 10), [0, 0, 255, 255]); // 'c'
     assert_eq!(px(&pm, 36, 10)[3], 0);
+}
+
+#[test]
+fn luminance_and_alpha_masks() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <mask id="half" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+                <rect width="5" height="10" fill="white"/><rect x="5" width="5" height="10" fill="#808080"/>
+              </mask>
+              <mask id="alpha" style="mask-type: alpha" maskUnits="userSpaceOnUse" x="0" y="0" width="40" height="10">
+                <rect x="20" width="10" height="10" fill="black" fill-opacity="0.5"/>
+              </mask>
+              <rect width="10" height="10" fill="red" mask="url(#half)"/>
+              <rect x="20" width="10" height="10" fill="blue" mask="url(#alpha)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [255, 0, 0, 255]);
+    // #808080: luminance 128/255 (coefficients sum to 1).
+    assert!(near(px(&pm, 7, 5), [255, 0, 0, 128], 1));
+    // A black but half-transparent alpha mask: 50% coverage.
+    assert!(near(px(&pm, 25, 5), [0, 0, 255, 128], 1));
+    // Black content in a luminance mask hides everything.
+    assert_eq!(px(&pm, 15, 5)[3], 0);
+}
+
+#[test]
+fn mask_bbox_units_and_region() {
+    // Default units: region is -10%..120% of the bbox; content in user space.
+    // maskContentUnits=objectBoundingBox: content in bbox fractions.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+              <mask id="m" maskContentUnits="objectBoundingBox"><rect width="0.5" height="1" fill="white"/></mask>
+              <mask id="r" x="0" y="0" width="0.5" height="1"><rect width="100" height="100" fill="white"/></mask>
+              <rect width="10" height="10" fill="lime" mask="url(#m)"/>
+              <rect x="10" width="10" height="10" fill="blue" mask="url(#r)"/>
+            </svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+    assert_eq!(px(&pm, 12, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 5)[3], 0, "outside the mask region");
+}
+
+#[test]
+fn nested_mask_and_group_mask() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+              <mask id="inner" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="5" fill="white"/></mask>
+              <mask id="outer" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10" mask="url(#inner)"><rect width="5" height="10" fill="white"/></mask>
+              <g mask="url(#outer)"><rect width="10" height="10" fill="red"/></g>
+            </svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 2)[3], 255);
+    assert_eq!(px(&pm, 7, 2)[3], 0);
+    assert_eq!(px(&pm, 2, 7)[3], 0);
+}
+
+#[test]
+fn pattern_checkerboard_user_space() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="8" height="8">
+              <pattern id="p" patternUnits="userSpaceOnUse" width="2" height="2">
+                <rect width="1" height="1" fill="black"/><rect x="1" y="1" width="1" height="1" fill="red"/>
+              </pattern>
+              <rect width="8" height="8" fill="url(#p)"/>
+            </svg>"##
+        ),
+        8,
+        8,
+    );
+    for y in 0..8 {
+        for x in 0..8 {
+            let expect = match (x % 2, y % 2) {
+                (0, 0) => [0, 0, 0, 255],
+                (1, 1) => [255, 0, 0, 255],
+                _ => [0, 0, 0, 0],
+            };
+            assert!(near(px(&pm, x, y), expect, 2), "({x},{y}) {:?}", px(&pm, x, y));
+        }
+    }
+}
+
+#[test]
+fn pattern_bbox_units_viewbox_transform_and_href() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <!-- Default patternUnits=objectBoundingBox: tile is half the bbox wide. -->
+              <pattern id="half" width="0.5" height="1"><rect width="2" height="10" fill="lime"/></pattern>
+              <!-- viewBox content scaled into a 10x10 tile. -->
+              <pattern id="vb" patternUnits="userSpaceOnUse" width="10" height="10" viewBox="0 0 1 1"><rect width="0.5" height="1" fill="blue"/></pattern>
+              <!-- Inherits tile and content, shifted by patternTransform. -->
+              <pattern id="shift" href="#vb" patternTransform="translate(5 0)"/>
+              <rect width="10" height="10" fill="url(#half)"/>
+              <rect x="10" width="10" height="10" fill="url(#vb)"/>
+              <rect x="20" width="10" height="10" fill="url(#shift)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 0, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 3, 5)[3], 0);
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255], "second tile starts at x=5");
+    assert_eq!(px(&pm, 12, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 5)[3], 0);
+    assert_eq!(px(&pm, 22, 5)[3], 0, "shifted by 5");
+    assert_eq!(px(&pm, 27, 5), [0, 0, 255, 255]);
+}
+
+#[test]
+fn pattern_opacity_and_fallback() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1">
+              <pattern id="p" patternUnits="userSpaceOnUse" width="1" height="1"><rect width="1" height="1" fill="blue"/></pattern>
+              <pattern id="empty" width="0" height="0"/>
+              <rect width="1" height="1" fill="url(#p)" fill-opacity="0.5"/>
+              <rect x="1" width="1" height="1" fill="url(#empty) red"/>
+            </svg>"##
+        ),
+        2,
+        1,
+    );
+    assert!(near(px(&pm, 0, 0), [0, 0, 255, 128], 2));
+    // A pattern with a zero-size tile disables rendering (no fallback, per spec).
+    assert_eq!(px(&pm, 1, 0)[3], 0);
+}
+
+#[test]
+fn markers_start_mid_end_and_orient() {
+    // Markers are 2x2 squares centred on the vertex (refX/refY = 1),
+    // markerUnits=userSpaceOnUse so stroke width does not scale them.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="30">
+              <marker id="s" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="red"/></marker>
+              <marker id="m" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="lime"/></marker>
+              <marker id="e" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="1" refY="1"><rect width="2" height="2" fill="blue"/></marker>
+              <polyline points="5,5 15,5 15,15" fill="none" stroke="none" marker-start="url(#s)" marker-mid="url(#m)" marker-end="url(#e)"/>
+            </svg>"##
+        ),
+        30,
+        30,
+    );
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 15), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+}
+
+#[test]
+fn marker_auto_orientation_and_stroke_width_units() {
+    // An "arrow" 4 long, 2 wide, starting at the vertex and pointing along the path.
+    let marker = r##"<marker id="a" orient="auto" markerWidth="4" markerHeight="2" refX="0" refY="1"><rect width="4" height="2" fill="red"/></marker>"##;
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="30">{marker}
+              <line x1="2" y1="2" x2="10" y2="2" stroke="none" marker-end="url(#a)"/>
+              <line x1="20" y1="2" x2="20" y2="10" stroke="none" marker-end="url(#a)"/>
+              <line x1="2" y1="20" x2="10" y2="20" stroke="black" stroke-width="2" stroke-opacity="0" marker-end="url(#a)"/>
+            </svg>"##
+        ),
+        30,
+        30,
+    );
+    // Horizontal: arrow extends right of (10,2).
+    assert_eq!(px(&pm, 12, 2)[3], 255);
+    assert_eq!(px(&pm, 8, 2)[3], 0);
+    // Vertical: arrow extends below (20,10).
+    assert_eq!(px(&pm, 20, 12)[3], 255);
+    assert_eq!(px(&pm, 22, 12)[3], 0);
+    // markerUnits=strokeWidth (default) with stroke-width 2: arrow is 8 long.
+    assert_eq!(px(&pm, 17, 20)[3], 255);
+    assert_eq!(px(&pm, 19, 20)[3], 0);
+}
+
+#[test]
+fn marker_auto_start_reverse_and_closed_path() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+              <marker id="a" orient="auto-start-reverse" markerUnits="userSpaceOnUse" markerWidth="4" markerHeight="2" refY="1"><rect width="4" height="2" fill="red"/></marker>
+              <line x1="10" y1="5" x2="20" y2="5" stroke="none" marker-start="url(#a)" marker-end="url(#a)"/>
+            </svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 8, 5)[3], 255, "start marker reversed to point left");
+    assert_eq!(px(&pm, 12, 5)[3], 0);
+    assert_eq!(px(&pm, 22, 5)[3], 255);
+}
+
+#[test]
+fn paint_order_stroke_first() {
+    // Stroke 4 wide centred on the rect edge: with paint-order=stroke the
+    // fill covers the inner half of the stroke.
+    let mk = |order: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="20" height="20"><rect x="5" y="5" width="10" height="10" fill="red" stroke="blue" stroke-width="4" paint-order="{order}"/></svg>"#
+            ),
+            20,
+            20,
+        )
+    };
+    assert_eq!(px(&mk("normal"), 6, 10), [0, 0, 255, 255]);
+    assert_eq!(px(&mk("stroke"), 6, 10), [255, 0, 0, 255]);
+    assert_eq!(
+        px(&mk("stroke fill"), 4, 10),
+        [0, 0, 255, 255],
+        "outer half still stroked"
+    );
+}
+
+#[test]
+fn non_scaling_stroke_uses_device_pixels() {
+    let mk = |effect: &str| {
+        alpha_sum(&render(
+            &format!(
+                r#"<svg {SVG} viewBox="0 0 10 10"><line x1="0" y1="5" x2="10" y2="5" stroke="black" stroke-width="0.2" vector-effect="{effect}"/></svg>"#
+            ),
+            100,
+            100,
+        ))
+    };
+    // Scaled: 0.2 user units * 10 = 2 px wide; non-scaling: 0.2 px wide.
+    assert!((mk("none") - 200.0).abs() < 1.0);
+    // A 0.2 px line hits one of the 8 sub-scanlines in each of two rows,
+    // so coverage is quantised to 1/8 vertically: 25 rather than 20.
+    let ns = mk("non-scaling-stroke");
+    assert!((15.0..=30.0).contains(&ns), "{ns}");
+}
+
+#[test]
+fn crisp_edges_disable_antialiasing() {
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="4" height="1"><rect x="0.4" width="2.2" height="1" shape-rendering="crispEdges"/></svg>"#
+        ),
+        4,
+        1,
+    );
+    for x in 0..4 {
+        let a = px(&pm, x, 0)[3];
+        assert!(a == 0 || a == 255, "pixel {x} has partial alpha {a}");
+    }
+    assert_eq!(px(&pm, 1, 0)[3], 255);
+}
+
+#[test]
+fn mix_blend_modes() {
+    let mk = |mode: &str, top: &str, bottom: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="{bottom}"/><rect width="1" height="1" fill="{top}" style="mix-blend-mode: {mode}"/></svg>"#
+            ),
+            1,
+            1,
+        );
+        px(&pm, 0, 0)
+    };
+    assert_eq!(mk("multiply", "blue", "yellow"), [0, 0, 0, 255]);
+    assert_eq!(mk("screen", "blue", "yellow"), [255, 255, 255, 255]);
+    assert_eq!(mk("difference", "white", "red"), [0, 255, 255, 255]);
+    assert_eq!(mk("darken", "#808080", "#ff0000"), [128, 0, 0, 255]);
+    assert_eq!(mk("normal", "blue", "yellow"), [0, 0, 255, 255]);
+    // Luminosity of white onto red gives white (clipped).
+    assert_eq!(mk("luminosity", "white", "red"), [255, 255, 255, 255]);
+    // Blending onto transparent behaves like normal.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="blue" style="mix-blend-mode: multiply"/></svg>"#
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn css_combinators_attributes_and_pseudos() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="6" height="1">
+              <style>
+                g > rect {{ fill: red }}
+                g rect + rect {{ fill: blue }}
+                rect ~ circle {{ fill: lime }}
+                [data-k="v"] {{ fill: yellow }}
+                svg > rect:last-child {{ fill: aqua }}
+                g.x rect:first-child {{ fill: fuchsia }}
+              </style>
+              <g><rect width="1" height="1"/><rect x="1" width="1" height="1"/></g>
+              <g><rect x="2" width="1" height="1" fill="black"/><circle cx="3.5" cy="0.5" r="0.5"/></g>
+              <g class="x"><rect x="4" width="1" height="1" data-k="v"/></g>
+              <rect x="5" width="1" height="1"/>
+            </svg>"##
+        ),
+        6,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255], "g > rect");
+    assert_eq!(px(&pm, 1, 0), [0, 0, 255, 255], "adjacent sibling");
+    assert_eq!(
+        px(&pm, 2, 0),
+        [255, 0, 0, 255],
+        "stylesheet beats presentation attribute"
+    );
+    assert!(px(&pm, 3, 0)[1] > 200, "general sibling");
+    // [data-k] (0,1,0) < g.x rect:first-child (0,2,1): fuchsia wins.
+    assert_eq!(px(&pm, 4, 0), [255, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 0), [0, 255, 255, 255], ":last-child");
+}
+
+#[test]
+fn css_important_precedence() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="3" height="1">
+              <style>#a {{ fill: red }} .b {{ fill: lime !important }} #c {{ fill: red !important }}</style>
+              <rect id="a" width="1" height="1" style="fill: blue"/>
+              <rect class="b" x="1" width="1" height="1" style="fill: blue"/>
+              <rect id="c" x="2" width="1" height="1" style="fill: blue !important"/>
+            </svg>"##
+        ),
+        3,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "inline beats stylesheet");
+    assert_eq!(px(&pm, 1, 0), [0, 255, 0, 255], "!important beats inline");
+    assert_eq!(
+        px(&pm, 2, 0),
+        [0, 0, 255, 255],
+        "inline !important beats stylesheet !important"
+    );
+}
+
+#[test]
+fn css_transform_property_and_origin() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+              <style>.t {{ transform: translateX(10px) }} .r {{ transform: rotate(180deg); transform-origin: 5px 5px }}</style>
+              <rect class="t" width="2" height="2" fill="red" transform="translate(100 100)"/>
+              <rect class="r" width="2" height="2" fill="blue"/>
+            </svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(
+        px(&pm, 11, 1),
+        [255, 0, 0, 255],
+        "CSS transform overrides the attribute"
+    );
+    // rotate 180 around (5,5): (0..2, 0..2) -> (8..10, 8..10)
+    assert_eq!(px(&pm, 9, 9), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 1, 1)[3], 0);
+}
+
+#[test]
+fn switch_and_conditional_processing() {
+    let svg = format!(
+        r##"<svg {SVG} width="3" height="1">
+          <switch>
+            <rect width="1" height="1" fill="red" requiredExtensions="http://example.org/ext"/>
+            <rect width="1" height="1" fill="blue" systemLanguage="fr, de"/>
+            <rect width="1" height="1" fill="lime" systemLanguage="en"/>
+            <rect width="1" height="1" fill="black"/>
+          </switch>
+          <rect x="1" width="1" height="1" fill="red" systemLanguage="ja"/>
+          <rect x="2" width="1" height="1" fill="blue" systemLanguage="en-GB, ja"/>
+        </svg>"##
+    );
+    let doc = SvgDocument::parse(&svg).unwrap();
+    let pm = doc.render_rgba(3, 1, Color::BLACK);
+    assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 1, 0)[3], 0, "systemLanguage applies outside <switch> too");
+    assert_eq!(px(&pm, 2, 0), [0, 0, 255, 255], "user 'en' matches 'en-GB'");
+    let fr = RenderOptions {
+        languages: &["fr-CA"],
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(3, 1, Color::BLACK, &fr).unwrap();
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255], "fr-CA matches 'fr'");
+}
+
+/// Glyph boxes 5 wide (advance 5) for every character, 10 tall.
+fn box_opts() -> RenderOptions<'static> {
+    RenderOptions {
+        glyph_outliner: Some(&BoxOutliner),
+        ..RenderOptions::default()
+    }
+}
+
+#[test]
+fn text_per_glyph_lists_and_spacing() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="40">
+          <text x="10 30 50" y="15" font-size="10" fill="red">abcd</text>
+          <text x="10" y="35" dx="0 5" font-size="10" letter-spacing="2" fill="blue">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &box_opts())
+        .unwrap();
+    // a at 10, b at 30, c at 50, d follows c at 55.
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 31, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 51, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 56, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 21, 10)[3], 0);
+    // a at 10; b at 10 + 5 (advance) + 2 (letter-spacing) + 5 (dx) = 22.
+    assert_eq!(px(&pm, 11, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 16, 30)[3], 0);
+    assert_eq!(px(&pm, 23, 30), [0, 0, 255, 255]);
+}
+
+#[test]
+fn text_rotate_and_text_path() {
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} width="60" height="60">
+          <path id="down" d="M 40 0 V 60"/>
+          <text font-size="10" fill="lime"><textPath href="#down" startOffset="20">a</textPath></text>
+          <text x="10" y="50" rotate="90" font-size="10" fill="red">a</text>
+        </svg>"##
+    ))
+    .unwrap();
+    let pm = doc.render_rgba_with_options(60, 60, Color::BLACK, &box_opts()).unwrap();
+    // Along a downward path glyphs turn 90° clockwise: the 10-tall box
+    // (which sits above the baseline) now extends to the right of x=40,
+    // centred on arc length 20 + 2.5.
+    assert_eq!(px(&pm, 45, 22), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 35, 22)[3], 0);
+    // rotate=90 turns the box clockwise around the pen at (10, 50): it
+    // ends up right of the pen and just below the baseline.
+    assert_eq!(px(&pm, 15, 52), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 12, 45)[3], 0);
+}
+
+#[test]
+fn text_preserve_whitespace() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="20"><text x="0" y="15" font-size="10" xml:space="preserve">  a</text></svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 20, Color::BLACK, &box_opts())
+        .unwrap();
+    // Two preserved spaces (5 each) before "a".
+    assert_eq!(px(&pm, 2, 10)[3], 0);
+    assert_eq!(px(&pm, 11, 10)[3], 255);
+}
+
+#[test]
+fn filter_flood_offset_and_composite() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+              <filter id="flood" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
+                <feFlood flood-color="lime" flood-opacity="0.5"/>
+              </filter>
+              <filter id="off" filterUnits="userSpaceOnUse" x="10" y="0" width="10" height="10"><feOffset dx="3" dy="0"/></filter>
+              <filter id="in" filterUnits="userSpaceOnUse" x="20" y="0" width="10" height="10">
+                <feFlood flood-color="blue" result="f"/>
+                <feComposite in="f" in2="SourceAlpha" operator="in"/>
+              </filter>
+              <rect x="4" y="4" width="2" height="2" fill="red" filter="url(#flood)"/>
+              <rect x="10" width="2" height="10" fill="red" filter="url(#off)"/>
+              <rect x="22" width="3" height="10" fill="red" filter="url(#in)"/>
+            </svg>"##
+        ),
+        30,
+        10,
+    );
+    // The flood replaces the source and fills the whole filter region.
+    assert!(near(px(&pm, 1, 1), [0, 255, 0, 128], 1));
+    assert!(near(px(&pm, 5, 5), [0, 255, 0, 128], 1));
+    // Offset moves the rect right by 3.
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+    assert_eq!(px(&pm, 13, 5), [255, 0, 0, 255]);
+    // Flood clipped to the source alpha: a blue rect where the red one was.
+    assert_eq!(px(&pm, 23, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 27, 5)[3], 0);
+}
+
+#[test]
+fn filter_blur_conserves_coverage_and_spreads() {
+    let mk = |filter: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="60" height="60"><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="60" height="60">{filter}</filter>
+                   <rect x="25" y="25" width="10" height="10" filter="url(#b)"/></svg>"#
+            ),
+            60,
+            60,
+        )
+    };
+    let sharp = mk(r#"<feOffset/>"#);
+    for sd in ["1", "4"] {
+        let blurred = mk(&format!(r#"<feGaussianBlur stdDeviation="{sd}"/>"#));
+        assert!((alpha_sum(&blurred) - alpha_sum(&sharp)).abs() < 2.0, "sd {sd}");
+        assert!(px(&blurred, 22, 30)[3] > 0, "spreads outside the rect");
+        assert!(px(&blurred, 30, 30)[3] < 255 || sd == "1");
+        // Symmetric.
+        assert_eq!(px(&blurred, 20, 30)[3], px(&blurred, 39, 30)[3]);
+    }
+}
+
+#[test]
+fn filter_color_matrix_morphology_and_merge() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+              <filter id="gray" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/></filter>
+              <filter id="grow" filterUnits="userSpaceOnUse" x="10" y="0" width="10" height="10"><feMorphology operator="dilate" radius="2"/></filter>
+              <filter id="merge" filterUnits="userSpaceOnUse" x="20" y="0" width="20" height="10">
+                <feFlood flood-color="blue" result="bg"/>
+                <feMerge><feMergeNode in="bg"/><feMergeNode in="SourceGraphic"/></feMerge>
+              </filter>
+              <rect width="10" height="10" fill="red" filter="url(#gray)"/>
+              <rect x="14" y="4" width="2" height="2" fill="lime" filter="url(#grow)"/>
+              <rect x="25" width="5" height="10" fill="red" filter="url(#merge)"/>
+            </svg>"##
+        ),
+        40,
+        10,
+    );
+    // saturate(0) of red = 0.213 * 255 ≈ 54 gray.
+    assert!(near(px(&pm, 5, 5), [54, 54, 54, 255], 2));
+    // Dilate by 2: the 2x2 square becomes 6x6 (x 12..18).
+    assert_eq!(px(&pm, 12, 5)[1], 255);
+    assert_eq!(px(&pm, 11, 5)[3], 0);
+    // Merge: source over flood.
+    assert_eq!(px(&pm, 22, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 27, 5), [255, 0, 0, 255]);
+}
+
+#[test]
+fn css_filter_functions() {
+    let mk = |f: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="10" height="10"><rect width="10" height="10" fill="red" style="filter: {f}"/></svg>"#
+            ),
+            10,
+            10,
+        );
+        px(&pm, 5, 5)
+    };
+    assert!(near(mk("invert(1)"), [0, 255, 255, 255], 1));
+    assert!(near(mk("opacity(0.5)"), [255, 0, 0, 128], 1));
+    assert!(near(mk("grayscale(1)"), [54, 54, 54, 255], 2));
+    assert!(near(mk("brightness(0.5)"), [128, 0, 0, 255], 1));
+    assert!(near(mk("grayscale(1) invert(1)"), [201, 201, 201, 255], 2), "chained");
+    assert!(near(mk("none"), [255, 0, 0, 255], 0));
+    // drop-shadow extends beyond the element.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="20" height="20"><rect width="10" height="10" fill="red" style="filter: drop-shadow(5px 5px blue)"/></svg>"#
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 12, 12), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+}
+
+#[test]
+fn filter_turbulence_is_deterministic_and_invalid_refs_hide() {
+    let svg = format!(
+        r##"<svg {SVG} width="32" height="32">
+          <filter id="t" filterUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><feTurbulence baseFrequency="0.1" numOctaves="3" seed="7"/></filter>
+          <rect width="32" height="32" filter="url(#t)"/>
+          <rect width="32" height="32" fill="red" filter="url(#missing)"/>
+        </svg>"##
+    );
+    let a = render(&svg, 32, 32);
+    let b = render(&svg, 32, 32);
+    assert_eq!(a, b);
+    assert!(alpha_sum(&a) > 10.0);
+    // The red rect with a missing filter is not rendered.
+    assert!(
+        a.data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| !(p[0] > 200 && p[1] < 50 && p[3] == 255))
+    );
 }

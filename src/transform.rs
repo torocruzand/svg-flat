@@ -161,7 +161,14 @@ impl Transform {
 
     /// Parses an SVG `transform` attribute value. Returns `None` if the
     /// value is malformed (per SVG, a malformed attribute is ignored).
+    ///
+    /// Both SVG syntax (`rotate(45 10 10)`) and CSS syntax
+    /// (`rotate(45deg) translateX(10px)`, angle units `deg`/`rad`/`grad`/
+    /// `turn`, the `none` keyword) are accepted.
     pub fn parse(s: &str) -> Option<Transform> {
+        if s.trim() == "none" {
+            return Some(Transform::IDENTITY);
+        }
         let mut lex = Lexer::new(s);
         let mut result = Transform::IDENTITY;
         loop {
@@ -183,10 +190,18 @@ impl Transform {
             lex.skip_ws();
             while lex.peek() != Some(b')') {
                 let v = lex.number()?;
+                // CSS units: angles become degrees, `px` is a plain number.
+                let factor = match lex.ident() {
+                    "" | "px" | "deg" => 1.0,
+                    "rad" => 180.0 / std::f32::consts::PI,
+                    "grad" => 0.9,
+                    "turn" => 360.0,
+                    _ => return None,
+                };
                 if n >= 6 {
                     return None;
                 }
-                args[n] = v;
+                args[n] = v * factor;
                 n += 1;
                 lex.skip_ws_comma();
             }
@@ -201,6 +216,12 @@ impl Transform {
                 ("rotate", 3) => Transform::rotate_around(args[0], args[1], args[2]),
                 ("skewX", 1) => Transform::skew_x(args[0]),
                 ("skewY", 1) => Transform::skew_y(args[0]),
+                ("translateX", 1) => Transform::translate(args[0], 0.0),
+                ("translateY", 1) => Transform::translate(0.0, args[0]),
+                ("scaleX", 1) => Transform::scale(args[0], 1.0),
+                ("scaleY", 1) => Transform::scale(1.0, args[0]),
+                ("skew", 1) => Transform::skew_x(args[0]),
+                ("skew", 2) => Transform::skew_x(args[0]) * Transform::skew_y(args[1]),
                 _ => return None,
             };
             result = result * t;
@@ -353,6 +374,13 @@ mod tests {
         let s = Transform::parse("skewY(45)").unwrap();
         assert!(close(s.apply(Point::new(1.0, 0.0)), Point::new(1.0, 1.0)));
         assert_eq!(Transform::parse(""), Some(Transform::IDENTITY));
+        assert_eq!(Transform::parse("none"), Some(Transform::IDENTITY));
+        // CSS syntax and units.
+        let t = Transform::parse("translateX(10px) rotate(0.25turn)").unwrap();
+        assert!(close(t.apply(Point::new(1.0, 0.0)), Point::new(10.0, 1.0)));
+        let t = Transform::parse("rotate(3.14159265rad)").unwrap();
+        assert!(close(t.apply(Point::new(1.0, 0.0)), Point::new(-1.0, 0.0)));
+        assert!(Transform::parse("rotate(1em)").is_none());
     }
 
     #[test]

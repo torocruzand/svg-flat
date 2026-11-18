@@ -15,7 +15,8 @@ use crate::SvgError;
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
-    ClipPath, FillCommand, GradientStop, LayerCommand, Paint, SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
+    SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
 };
 use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
@@ -152,6 +153,10 @@ pub struct RenderLimits {
     /// (the base canvas included). Layers beyond the budget are approximated
     /// by applying their opacity and clip to each child draw directly.
     pub max_layer_bytes: usize,
+    /// Maximum number of fill and stroke commands the scene builder emits.
+    /// Bounds amplification (markers on every vertex, `<use>` fan-out); the
+    /// rest of the document is dropped once it is reached.
+    pub max_scene_commands: usize,
 }
 
 impl Default for RenderLimits {
@@ -160,6 +165,7 @@ impl Default for RenderLimits {
             max_path_edges: 4_000_000,
             max_layer_depth: 64,
             max_layer_bytes: 1 << 30,
+            max_scene_commands: 1_000_000,
         }
     }
 }
@@ -217,47 +223,12 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         edges: Vec::new(),
         crossings: Vec::new(),
         luts: LutCache::default(),
+        tiles: HashMap::new(),
+        floor: 0,
+        nesting: 0,
     };
-    r.live_bytes = view.area() * LAYER_BYTES_PER_PIXEL;
-    r.real_layers = 1;
-    r.stack.push(Entry::Real(Layer::new(view, 1.0, None)));
-    let bounds = layer_bounds(&scene.commands, view);
-    let mut push_index = 0usize;
-    let mut skip_depth = 0usize;
-
-    for cmd in &scene.commands {
-        if r.cancelled() {
-            return Err(SvgError::Cancelled);
-        }
-        if skip_depth > 0 {
-            match cmd {
-                SceneCommand::PushLayer(_) => {
-                    push_index += 1;
-                    skip_depth += 1;
-                }
-                SceneCommand::PopLayer => skip_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match cmd {
-            SceneCommand::Fill(f) => r.fill(f)?,
-            SceneCommand::Stroke(s) => r.stroke(s)?,
-            SceneCommand::PushLayer(l) => {
-                let b = bounds.get(push_index).copied().flatten();
-                push_index += 1;
-                match b {
-                    Some(rect) => r.push_layer(l, rect),
-                    None => skip_depth = 1,
-                }
-            }
-            SceneCommand::PopLayer => r.pop_layer(),
-        }
-    }
-    while r.stack.len() > 1 {
-        r.pop_layer();
-    }
-    let Some(Entry::Real(base)) = r.stack.first() else {
+    let base = r.render_isolated(&scene.commands, view)?;
+    let Some(base) = base else {
         return Ok(pm);
     };
     for (dst, src) in pm
@@ -400,7 +371,8 @@ fn clip_bounds(clip: &ClipPath, depth: usize) -> Option<Rect> {
 
 /// A layer being measured: (index in the output, content bounds, clip
 /// bounds if the layer is clipped).
-type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>);
+/// Filtered layers use their filter region instead of their content bounds.
+type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>, Option<Rect>);
 
 /// Computes the device bounds of every layer (in `PushLayer` order): the
 /// union of its content, intersected with its clip and the viewport.
@@ -409,7 +381,8 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
     // (index into `out`, content bounds, clip bounds if clipped)
     let mut stack: Vec<OpenLayer> = Vec::new();
     let close = |stack: &mut Vec<OpenLayer>, out: &mut Vec<Option<IRect>>| {
-        if let Some((i, content, clip)) = stack.pop() {
+        if let Some((i, content, clip, fixed)) = stack.pop() {
+            let content = if fixed.is_some() { fixed } else { content };
             let r = match clip {
                 Some(c) => content.zip(c).and_then(|(a, b)| a.intersection(&b)),
                 None => content,
@@ -427,8 +400,22 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
         let b = match cmd {
             SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
             SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
+            SceneCommand::Image(i) => Some(image_rect(i).transform(&i.transform)),
             SceneCommand::PushLayer(l) => {
-                stack.push((out.len(), None, l.clip.as_ref().map(|c| clip_bounds(c, 0))));
+                let clip = l.clip.as_ref().map(|c| clip_bounds(c, 0));
+                // A mask region limits the layer like a clip does.
+                let region = l
+                    .mask
+                    .as_ref()
+                    .and_then(|m| m.region.as_ref())
+                    .map(|r| device_bounds(&r.path, &r.transform));
+                let limit = match (clip, region) {
+                    (Some(a), Some(b)) => Some(a.zip(b).and_then(|(a, b)| a.intersection(&b))),
+                    (a, None) => a,
+                    (None, b) => b,
+                };
+                let fixed = l.filter.as_ref().map(|f| f.region.transform(&f.transform));
+                stack.push((out.len(), None, limit, fixed));
                 out.push(None);
                 continue;
             }
@@ -472,6 +459,8 @@ struct Layer {
     data: Vec<u16>,
     opacity: f32,
     clip: Option<Vec<u8>>,
+    blend: BlendMode,
+    filter: Option<Box<crate::filter::Filter>>,
 }
 
 impl Layer {
@@ -481,6 +470,8 @@ impl Layer {
             data: vec![0; rect.area() * 4],
             opacity: sanitize_opacity(opacity),
             clip,
+            blend: BlendMode::Normal,
+            filter: None,
         }
     }
 }
@@ -511,7 +502,17 @@ struct Renderer<'a> {
     edges: Vec<Edge>,
     crossings: Vec<(f32, i32)>,
     luts: LutCache,
+    /// Rendered pattern tiles keyed by (content identity, size, opacity).
+    tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
+    /// Stack depth that `PopLayer` may not go below (the base of the
+    /// command list currently being run).
+    floor: usize,
+    /// Current nesting of isolated sub-renders (masks, pattern tiles).
+    nesting: usize,
 }
+
+/// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
+const MAX_SUBRENDER_NESTING: usize = 8;
 
 /// Gradient lookup tables shared between draws of the same gradient,
 /// keyed by stop-list identity and opacity.
@@ -565,7 +566,10 @@ impl Modifiers<'_> {
             if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
                 return 0.0;
             }
-            a *= m[(y - r.y0) * r.w() + (x - r.x0)] as f32 / 255.0;
+            // An empty buffer means "fully hidden" (see push_layer).
+            a *= m
+                .get((y - r.y0) * r.w() + (x - r.x0))
+                .map_or(0.0, |&v| v as f32 / 255.0);
         }
         a
     }
@@ -595,6 +599,154 @@ fn target_and_modifiers(stack: &mut [Entry]) -> Option<(&mut Layer, Modifiers<'_
 }
 
 impl Renderer<'_> {
+    /// Builds the shader for a paint (pattern tiles are rendered here).
+    fn shader(&mut self, paint: &Paint, object: &Transform) -> Result<Option<Shader>, SvgError> {
+        let Paint::Pattern(p) = paint else {
+            return Ok(Shader::new(paint, object, &mut self.luts));
+        };
+        let total = *object * p.transform;
+        let Some(inv) = total.invert() else { return Ok(None) };
+        let (tw0, th0) = (p.tile.width(), p.tile.height());
+        if !(tw0 > 0.0 && th0 > 0.0) {
+            return Ok(None);
+        }
+        // Tile resolution: device pixels per pattern unit along each axis.
+        let sx = (total.a * total.a + total.b * total.b).sqrt();
+        let sy = (total.c * total.c + total.d * total.d).sqrt();
+        let mut tw = (tw0 * sx).ceil();
+        let mut th = (th0 * sy).ceil();
+        if !(tw.is_finite() && th.is_finite()) {
+            return Ok(None);
+        }
+        tw = tw.clamp(1.0, MAX_TILE_DIM as f32);
+        th = th.clamp(1.0, MAX_TILE_DIM as f32);
+        let area = tw * th;
+        if area > MAX_TILE_PIXELS as f32 {
+            let k = (MAX_TILE_PIXELS as f32 / area).sqrt();
+            tw = (tw * k).floor().max(1.0);
+            th = (th * k).floor().max(1.0);
+        }
+        let (tw, th) = (tw as usize, th as usize);
+        let key = (
+            Arc::as_ptr(&p.commands) as *const SceneCommand as usize,
+            tw,
+            th,
+            p.opacity.to_bits(),
+        );
+        let tile_px = match self.tiles.get(&key) {
+            Some(t) => Arc::clone(t),
+            None => {
+                let extra = Transform::scale(tw as f32 / tw0, th as f32 / th0);
+                let commands = prefix_transform(&p.commands, &extra);
+                let rect = IRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: tw,
+                    y1: th,
+                };
+                let Some(layer) = self.render_isolated(&commands, rect)? else {
+                    return Ok(None);
+                };
+                let o = if p.opacity.is_finite() {
+                    p.opacity.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let data = layer
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|q| q.map(|c| c as f32 / U16_SCALE * o))
+                    .collect();
+                let t = Arc::new(TilePixels { w: tw, h: th, data });
+                if self.tiles.len() < MAX_CACHED_TILES {
+                    self.tiles.insert(key, Arc::clone(&t));
+                }
+                t
+            }
+        };
+        Ok(Some(Shader::Pattern {
+            inv,
+            tile: p.tile,
+            tile_px,
+        }))
+    }
+
+    /// Renders `commands` into a fresh transparent layer covering `rect`
+    /// and returns it. The current layer stack is preserved. Returns
+    /// `Ok(None)` if the nesting or memory limits do not allow it.
+    fn render_isolated(&mut self, commands: &[SceneCommand], rect: IRect) -> Result<Option<Layer>, SvgError> {
+        let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
+        let first = self.stack.is_empty();
+        // The very first (base) canvas is always allowed; it is bounded by MAX_PIXELS.
+        if !first
+            && (self.nesting >= MAX_SUBRENDER_NESTING
+                || self.live_bytes.saturating_add(bytes) > self.limits.max_layer_bytes)
+        {
+            return Ok(None);
+        }
+        let saved_stack = core::mem::take(&mut self.stack);
+        let saved_floor = self.floor;
+        self.nesting += 1;
+        self.live_bytes += bytes;
+        self.real_layers += 1;
+        self.stack.push(Entry::Real(Layer::new(rect, 1.0, None)));
+        self.floor = 1;
+        let result = self.run(commands, rect);
+        while self.stack.len() > 1 {
+            self.pop_layer();
+        }
+        let layer = match self.stack.pop() {
+            Some(Entry::Real(l)) => Some(l),
+            _ => None,
+        };
+        self.live_bytes -= bytes;
+        self.real_layers -= 1;
+        self.nesting -= 1;
+        self.stack = saved_stack;
+        self.floor = saved_floor;
+        result.map(|()| layer)
+    }
+
+    /// Executes a command list on top of the current stack.
+    fn run(&mut self, commands: &[SceneCommand], view: IRect) -> Result<(), SvgError> {
+        let bounds = layer_bounds(commands, view);
+        let mut push_index = 0usize;
+        let mut skip_depth = 0usize;
+        for cmd in commands {
+            if self.cancelled() {
+                return Err(SvgError::Cancelled);
+            }
+            if skip_depth > 0 {
+                match cmd {
+                    SceneCommand::PushLayer(_) => {
+                        push_index += 1;
+                        skip_depth += 1;
+                    }
+                    SceneCommand::PopLayer => skip_depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            match cmd {
+                SceneCommand::Fill(f) => self.fill(f)?,
+                SceneCommand::Stroke(s) => self.stroke(s)?,
+                SceneCommand::Image(i) => self.image(i)?,
+                SceneCommand::PushLayer(l) => {
+                    let b = bounds.get(push_index).copied().flatten();
+                    push_index += 1;
+                    match b {
+                        Some(rect) => self.push_layer(l, rect)?,
+                        None => skip_depth = 1,
+                    }
+                }
+                SceneCommand::PopLayer => self.pop_layer(),
+            }
+        }
+        Ok(())
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
@@ -611,10 +763,37 @@ impl Renderer<'_> {
         let Some(rect) = self.target_rect() else { return Ok(()) };
         let cull = rect.to_rect().outset(1.0);
         let polys = f.path.transform(&f.transform).flatten_culled(self.tol, Some(cull));
-        let Some(shader) = Shader::new(&f.paint, &f.transform, &mut self.luts) else {
+        let Some(shader) = self.shader(&f.paint, &f.transform)? else {
             return Ok(());
         };
-        self.paint_polys(polys.iter().map(|p| p.points.as_slice()), f.rule, rect, &shader)
+        self.paint_polys(
+            polys.iter().map(|p| p.points.as_slice()),
+            f.rule,
+            rect,
+            &shader,
+            f.anti_alias,
+        )
+    }
+
+    fn image(&mut self, img: &ImageCommand) -> Result<(), SvgError> {
+        let Some(rect) = self.target_rect() else { return Ok(()) };
+        let Some(inv) = img.transform.invert() else {
+            return Ok(());
+        };
+        let r = image_rect(img);
+        let quad = [
+            Point::new(r.x0, r.y0),
+            Point::new(r.x1, r.y0),
+            Point::new(r.x1, r.y1),
+            Point::new(r.x0, r.y1),
+        ]
+        .map(|p| img.transform.apply(p));
+        let shader = Shader::Image {
+            inv,
+            image: Arc::clone(&img.image),
+            smooth: img.smooth,
+        };
+        self.paint_polys(std::iter::once(&quad[..]), FillRule::NonZero, rect, &shader, true)
     }
 
     fn stroke(&mut self, s: &StrokeCommand) -> Result<(), SvgError> {
@@ -654,10 +833,16 @@ impl Renderer<'_> {
             .into_iter()
             .map(|poly| poly.into_iter().map(|p| s.transform.apply(p)).collect())
             .collect();
-        let Some(shader) = Shader::new(&s.paint, &s.transform, &mut self.luts) else {
+        let Some(shader) = self.shader(&s.paint, &s.transform)? else {
             return Ok(());
         };
-        self.paint_polys(device.iter().map(Vec::as_slice), FillRule::NonZero, rect, &shader)
+        self.paint_polys(
+            device.iter().map(Vec::as_slice),
+            FillRule::NonZero,
+            rect,
+            &shader,
+            s.anti_alias,
+        )
     }
 
     fn paint_polys<'p>(
@@ -666,6 +851,7 @@ impl Renderer<'_> {
         rule: FillRule,
         rect: IRect,
         shader: &Shader,
+        anti_alias: bool,
     ) -> Result<(), SvgError> {
         if !self.build_edges(polys, rect) {
             return Ok(());
@@ -675,7 +861,7 @@ impl Renderer<'_> {
         let cancel = self.cancel;
         let result = match target_and_modifiers(&mut self.stack) {
             Some((layer, mods)) => scan(&edges, &mut crossings, rule, rect, cancel, |y, x0, row| {
-                blend_row(layer, &mods, shader, y, x0, row);
+                blend_row(layer, &mods, shader, y, x0, row, anti_alias);
             }),
             None => Ok(()),
         };
@@ -731,40 +917,140 @@ impl Renderer<'_> {
         !self.edges.is_empty()
     }
 
-    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) {
+    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) -> Result<(), SvgError> {
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
-        let clip_bytes = if l.clip.is_some() { rect.area() } else { 0 };
+        let needs_coverage = l.clip.is_some() || l.mask.is_some();
+        let clip_bytes = if needs_coverage { rect.area() } else { 0 };
         let fits = self.real_layers < self.limits.max_layer_depth
             && self.live_bytes.saturating_add(bytes + clip_bytes) <= self.limits.max_layer_bytes;
         if fits {
-            let clip = l.clip.as_ref().map(|c| self.clip_mask(c, rect, 0));
+            let clip = if needs_coverage {
+                Some(self.layer_coverage(l, rect)?)
+            } else {
+                None
+            };
             self.live_bytes += bytes + clip_bytes;
             self.real_layers += 1;
-            self.stack.push(Entry::Real(Layer::new(rect, l.opacity, clip)));
+            let mut layer = Layer::new(rect, l.opacity, clip);
+            layer.blend = l.blend;
+            layer.filter = l.filter.clone();
+            self.stack.push(Entry::Real(layer));
         } else {
-            // Over budget: approximate. The clip mask is kept only if it fits.
-            let clip = match &l.clip {
-                Some(c) if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes => {
-                    self.live_bytes += clip_bytes;
-                    Some((rect, self.clip_mask(c, rect, 0)))
-                }
-                _ => None,
+            // Over budget: approximate by applying opacity and coverage to
+            // each child draw. If even the coverage buffer does not fit, a
+            // clipped/masked layer is hidden entirely rather than drawn
+            // unclipped (never reveal content that was meant to be hidden).
+            let clip = if l.filter.is_some() {
+                // A filter needs its own buffer: hide rather than draw unfiltered.
+                Some((rect, Vec::new()))
+            } else if !needs_coverage {
+                None
+            } else if self.live_bytes.saturating_add(clip_bytes) <= self.limits.max_layer_bytes {
+                self.live_bytes += clip_bytes;
+                Some((rect, self.layer_coverage(l, rect)?))
+            } else {
+                Some((rect, Vec::new()))
             };
             self.stack.push(Entry::Virtual(VirtualLayer {
                 opacity: sanitize_opacity(l.opacity),
                 clip,
             }));
         }
+        Ok(())
+    }
+
+    /// Runs a filter over a layer's pixels in place (transparent on failure).
+    fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
+        let r = layer.rect;
+        let px = layer
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p.map(|c| c as f32 / U16_SCALE))
+            .collect();
+        let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
+        let budget = self.limits.max_layer_bytes.saturating_sub(self.live_bytes);
+        match crate::filter::apply(filter, &src, (r.x0 as f32, r.y0 as f32), budget) {
+            Some(out) => {
+                for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
+                    *d = s.map(to_u16);
+                }
+            }
+            None => layer.data.fill(0),
+        }
+    }
+
+    /// Combined clip × mask coverage of a layer over `rect`.
+    fn layer_coverage(&mut self, l: &LayerCommand, rect: IRect) -> Result<Vec<u8>, SvgError> {
+        let mut cov = match &l.clip {
+            Some(c) => self.clip_mask(c, rect, 0),
+            None => vec![255; rect.area()],
+        };
+        if let Some(m) = &l.mask {
+            let mv = self.mask_values(m, rect, 0)?;
+            for (c, v) in cov.iter_mut().zip(mv) {
+                *c = ((*c as u32 * v as u32 + 127) / 255) as u8;
+            }
+        }
+        Ok(cov)
+    }
+
+    /// Renders a mask over `rect` and converts it to coverage.
+    fn mask_values(&mut self, mask: &Mask, rect: IRect, depth: usize) -> Result<Vec<u8>, SvgError> {
+        if depth >= MAX_SUBRENDER_NESTING {
+            return Ok(vec![0; rect.area()]);
+        }
+        let Some(layer) = self.render_isolated(&mask.commands, rect)? else {
+            // Could not be rendered within limits: fully masked.
+            return Ok(vec![0; rect.area()]);
+        };
+        let mut out: Vec<u8> = layer
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                let v = match mask.kind {
+                    MaskKind::Luminance => {
+                        (0.2125 * p[0] as f32 + 0.7154 * p[1] as f32 + 0.0721 * p[2] as f32) / U16_SCALE
+                    }
+                    MaskKind::Alpha => p[3] as f32 / U16_SCALE,
+                };
+                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            })
+            .collect();
+        drop(layer);
+        if let Some(region) = &mask.region {
+            let clip = ClipPath {
+                shapes: vec![region.clone()],
+                clip: None,
+            };
+            let r = self.clip_mask(&clip, rect, 0);
+            for (o, c) in out.iter_mut().zip(r) {
+                *o = ((*o as u32 * c as u32 + 127) / 255) as u8;
+            }
+        }
+        if let Some(nested) = &mask.mask {
+            let n = self.mask_values(nested, rect, depth + 1)?;
+            for (o, c) in out.iter_mut().zip(n) {
+                *o = ((*o as u32 * c as u32 + 127) / 255) as u8;
+            }
+        }
+        Ok(out)
     }
 
     fn pop_layer(&mut self) {
-        if self.stack.len() <= 1 {
+        if self.stack.len() <= self.floor.max(1) {
             return;
         }
         match self.stack.pop() {
-            Some(Entry::Real(layer)) => {
+            Some(Entry::Real(mut layer)) => {
                 self.live_bytes -= layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
                 self.real_layers -= 1;
+                if let Some(filter) = layer.filter.take() {
+                    self.apply_filter(&mut layer, &filter);
+                }
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
                     composite(dst, &mods, &layer);
                 }
@@ -953,7 +1239,15 @@ fn to_u16(v: f32) -> u16 {
 }
 
 /// Source-over blends a coverage row painted with `shader` into `layer`.
-fn blend_row(layer: &mut Layer, mods: &Modifiers<'_>, shader: &Shader, y: usize, x0: usize, row: &[f32]) {
+fn blend_row(
+    layer: &mut Layer,
+    mods: &Modifiers<'_>,
+    shader: &Shader,
+    y: usize,
+    x0: usize,
+    row: &[f32],
+    anti_alias: bool,
+) {
     let r = layer.rect;
     if y < r.y0 || y >= r.y1 {
         return;
@@ -961,6 +1255,12 @@ fn blend_row(layer: &mut Layer, mods: &Modifiers<'_>, shader: &Shader, y: usize,
     let line = (y - r.y0) * r.w();
     for (i, &cov) in row.iter().enumerate() {
         let x = x0 + i;
+        // Without anti-aliasing a pixel is in or out by its coverage.
+        let cov = if anti_alias || cov <= 0.0 {
+            cov
+        } else {
+            (cov >= 0.5) as u8 as f32
+        };
         if cov <= 0.0 || x < r.x0 || x >= r.x1 {
             continue;
         }
@@ -1010,12 +1310,135 @@ fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
             let inv = 1.0 - sa;
             let o = ((y - dst.rect.y0) * dst.rect.w() + (x - dst.rect.x0)) * 4;
             let d = &mut dst.data[o..o + 4];
-            for k in 0..3 {
-                d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+            if layer.blend == BlendMode::Normal {
+                for k in 0..3 {
+                    d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+                }
+                d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+            } else {
+                let src = [0, 1, 2].map(|k| s[k] as f32 / U16_SCALE * f);
+                let dstp = [0, 1, 2].map(|k| d[k] as f32 / U16_SCALE);
+                let da = d[3] as f32 / U16_SCALE;
+                let out = blend_pixel(layer.blend, src, sa, dstp, da);
+                for k in 0..3 {
+                    d[k] = to_u16(out[k]);
+                }
+                d[3] = to_u16(sa + da - sa * da);
             }
-            d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
         }
     }
+}
+
+/// Blends premultiplied source `s` (alpha `sa`) onto premultiplied
+/// backdrop `b` (alpha `ba`) with a CSS blend mode; returns premultiplied
+/// color: `cs·as·(1−ab) + cb·ab·(1−as) + as·ab·B(cb, cs)`.
+pub(crate) fn blend_premul(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    blend_pixel(mode, s, sa, b, ba)
+}
+
+fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    let un = |c: [f32; 3], a: f32| {
+        if a > 0.0 {
+            c.map(|v| (v / a).clamp(0.0, 1.0))
+        } else {
+            [0.0; 3]
+        }
+    };
+    let (cs, cb) = (un(s, sa), un(b, ba));
+    let mixed = blend_colors(mode, cb, cs);
+    [0, 1, 2].map(|k| s[k] * (1.0 - ba) + b[k] * (1.0 - sa) + sa * ba * mixed[k])
+}
+
+fn blend_colors(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    let sep = |f: fn(f32, f32) -> f32| [f(cb[0], cs[0]), f(cb[1], cs[1]), f(cb[2], cs[2])];
+    fn hard_light(b: f32, s: f32) -> f32 {
+        if s <= 0.5 {
+            b * 2.0 * s
+        } else {
+            let s2 = 2.0 * s - 1.0;
+            b + s2 - b * s2
+        }
+    }
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Multiply => sep(|b, s| b * s),
+        BlendMode::Screen => sep(|b, s| b + s - b * s),
+        BlendMode::Overlay => sep(|b, s| hard_light(s, b)),
+        BlendMode::Darken => sep(f32::min),
+        BlendMode::Lighten => sep(f32::max),
+        BlendMode::ColorDodge => sep(|b, s| {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }),
+        BlendMode::ColorBurn => sep(|b, s| {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }),
+        BlendMode::HardLight => sep(hard_light),
+        BlendMode::SoftLight => sep(|b, s| {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }),
+        BlendMode::Difference => sep(|b, s| (b - s).abs()),
+        BlendMode::Exclusion => sep(|b, s| b + s - 2.0 * b * s),
+        BlendMode::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        BlendMode::Color => set_lum(cs, lum(cb)),
+        BlendMode::Luminosity => set_lum(cb, lum(cs)),
+    }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 && l - n > 1e-9 {
+        out = out.map(|v| l + (v - l) * l / (l - n));
+    }
+    if x > 1.0 && x - l > 1e-9 {
+        out = out.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+    }
+    out
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color(c.map(|v| v + d))
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (mx, mn) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    if mx - mn <= 1e-9 {
+        return [0.0; 3];
+    }
+    c.map(|v| (v - mn) * s / (mx - mn))
 }
 
 fn premul(c: Color) -> [f32; 4] {
@@ -1049,6 +1472,130 @@ enum Shader {
         lut: Arc<[[f32; 4]]>,
         spread: SpreadMethod,
     },
+    Image {
+        /// Device → image pixel space.
+        inv: Transform,
+        image: Arc<Pixmap>,
+        smooth: bool,
+    },
+    Pattern {
+        /// Device → pattern space.
+        inv: Transform,
+        tile: Rect,
+        tile_px: Arc<TilePixels>,
+    },
+}
+
+/// The pixel rectangle of an image command, in image space.
+fn image_rect(i: &ImageCommand) -> Rect {
+    Rect::from_xywh(0.0, 0.0, i.image.width() as f32, i.image.height() as f32)
+}
+
+/// Premultiplied `f32` color of an image pixel (clamped to the edge).
+fn image_texel(img: &Pixmap, x: i64, y: i64) -> [f32; 4] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let (x, y) = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+    let o = (y * w as usize + x) * 4;
+    let p = &img.data()[o..o + 4];
+    let a = p[3] as f32 / 255.0;
+    [
+        p[0] as f32 / 255.0 * a,
+        p[1] as f32 / 255.0 * a,
+        p[2] as f32 / 255.0 * a,
+        a,
+    ]
+}
+
+/// A rendered pattern tile: premultiplied `f32` RGBA, `w × h` pixels.
+struct TilePixels {
+    w: usize,
+    h: usize,
+    data: Vec<[f32; 4]>,
+}
+
+impl TilePixels {
+    /// Bilinear sample with wrap-around at tile-local pixel position (u, v).
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let u = (u - 0.5).rem_euclid(w);
+        let v = (v - 0.5).rem_euclid(h);
+        let (x0, y0) = ((u as usize).min(self.w - 1), (v as usize).min(self.h - 1));
+        let (x1, y1) = ((x0 + 1) % self.w, (y0 + 1) % self.h);
+        let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+        let p = |x: usize, y: usize| self.data[y * self.w + x];
+        let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
+        let mut out = [0.0; 4];
+        for k in 0..4 {
+            let top = a[k] + (b[k] - a[k]) * fx;
+            let bot = c[k] + (d[k] - c[k]) * fx;
+            out[k] = top + (bot - top) * fy;
+        }
+        out
+    }
+}
+
+/// Maximum pattern tile size in pixels (per axis and in total).
+const MAX_TILE_DIM: usize = 2048;
+const MAX_TILE_PIXELS: usize = 1 << 20;
+/// Maximum number of cached pattern tiles.
+const MAX_CACHED_TILES: usize = 64;
+
+/// Returns `commands` with `extra` prepended to every user→device transform
+/// (draws, clip shapes, mask regions and mask content, recursively).
+pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
+    fn clip(c: &ClipPath, e: &Transform) -> ClipPath {
+        ClipPath {
+            shapes: c
+                .shapes
+                .iter()
+                .map(|s| ClipShape {
+                    transform: *e * s.transform,
+                    ..s.clone()
+                })
+                .collect(),
+            clip: c.clip.as_ref().map(|n| Box::new(clip(n, e))),
+        }
+    }
+    fn mask(m: &Mask, e: &Transform) -> Mask {
+        Mask {
+            kind: m.kind,
+            region: m.region.as_ref().map(|r| ClipShape {
+                transform: *e * r.transform,
+                ..r.clone()
+            }),
+            commands: prefix_transform(&m.commands, e),
+            mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+        }
+    }
+    commands
+        .iter()
+        .map(|c| match c {
+            SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
+                transform: *extra * f.transform,
+                ..f.clone()
+            }),
+            SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
+                transform: *extra * s.transform,
+                ..s.clone()
+            }),
+            SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
+                transform: *extra * i.transform,
+                ..i.clone()
+            }),
+            SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
+                filter: l.filter.as_ref().map(|f| {
+                    Box::new(crate::filter::Filter {
+                        transform: *extra * f.transform,
+                        ..(**f).clone()
+                    })
+                }),
+                clip: l.clip.as_ref().map(|c| clip(c, extra)),
+                mask: l.mask.as_ref().map(|m| Box::new(mask(m, extra))),
+                ..l.clone()
+            }),
+            other => other.clone(),
+        })
+        .collect()
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
@@ -1128,6 +1675,7 @@ impl Shader {
                     spread: g.spread,
                 })
             }
+            Paint::Pattern(_) => None,
             Paint::RadialGradient(g) => {
                 if g.stops.is_empty() {
                     return None;
@@ -1174,6 +1722,35 @@ impl Shader {
                 let p = inv.apply(Point::new(x, y));
                 let t = (p - *p0).dot(*d) * inv_len2;
                 lut_lookup(lut, apply_spread(t, *spread))
+            }
+            Shader::Image { inv, image, smooth } => {
+                let p = inv.apply(Point::new(x, y));
+                if !p.is_finite() || image.width() == 0 || image.height() == 0 {
+                    return [0.0; 4];
+                }
+                if !*smooth {
+                    return image_texel(image, p.x.floor() as i64, p.y.floor() as i64);
+                }
+                let (u, v) = (p.x - 0.5, p.y - 0.5);
+                let (x0, y0) = (u.floor(), v.floor());
+                let (fx, fy) = (u - x0, v - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x0 + 1, y0));
+                let (c, d) = (image_texel(image, x0, y0 + 1), image_texel(image, x0 + 1, y0 + 1));
+                [0, 1, 2, 3].map(|k| {
+                    let top = a[k] + (b[k] - a[k]) * fx;
+                    let bot = c[k] + (d[k] - c[k]) * fx;
+                    top + (bot - top) * fy
+                })
+            }
+            Shader::Pattern { inv, tile, tile_px } => {
+                let p = inv.apply(Point::new(x, y));
+                let u = (p.x - tile.x0) / tile.width() * tile_px.w as f32;
+                let v = (p.y - tile.y0) / tile.height() * tile_px.h as f32;
+                if !(u.is_finite() && v.is_finite()) {
+                    return [0.0; 4];
+                }
+                tile_px.sample(u, v)
             }
             Shader::Radial {
                 inv,
@@ -1306,6 +1883,9 @@ mod tests {
             edges: Vec::new(),
             crossings: Vec::new(),
             luts: LutCache::default(),
+            tiles: HashMap::new(),
+            floor: 0,
+            nesting: 0,
         };
         let rect = IRect {
             x0: 0,

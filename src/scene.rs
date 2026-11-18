@@ -5,6 +5,7 @@
 //! units are resolved; each path carries the full user-space → device-pixel
 //! transform, so GPU renderers can consume it directly.
 
+use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, TransferFn};
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
@@ -37,15 +38,18 @@ impl VectorScene {
 
     /// Returns `true` if the scene draws nothing.
     pub fn is_empty(&self) -> bool {
-        !self
-            .commands
-            .iter()
-            .any(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
+        !self.commands.iter().any(|c| {
+            matches!(
+                c,
+                SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_)
+            )
+        })
     }
 }
 
 /// A single draw command.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SceneCommand {
     /// Fill a path.
     Fill(FillCommand),
@@ -57,6 +61,36 @@ pub enum SceneCommand {
     PushLayer(LayerCommand),
     /// End the most recent layer.
     PopLayer,
+    /// Draw a raster image.
+    Image(ImageCommand),
+}
+
+/// Draws `image`: its pixel grid `(0, 0)–(width, height)` is mapped to
+/// device pixels by `transform`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageCommand {
+    /// Straight-alpha RGBA pixels (shared between uses).
+    pub image: Arc<Pixmap>,
+    /// Image pixel space → device pixels.
+    pub transform: Transform,
+    /// Smooth (bilinear) sampling; `false` for `image-rendering: pixelated`.
+    pub smooth: bool,
+}
+
+/// Decodes embedded raster formats svg4rust does not decode itself (JPEG,
+/// GIF, WebP, …). PNG and SVG `data:` images are always handled natively.
+pub trait ImageDecoder {
+    /// Decodes `data` of media type `mime` (e.g. `image/jpeg`) into a
+    /// straight-alpha RGBA pixmap. Images larger than
+    /// [`MAX_IMAGE_PIXELS`](crate::image::MAX_IMAGE_PIXELS) are discarded.
+    fn decode(&self, mime: &str, data: &[u8]) -> Option<Pixmap>;
+}
+
+/// A decoded `<image>` source.
+#[derive(Clone)]
+enum ImageSource {
+    Raster(Arc<Pixmap>),
+    Svg(Arc<SvgDocument>),
 }
 
 /// Fills `path` (in user space) transformed by `transform` (user → pixels).
@@ -70,6 +104,8 @@ pub struct FillCommand {
     pub paint: Paint,
     /// Fill rule.
     pub rule: FillRule,
+    /// Anti-aliasing (`false` for `shape-rendering: crispEdges` / `optimizeSpeed`).
+    pub anti_alias: bool,
 }
 
 /// Strokes `path` (in user space); stroke geometry is in user units.
@@ -83,6 +119,8 @@ pub struct StrokeCommand {
     pub paint: Paint,
     /// Stroke parameters in user units.
     pub style: StrokeStyle,
+    /// Anti-aliasing (`false` for `shape-rendering: crispEdges` / `optimizeSpeed`).
+    pub anti_alias: bool,
 }
 
 /// Parameters of an isolated compositing layer.
@@ -92,6 +130,85 @@ pub struct LayerCommand {
     pub opacity: f32,
     /// Optional clip.
     pub clip: Option<ClipPath>,
+    /// Optional mask.
+    pub mask: Option<Box<Mask>>,
+    /// How the layer is blended onto what is below (`mix-blend-mode`).
+    pub blend: BlendMode,
+    /// Filter effects applied to the layer before clip, mask and opacity.
+    pub filter: Option<Box<Filter>>,
+}
+
+/// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[expect(missing_docs, reason = "the variant names are the CSS keywords")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Parses a `mix-blend-mode` keyword.
+    pub fn parse(s: &str) -> Option<BlendMode> {
+        Some(match s.trim() {
+            "normal" => BlendMode::Normal,
+            "multiply" => BlendMode::Multiply,
+            "screen" => BlendMode::Screen,
+            "overlay" => BlendMode::Overlay,
+            "darken" => BlendMode::Darken,
+            "lighten" => BlendMode::Lighten,
+            "color-dodge" => BlendMode::ColorDodge,
+            "color-burn" => BlendMode::ColorBurn,
+            "hard-light" => BlendMode::HardLight,
+            "soft-light" => BlendMode::SoftLight,
+            "difference" => BlendMode::Difference,
+            "exclusion" => BlendMode::Exclusion,
+            "hue" => BlendMode::Hue,
+            "saturation" => BlendMode::Saturation,
+            "color" => BlendMode::Color,
+            "luminosity" => BlendMode::Luminosity,
+            _ => return None,
+        })
+    }
+}
+
+/// How a mask's rendered content becomes coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MaskKind {
+    /// Luminance of the content (sRGB coefficients 0.2125, 0.7154, 0.0721)
+    /// times its alpha.
+    #[default]
+    Luminance,
+    /// Alpha of the content.
+    Alpha,
+}
+
+/// A mask: content rendered offscreen whose luminance (or alpha) scales
+/// the layer's coverage, restricted to `region`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Mask {
+    /// Luminance or alpha mask.
+    pub kind: MaskKind,
+    /// The mask region (outside it the mask is 0), if any.
+    pub region: Option<ClipShape>,
+    /// Mask content, in the same form as a scene's commands.
+    pub commands: Vec<SceneCommand>,
+    /// A nested mask (from `mask` on the `<mask>` element itself).
+    pub mask: Option<Box<Mask>>,
 }
 
 /// A clip region: the union of `shapes`, intersected with `clip` if present.
@@ -116,6 +233,7 @@ pub struct ClipShape {
 
 /// A resolved paint.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Paint {
     /// A solid color (opacity already folded into alpha).
     Solid(Color),
@@ -123,6 +241,24 @@ pub enum Paint {
     LinearGradient(LinearGradient),
     /// A radial gradient.
     RadialGradient(RadialGradient),
+    /// A repeating pattern tile.
+    Pattern(PatternPaint),
+}
+
+/// A pattern paint: `commands` drawn into a `tile.width() × tile.height()`
+/// tile which repeats over the plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternPaint {
+    /// The tile rectangle in pattern space; its origin is where tile-local
+    /// (0, 0) lands, and the tile repeats with its width and height.
+    pub tile: Rect,
+    /// Pattern space → user space of the painted path (`patternTransform`).
+    pub transform: Transform,
+    /// Tile content in tile-local coordinates (origin at the tile's
+    /// top-left corner), as scene commands. Shared between uses.
+    pub commands: Arc<[SceneCommand]>,
+    /// Opacity applied to the whole tile (`fill-opacity` etc.).
+    pub opacity: f32,
 }
 
 /// Gradient spread method.
@@ -196,6 +332,320 @@ pub struct RadialGradient {
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
 }
+
+/// Maximum nesting of markers (a marker whose content has markers …).
+const MAX_MARKER_NESTING: usize = 4;
+
+/// A path vertex where a marker may be placed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarkerVertex {
+    point: Point,
+    /// Orientation for `orient="auto"`, in degrees.
+    angle: f32,
+}
+
+fn direction_angle(d: Point) -> f32 {
+    d.y.atan2(d.x).to_degrees()
+}
+
+/// Bisector angle of incoming and outgoing directions (SVG marker orient).
+fn bisect(d_in: Option<Point>, d_out: Option<Point>) -> f32 {
+    match (d_in.and_then(Point::normalize), d_out.and_then(Point::normalize)) {
+        (Some(a), Some(b)) => match (a + b).normalize() {
+            Some(m) => direction_angle(m),
+            None => direction_angle(a),
+        },
+        (Some(a), None) | (None, Some(a)) => direction_angle(a),
+        (None, None) => 0.0,
+    }
+}
+
+/// Start and end tangents of a segment from `p0` (falling back through
+/// control points for degenerate curves).
+fn tangents(p0: Point, seg: &crate::path::PathSegment) -> (Point, Point, Point) {
+    use crate::path::PathSegment as S;
+    let pick = |cands: &[Point]| cands.iter().copied().find(|d| d.length() > 1e-9).unwrap_or_default();
+    match *seg {
+        S::MoveTo(p) | S::LineTo(p) => (p, p - p0, p - p0),
+        S::QuadTo(c, p) => (p, pick(&[c - p0, p - p0]), pick(&[p - c, p - p0])),
+        S::CubicTo(c1, c2, p) => (p, pick(&[c1 - p0, c2 - p0, p - p0]), pick(&[p - c2, p - c1, p - p0])),
+        S::Close => (p0, Point::default(), Point::default()),
+    }
+}
+
+/// Marker vertices of a path, in order (first = start, last = end).
+///
+/// Every segment end is a vertex; its `auto` orientation bisects the
+/// incoming and outgoing tangents. A closed subpath's start vertex uses the
+/// closing segment as its incoming direction.
+fn marker_vertices(path: &Path) -> Vec<MarkerVertex> {
+    use crate::path::PathSegment as S;
+    let mut out: Vec<MarkerVertex> = Vec::new();
+    let (mut cur, mut start) = (Point::default(), Point::default());
+    let mut first_index = 0usize;
+    let mut first_out: Option<Point> = None;
+    let mut last_in: Option<Point> = None;
+    let add_segment = |out: &mut Vec<MarkerVertex>,
+                       end: Point,
+                       t0: Point,
+                       t1: Point,
+                       last_in: &mut Option<Point>,
+                       first_out: &mut Option<Point>| {
+        if let Some(last) = out.last_mut() {
+            last.angle = bisect(*last_in, Some(t0));
+        }
+        first_out.get_or_insert(t0);
+        out.push(MarkerVertex {
+            point: end,
+            angle: direction_angle(t1),
+        });
+        *last_in = Some(t1);
+    };
+    for seg in path.segments() {
+        match *seg {
+            S::MoveTo(p) => {
+                out.push(MarkerVertex { point: p, angle: 0.0 });
+                first_index = out.len() - 1;
+                first_out = None;
+                last_in = None;
+                cur = p;
+                start = p;
+            }
+            S::Close => {
+                let d = start - cur;
+                if d.length() > 1e-9 {
+                    add_segment(&mut out, start, d, d, &mut last_in, &mut first_out);
+                }
+                let angle = bisect(last_in, first_out);
+                if let Some(last) = out.last_mut() {
+                    last.angle = angle;
+                }
+                if let Some(first) = out.get_mut(first_index) {
+                    first.angle = angle;
+                }
+                cur = start;
+                last_in = None;
+            }
+            _ => {
+                let (end, t0, t1) = tangents(cur, seg);
+                add_segment(&mut out, end, t0, t1, &mut last_in, &mut first_out);
+                cur = end;
+            }
+        }
+    }
+    out
+}
+
+/// The filter primitives being assembled for one element.
+#[derive(Default)]
+struct FilterChain {
+    prims: Vec<FilterPrimitive>,
+    region: Option<Rect>,
+    /// Alpha-extraction primitives already created per source index.
+    alpha_of: HashMap<Option<usize>, usize>,
+}
+
+const IDENTITY_MATRIX: [f32; 20] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+];
+
+impl FilterChain {
+    /// Output of the chain so far (`None`: the element's own rendering).
+    fn last_output(&self) -> Option<usize> {
+        self.prims.len().checked_sub(1)
+    }
+
+    /// `SourceGraphic` for a filter in the chain: the previous filter's output.
+    fn source(&self, start: Option<usize>) -> FilterInput {
+        start.map_or(FilterInput::SourceGraphic, FilterInput::Result)
+    }
+
+    /// `SourceAlpha` for a filter in the chain.
+    fn source_alpha(&mut self, start: Option<usize>) -> FilterInput {
+        let Some(i) = start else {
+            return FilterInput::SourceAlpha;
+        };
+        if let Some(&a) = self.alpha_of.get(&start) {
+            return FilterInput::Result(a);
+        }
+        let mut m = [0.0; 20];
+        m[18] = 1.0;
+        let sub = self
+            .prims
+            .get(i)
+            .map_or(Rect::from_xywh(0.0, 0.0, 0.0, 0.0), |p| p.subregion);
+        self.prims.push(FilterPrimitive {
+            kind: FilterKind::ColorMatrix {
+                input: FilterInput::Result(i),
+                matrix: m,
+            },
+            subregion: sub,
+            linear_rgb: false,
+        });
+        let a = self.prims.len() - 1;
+        self.alpha_of.insert(start, a);
+        FilterInput::Result(a)
+    }
+}
+
+fn saturate_matrix(s: f32) -> [f32; 20] {
+    [
+        0.213 + 0.787 * s,
+        0.715 - 0.715 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 + 0.285 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 - 0.715 * s,
+        0.072 + 0.928 * s,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+fn hue_rotate_matrix(deg: f32) -> [f32; 20] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [
+        0.213 + c * 0.787 - s * 0.213,
+        0.715 - c * 0.715 - s * 0.715,
+        0.072 - c * 0.072 + s * 0.928,
+        0.0,
+        0.0,
+        0.213 - c * 0.213 + s * 0.143,
+        0.715 + c * 0.285 + s * 0.140,
+        0.072 - c * 0.072 - s * 0.283,
+        0.0,
+        0.0,
+        0.213 - c * 0.213 - s * 0.787,
+        0.715 - c * 0.715 + s * 0.715,
+        0.072 + c * 0.928 + s * 0.072,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+/// Splits `a(…) b(…)` into (name, args) pairs, honouring nested parens.
+fn split_functions(s: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, ch) in rest[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        if name.is_empty() || out.len() >= crate::filter::MAX_PRIMITIVES {
+            return None;
+        }
+        out.push((name, &rest[open + 1..close]));
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(out)
+}
+
+/// Splits CSS arguments on whitespace outside parentheses.
+fn split_css_tokens(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0i32, None);
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_ascii_whitespace() && depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
+/// Parses `paint-order` (`normal`, or a permutation prefix of
+/// `fill`/`stroke`/`markers`; omitted items follow in default order).
+fn parse_paint_order(s: &str) -> Option<[u8; 3]> {
+    if s.trim() == "normal" {
+        return Some([0, 1, 2]);
+    }
+    let mut order: Vec<u8> = Vec::with_capacity(3);
+    for word in s.split_ascii_whitespace() {
+        let v = match word {
+            "fill" => 0,
+            "stroke" => 1,
+            "markers" => 2,
+            _ => return None,
+        };
+        if order.contains(&v) {
+            return None;
+        }
+        order.push(v);
+    }
+    for v in 0..3u8 {
+        if !order.contains(&v) {
+            order.push(v);
+        }
+    }
+    order.try_into().ok()
+}
+
+/// Parses a CSS angle (`45`, `45deg`, `0.5turn`, `1rad`, `50grad`) into degrees.
+fn parse_angle(s: &str) -> Option<f32> {
+    let s = s.trim();
+    let (num, factor) = if let Some(v) = s.strip_suffix("deg") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix("grad") {
+        (v, 0.9)
+    } else if let Some(v) = s.strip_suffix("rad") {
+        (v, 180.0 / std::f32::consts::PI)
+    } else if let Some(v) = s.strip_suffix("turn") {
+        (v, 360.0)
+    } else {
+        (s, 1.0)
+    };
+    parse_single_number(num).map(|n| n * factor).filter(|v| v.is_finite())
+}
+
+/// Maximum nesting of patterns (a pattern whose content uses a pattern …).
+const MAX_PATTERN_NESTING: usize = 4;
+
+/// Maximum nesting of masks (a mask whose content is itself masked …).
+const MAX_MASK_NESTING: usize = 8;
 
 /// Maximum number of distinct resolved gradients kept in the builder cache.
 const MAX_CACHED_GRADIENTS: usize = 4096;
@@ -282,6 +732,16 @@ struct Style {
     font_weight: u16,
     italic: bool,
     anchor: Anchor,
+    /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
+    markers: [Option<Arc<str>>; 3],
+    /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
+    paint_order: [u8; 3],
+    /// `shape-rendering` allows anti-aliasing.
+    anti_alias: bool,
+    letter_spacing: f32,
+    word_spacing: f32,
+    /// `image-rendering` allows smoothing.
+    smooth_images: bool,
 }
 
 impl Style {
@@ -306,6 +766,12 @@ impl Style {
             font_weight: 400,
             italic: false,
             anchor: Anchor::Start,
+            markers: [None, None, None],
+            paint_order: [0, 1, 2],
+            anti_alias: true,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            smooth_images: true,
         }
     }
 }
@@ -345,20 +811,38 @@ fn parse_font_size(v: &str, parent: f32) -> Option<f32> {
 const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
 
 fn is_renderable(name: &str) -> bool {
-    SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text")
+    SHAPES.contains(&name) || matches!(name, "g" | "a" | "switch" | "svg" | "use" | "text" | "image")
 }
 
 /// A shared, resolved list of gradient stops.
 type StopList = Arc<[GradientStop]>;
 
 struct Builder<'d, 'o> {
+    options: RenderOptions<'o>,
+    /// Nesting of SVG documents rendered as images (only one level allowed).
+    image_depth: usize,
+    image_cache: HashMap<NodeId, Option<ImageSource>>,
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
     commands: Vec<SceneCommand>,
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
+    mask_stack: Vec<NodeId>,
+    marker_stack: Vec<NodeId>,
+    pattern_stack: Vec<NodeId>,
+    /// Depth of the element most recently entered (used to bound recursion
+    /// for content rendered from paint servers).
+    cur_depth: usize,
+    /// Rendered pattern content keyed by (content owner, content transform).
+    pattern_cache: HashMap<(NodeId, [u32; 6]), Arc<[SceneCommand]>>,
+    current_color: Color,
+    /// Root viewport size (for `transform-origin` percentages).
+    root_size: (f32, f32),
+    languages: &'o [&'o str],
     /// Remaining element visits (rendering, bounding boxes, clips).
     budget: Cell<usize>,
+    /// Remaining fill/stroke commands that may be emitted.
+    draw_budget: usize,
     max_depth: usize,
     /// Parsed geometry of `path` / `polyline` / `polygon` elements, shared
     /// across `<use>` instances.
@@ -374,13 +858,37 @@ pub(crate) fn build_scene(
     current_color: Color,
     options: &RenderOptions<'_>,
 ) -> VectorScene {
+    build_scene_at(doc, width, height, current_color, options, 0)
+}
+
+/// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.
+fn build_scene_at(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    current_color: Color,
+    options: &RenderOptions<'_>,
+    image_depth: usize,
+) -> VectorScene {
     let mut b = Builder {
+        options: *options,
+        image_depth,
+        image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
         commands: Vec::new(),
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
+        mask_stack: Vec::new(),
+        marker_stack: Vec::new(),
+        pattern_stack: Vec::new(),
+        cur_depth: 0,
+        pattern_cache: HashMap::new(),
+        current_color,
+        root_size: doc.view_box().map_or(doc.size(), |v| (v.width, v.height)),
+        languages: options.languages,
         budget: Cell::new(doc.max_expanded()),
+        draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
         path_cache: RefCell::new(HashMap::new()),
         stop_cache: RefCell::new(HashMap::new()),
@@ -416,7 +924,7 @@ impl Builder<'_, '_> {
         let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
         let t = base * self.transform_attr(root);
         let style = self.cascade(&Style::initial(color), root, vp);
-        let Some(pushed) = self.begin_effects(root, &t, vp, false) else {
+        let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
         };
         for child in doc.element_children(root) {
@@ -424,6 +932,28 @@ impl Builder<'_, '_> {
         }
         if pushed {
             self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    /// Evaluates conditional processing attributes (`requiredExtensions`,
+    /// `systemLanguage`; `requiredFeatures` is obsolete and always true).
+    fn conditions_pass(&self, id: NodeId) -> bool {
+        let doc = self.doc;
+        // svg4rust implements no extensions: any listed (or an empty list) fails.
+        if doc.attr(id, "requiredExtensions").is_some() {
+            return false;
+        }
+        match doc.attr(id, "systemLanguage") {
+            None => true,
+            Some(list) => list.split(',').map(str::trim).filter(|l| !l.is_empty()).any(|lang| {
+                self.languages.iter().any(|user| {
+                    // "en" matches "en" and "en-US"; "en-US" matches only itself.
+                    let (lang, user) = (lang.to_ascii_lowercase(), user.to_ascii_lowercase());
+                    user == lang
+                        || user.strip_prefix(lang.as_str()).is_some_and(|r| r.starts_with('-'))
+                        || lang.strip_prefix(user.as_str()).is_some_and(|r| r.starts_with('-'))
+                })
+            }),
         }
     }
 
@@ -438,11 +968,37 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The element's `transform` (attribute or CSS property), applied
+    /// around `transform-origin` (lengths or keywords; percentages refer to
+    /// the root viewport, the SVG `view-box` reference box).
     fn transform_attr(&self, id: NodeId) -> Transform {
-        self.doc
-            .attr(id, "transform")
+        let doc = self.doc;
+        let Some(t) = doc
+            .prop(id, "transform")
+            .or_else(|| doc.attr(id, "transform"))
             .and_then(Transform::parse)
-            .unwrap_or_default()
+        else {
+            return Transform::IDENTITY;
+        };
+        let Some(origin) = doc.prop(id, "transform-origin") else {
+            return t;
+        };
+        let (vw, vh) = self.root_size;
+        let mut parts = origin.split_ascii_whitespace();
+        let axis = |v: Option<&str>, reference: f32| -> f32 {
+            match v {
+                Some("left" | "top") | None => 0.0,
+                Some("center") => reference / 2.0,
+                Some("right" | "bottom") => reference,
+                Some(l) => Length::parse(l).map_or(0.0, |l| l.resolve(16.0, reference)),
+            }
+        };
+        let ox = axis(parts.next(), vw);
+        let oy = axis(parts.next(), vh);
+        if !(ox.is_finite() && oy.is_finite()) || (ox == 0.0 && oy == 0.0) {
+            return t;
+        }
+        Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
     }
 
     fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
@@ -455,7 +1011,14 @@ impl Builder<'_, '_> {
 
     /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
     /// the element is invisible (opacity 0), else whether a layer was pushed.
-    fn begin_effects(&mut self, id: NodeId, t: &Transform, vp: Viewport, fold_opacity: bool) -> Option<bool> {
+    fn begin_effects(
+        &mut self,
+        id: NodeId,
+        t: &Transform,
+        vp: Viewport,
+        fold_opacity: bool,
+        depth: usize,
+    ) -> Option<bool> {
         let opacity = self.doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         if opacity <= 0.0 {
             return None;
@@ -467,11 +1030,39 @@ impl Builder<'_, '_> {
             .and_then(|(target, _)| self.doc.resolve_fragment(target))
             .filter(|&c| self.doc.name(c) == "clipPath")
             .map(|c| self.build_clip(c, id, t, vp));
+        let mask = self
+            .doc
+            .prop(id, "mask")
+            .and_then(parse_url)
+            .and_then(|(target, _)| self.doc.resolve_fragment(target))
+            .filter(|&m| self.doc.name(m) == "mask")
+            .map(|m| Box::new(self.build_mask(m, id, t, vp, depth)));
+        let blend = self
+            .doc
+            .prop(id, "mix-blend-mode")
+            .and_then(BlendMode::parse)
+            .unwrap_or_default();
+        let isolate = self.doc.prop(id, "isolation").map(str::trim) == Some("isolate");
+        let filter = match self.doc.prop(id, "filter") {
+            Some(v) => self.build_filter(id, v, t, vp, depth)?.map(Box::new),
+            None => None,
+        };
+        // Blending needs the element composited as one group.
+        let fold_opacity = fold_opacity && blend == BlendMode::Normal;
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
-        if clip.is_some() || layer_opacity < 1.0 {
+        if clip.is_some()
+            || mask.is_some()
+            || filter.is_some()
+            || layer_opacity < 1.0
+            || blend != BlendMode::Normal
+            || isolate
+        {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: layer_opacity,
                 clip,
+                mask,
+                blend,
+                filter,
             }));
             Some(true)
         } else {
@@ -582,16 +1173,57 @@ impl Builder<'_, '_> {
             Some("end") => s.anchor = Anchor::End,
             _ => {}
         }
+        let marker_value = |v: &str| -> Option<Arc<str>> { parse_url(v).map(|(target, _)| Arc::from(target)) };
+        if let Some(v) = p("marker") {
+            let m = marker_value(v);
+            s.markers = [m.clone(), m.clone(), m];
+        }
+        for (i, name) in ["marker-start", "marker-mid", "marker-end"].into_iter().enumerate() {
+            if let Some(v) = p(name) {
+                s.markers[i] = marker_value(v);
+            }
+        }
+        if let Some(order) = p("paint-order").and_then(parse_paint_order) {
+            s.paint_order = order;
+        }
+        for (name, slot) in [
+            ("letter-spacing", &mut s.letter_spacing),
+            ("word-spacing", &mut s.word_spacing),
+        ] {
+            match p(name) {
+                Some("normal") => *slot = 0.0,
+                Some(v) => {
+                    if let Some(l) = Length::parse(v) {
+                        let v = l.resolve(s.font_size, vp.diag());
+                        if v.is_finite() {
+                            *slot = v;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        match p("image-rendering") {
+            Some("pixelated" | "crisp-edges" | "optimizeSpeed") => s.smooth_images = false,
+            Some("auto" | "smooth" | "high-quality" | "optimizeQuality") => s.smooth_images = true,
+            _ => {}
+        }
+        match p("shape-rendering") {
+            Some("crispEdges" | "optimizeSpeed") => s.anti_alias = false,
+            Some("auto" | "geometricPrecision") => s.anti_alias = true,
+            _ => {}
+        }
         s
     }
 
     fn render_node(&mut self, id: NodeId, parent: &Style, t: Transform, vp: Viewport, depth: usize) {
-        if depth > self.max_depth || !self.spend() {
+        if depth > self.max_depth || self.draw_budget == 0 || !self.spend() {
             return;
         }
+        self.cur_depth = depth;
         let doc = self.doc;
         let name = doc.name(id);
-        if !is_renderable(name) || doc.prop(id, "display") == Some("none") {
+        if !is_renderable(name) || doc.prop(id, "display") == Some("none") || !self.conditions_pass(id) {
             return;
         }
         let style = self.cascade(parent, id, vp);
@@ -603,7 +1235,7 @@ impl Builder<'_, '_> {
         let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         // A shape with a single paint can fold its opacity into the paint.
         let fold = is_shape && !(has_fill && has_stroke);
-        let Some(pushed) = self.begin_effects(id, &local, vp, fold) else {
+        let Some(pushed) = self.begin_effects(id, &local, vp, fold, depth) else {
             return;
         };
         let paint_opacity = if fold { opacity } else { 1.0 };
@@ -615,7 +1247,10 @@ impl Builder<'_, '_> {
                 }
             }
             "switch" => {
-                if let Some(child) = doc.element_children(id).find(|&c| is_renderable(doc.name(c))) {
+                // The first direct child whose conditions pass is rendered.
+                if let Some(child) = doc.element_children(id).find(|&c| {
+                    is_renderable(doc.name(c)) && doc.prop(c, "display") != Some("none") && self.conditions_pass(c)
+                }) {
                     self.render_node(child, &style, local, vp, depth + 1);
                 }
             }
@@ -628,9 +1263,20 @@ impl Builder<'_, '_> {
             }
             "use" => self.render_use(id, &style, local, vp, depth),
             "text" => self.render_text(id, &style, local, vp, paint_opacity),
+            "image" if style.visible => self.render_image(id, &style, local, vp),
+            "image" => {}
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
-                    self.emit_path(&path, &style, local, vp, paint_opacity);
+                    let markers = matches!(name, "path" | "line" | "polyline" | "polygon");
+                    let non_scaling = doc.prop(id, "vector-effect").map(str::trim) == Some("non-scaling-stroke");
+                    for step in style.paint_order {
+                        match step {
+                            0 => self.emit_fill(&path, &style, local, vp, paint_opacity),
+                            1 => self.emit_stroke(&path, &style, local, vp, paint_opacity, non_scaling),
+                            _ if markers && style.visible => self.render_markers(&path, &style, local, vp, depth),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -664,6 +1310,9 @@ impl Builder<'_, '_> {
                     }],
                     clip: None,
                 }),
+                mask: None,
+                blend: BlendMode::Normal,
+                filter: None,
             }));
             pushed = true;
         }
@@ -809,7 +1458,13 @@ impl Builder<'_, '_> {
         if path.is_empty() { None } else { Some(path) }
     }
 
+    /// Emits fill then stroke (text and other non-shape geometry).
     fn emit_path(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
+        self.emit_fill(path, style, t, vp, paint_opacity);
+        self.emit_stroke(path, style, t, vp, paint_opacity, false);
+    }
+
+    fn emit_fill(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
             return;
         }
@@ -817,21 +1472,77 @@ impl Builder<'_, '_> {
         if style.fill != SpecPaint::None
             && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp)
         {
+            if self.draw_budget == 0 {
+                return;
+            }
+            self.draw_budget -= 1;
             self.commands.push(SceneCommand::Fill(FillCommand {
                 path: Arc::clone(path),
                 transform: t,
                 paint,
                 rule: style.fill_rule,
+                anti_alias: style.anti_alias,
             }));
         }
+    }
+
+    /// Emits the stroke. With `non_scaling` (`vector-effect:
+    /// non-scaling-stroke`) the geometry is pre-transformed to device space
+    /// so stroke width and dashes are in device pixels.
+    fn emit_stroke(
+        &mut self,
+        path: &Arc<Path>,
+        style: &Style,
+        t: Transform,
+        vp: Viewport,
+        paint_opacity: f32,
+        non_scaling: bool,
+    ) {
+        if !style.visible || path.is_empty() {
+            return;
+        }
+        let bbox = path.bounds();
         if style.stroke != SpecPaint::None
             && style.stroke_width > 0.0
             && let Some(paint) =
                 self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
         {
+            if self.draw_budget == 0 {
+                return;
+            }
+            self.draw_budget -= 1;
+            // A non-scaling stroke needs its own device-space copy of the
+            // geometry: charge the copy so `<use>` fan-out stays bounded.
+            if non_scaling {
+                for _ in 0..path.segments().len() / 64 {
+                    if !self.spend() {
+                        return;
+                    }
+                }
+            }
+            let (path, transform, paint) = if non_scaling {
+                let paint = match paint {
+                    Paint::LinearGradient(mut g) => {
+                        g.transform = t * g.transform;
+                        Paint::LinearGradient(g)
+                    }
+                    Paint::RadialGradient(mut g) => {
+                        g.transform = t * g.transform;
+                        Paint::RadialGradient(g)
+                    }
+                    Paint::Pattern(mut p) => {
+                        p.transform = t * p.transform;
+                        Paint::Pattern(p)
+                    }
+                    other => other,
+                };
+                (Arc::new(path.transform(&t)), Transform::IDENTITY, paint)
+            } else {
+                (Arc::clone(path), t, paint)
+            };
             self.commands.push(SceneCommand::Stroke(StrokeCommand {
-                path: Arc::clone(path),
-                transform: t,
+                path,
+                transform,
                 paint,
                 style: StrokeStyle {
                     width: style.stroke_width,
@@ -841,12 +1552,13 @@ impl Builder<'_, '_> {
                     dash_array: Arc::clone(&style.dash),
                     dash_offset: style.dash_offset,
                 },
+                anti_alias: style.anti_alias,
             }));
         }
     }
 
     fn resolve_paint(
-        &self,
+        &mut self,
         spec: &SpecPaint,
         opacity: f32,
         style: &Style,
@@ -863,12 +1575,128 @@ impl Builder<'_, '_> {
                 {
                     return self.gradient(id, opacity, style, bbox, vp);
                 }
+                if let Some(id) = self.doc.resolve_fragment(target)
+                    && self.doc.name(id) == "pattern"
+                {
+                    return self.pattern(id, opacity, bbox, vp);
+                }
                 match fallback.as_deref() {
                     Some(SpecPaint::Url(..)) | None => None,
                     Some(f) => self.resolve_paint(f, opacity, style, bbox, vp),
                 }
             }
         }
+    }
+
+    /// Resolves a `<pattern>` paint server.
+    fn pattern(&mut self, id: NodeId, opacity: f32, bbox: Option<Rect>, vp: Viewport) -> Option<Paint> {
+        if self.pattern_stack.contains(&id) || self.pattern_stack.len() >= MAX_PATTERN_NESTING || !self.spend() {
+            return None;
+        }
+        let doc = self.doc;
+        let chain = self.ref_chain(id, &["pattern"]);
+        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        let owner = chain
+            .iter()
+            .copied()
+            .find(|&g| doc.element_children(g).next().is_some())?;
+
+        let bbox_units = attr("patternUnits").map(str::trim) != Some("userSpaceOnUse");
+        let content_bbox = attr("patternContentUnits").map(str::trim) == Some("objectBoundingBox");
+        let view_box = attr("viewBox").and_then(ViewBox::parse);
+        let len = |name: &str, reference: f32| -> f32 {
+            let l = attr(name)
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(0.0, crate::style::Unit::None));
+            if bbox_units {
+                l.resolve(16.0, 1.0)
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let (mut x, mut y, mut w, mut h) = (len("x", vp.w), len("y", vp.h), len("width", vp.w), len("height", vp.h));
+        if bbox_units || (content_bbox && view_box.is_none()) {
+            let b = bbox.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            if bbox_units {
+                x = b.x0 + x * b.width();
+                y = b.y0 + y * b.height();
+                w *= b.width();
+                h *= b.height();
+            }
+        }
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        // Tile-local content transform (origin at the tile's top-left).
+        let content_t = match view_box {
+            Some(vb) => {
+                let ar = attr("preserveAspectRatio").map(AspectRatio::parse).unwrap_or_default();
+                view_box_transform(&vb, ar, w, h)
+            }
+            None if content_bbox => {
+                let b = bbox?;
+                Transform::scale(b.width(), b.height())
+            }
+            None => Transform::IDENTITY,
+        };
+        let key = (
+            owner,
+            [
+                content_t.a,
+                content_t.b,
+                content_t.c,
+                content_t.d,
+                content_t.e,
+                content_t.f,
+            ]
+            .map(f32::to_bits),
+        );
+        let commands = match self.pattern_cache.get(&key) {
+            Some(c) => Arc::clone(c),
+            None => {
+                self.pattern_stack.push(id);
+                let saved = core::mem::take(&mut self.commands);
+                let style = self.cascade(&Style::initial(self.current_color), owner, vp);
+                let depth = self.cur_depth + 1;
+                for child in doc.element_children(owner) {
+                    self.render_node(child, &style, content_t, vp, depth);
+                }
+                let content: Arc<[SceneCommand]> = core::mem::replace(&mut self.commands, saved).into();
+                self.pattern_stack.pop();
+                if self.pattern_cache.len() < MAX_CACHED_GRADIENTS {
+                    self.pattern_cache.insert(key, Arc::clone(&content));
+                }
+                content
+            }
+        };
+        let transform = attr("patternTransform").and_then(Transform::parse).unwrap_or_default();
+        Some(Paint::Pattern(PatternPaint {
+            tile: Rect::from_xywh(x, y, w, h),
+            transform,
+            commands,
+            opacity: if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        }))
+    }
+
+    /// An element and the elements it inherits from via `href`, restricted
+    /// to the given element names (at most 16 hops, no repeats).
+    fn ref_chain(&self, id: NodeId, names: &[&str]) -> Vec<NodeId> {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while chain.len() < 16 {
+            match self.doc.href(cur).and_then(|h| self.doc.resolve_fragment(h)) {
+                Some(next) if !chain.contains(&next) && names.contains(&self.doc.name(next)) => {
+                    chain.push(next);
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        chain
     }
 
     /// The gradient and the gradients it inherits from via `href`.
@@ -1134,6 +1962,850 @@ impl Builder<'_, '_> {
         ClipPath { shapes, clip: nested }
     }
 
+    /// Decodes (once per element) the `data:` URI of an `<image>`.
+    fn image_source(&mut self, id: NodeId) -> Option<ImageSource> {
+        if let Some(hit) = self.image_cache.get(&id) {
+            return hit.clone();
+        }
+        let doc = self.doc;
+        let limit = doc.options.max_input_bytes;
+        let decoded = doc
+            .href(id)
+            .and_then(|h| crate::image::parse_data_uri(h, limit))
+            .and_then(|uri| {
+                // Charge decoding work to the budget.
+                for _ in 0..uri.data.len() / 4096 {
+                    if !self.spend() {
+                        return None;
+                    }
+                }
+                let png = uri.data.starts_with(b"\x89PNG");
+                if png || uri.mime == "image/png" {
+                    crate::image::decode_png(&uri.data).map(|p| ImageSource::Raster(Arc::new(p)))
+                } else if uri.mime == "image/svg+xml" {
+                    if self.image_depth > 0 {
+                        return None; // SVG images inside SVG images are not rendered
+                    }
+                    SvgDocument::from_bytes_with_options(&uri.data, &doc.options)
+                        .ok()
+                        .map(|d| ImageSource::Svg(Arc::new(d)))
+                } else {
+                    let p = self.options.image_decoder?.decode(&uri.mime, &uri.data)?;
+                    let pixels = p.width() as u64 * p.height() as u64;
+                    (pixels > 0 && pixels <= crate::image::MAX_IMAGE_PIXELS).then(|| ImageSource::Raster(Arc::new(p)))
+                }
+            });
+        self.image_cache.insert(id, decoded.clone());
+        decoded
+    }
+
+    fn render_image(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport) {
+        let Some(source) = self.image_source(id) else { return };
+        let (iw, ih) = match &source {
+            ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
+            ImageSource::Svg(d) => d.size(),
+        };
+        if !(iw > 0.0 && ih > 0.0) {
+            return;
+        }
+        let fs = style.font_size;
+        let x = self.length_attr(id, "x", fs, vp.w).unwrap_or(0.0);
+        let y = self.length_attr(id, "y", fs, vp.h).unwrap_or(0.0);
+        let w = self.length_attr(id, "width", fs, vp.w);
+        let h = self.length_attr(id, "height", fs, vp.h);
+        // Missing / auto sizes follow the intrinsic size and aspect ratio.
+        let (w, h) = match (w, h) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        };
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return;
+        }
+        let ar = self
+            .doc
+            .attr(id, "preserveAspectRatio")
+            .map(AspectRatio::parse)
+            .unwrap_or_default();
+        let vb = ViewBox {
+            x: 0.0,
+            y: 0.0,
+            width: iw,
+            height: ih,
+        };
+        let placement = t * Transform::translate(x, y) * view_box_transform(&vb, ar, w, h);
+        let clip = ar.slice;
+        if clip {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: 1.0,
+                clip: Some(ClipPath {
+                    shapes: vec![ClipShape {
+                        path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
+                        transform: t,
+                        rule: FillRule::NonZero,
+                    }],
+                    clip: None,
+                }),
+                mask: None,
+                blend: BlendMode::Normal,
+                filter: None,
+            }));
+        }
+        match source {
+            ImageSource::Raster(image) => {
+                if self.draw_budget > 0 {
+                    self.draw_budget -= 1;
+                    self.commands.push(SceneCommand::Image(ImageCommand {
+                        image,
+                        transform: placement,
+                        smooth: style.smooth_images,
+                    }));
+                }
+            }
+            ImageSource::Svg(nested) => {
+                let opts = RenderOptions {
+                    limits: crate::raster::RenderLimits {
+                        max_scene_commands: self.draw_budget,
+                        ..self.options.limits
+                    },
+                    ..self.options
+                };
+                let (pw, ph) = (iw.ceil().max(1.0) as u32, ih.ceil().max(1.0) as u32);
+                let scene = build_scene_at(&nested, pw, ph, self.current_color, &opts, self.image_depth + 1);
+                let scale = Transform::scale(iw / pw as f32, ih / ph as f32);
+                for cmd in crate::raster::prefix_transform(&scene.commands, &(placement * scale)) {
+                    if matches!(
+                        cmd,
+                        SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_)
+                    ) {
+                        if self.draw_budget == 0 || !self.spend() {
+                            continue;
+                        }
+                        self.draw_budget -= 1;
+                    }
+                    self.commands.push(cmd);
+                }
+            }
+        }
+        if clip {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+    }
+
+    /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.
+    fn render_markers(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, depth: usize) {
+        if style.markers.iter().all(Option::is_none) {
+            return;
+        }
+        let vertices = marker_vertices(path);
+        let n = vertices.len();
+        for (i, v) in vertices.iter().enumerate() {
+            let slot = if i == 0 {
+                0
+            } else if i + 1 == n {
+                2
+            } else {
+                1
+            };
+            let Some(target) = style.markers[slot].as_deref() else {
+                continue;
+            };
+            let Some(marker) = self
+                .doc
+                .resolve_fragment(target)
+                .filter(|&m| self.doc.name(m) == "marker")
+            else {
+                continue;
+            };
+            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, t, vp, depth) {
+                return; // budget exhausted or recursion
+            }
+        }
+    }
+
+    /// Draws one marker instance. Returns `false` when drawing must stop.
+    #[expect(clippy::too_many_arguments, reason = "plain geometric inputs")]
+    fn draw_marker(
+        &mut self,
+        marker: NodeId,
+        v: &MarkerVertex,
+        is_start: bool,
+        stroke_width: f32,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    ) -> bool {
+        if self.marker_stack.contains(&marker) || self.marker_stack.len() >= MAX_MARKER_NESTING || !self.spend() {
+            return false;
+        }
+        let doc = self.doc;
+        if doc.prop(marker, "display") == Some("none") {
+            return true;
+        }
+        let num = |name: &str, default: f32| {
+            doc.attr(marker, name)
+                .and_then(Length::parse)
+                .map_or(default, |l| l.resolve(16.0, 1.0))
+        };
+        let (mw, mh) = (num("markerWidth", 3.0), num("markerHeight", 3.0));
+        if !(mw > 0.0 && mh > 0.0) {
+            return true;
+        }
+        let scale = if doc.attr(marker, "markerUnits").map(str::trim) == Some("userSpaceOnUse") {
+            1.0
+        } else {
+            stroke_width
+        };
+        let angle = match doc.attr(marker, "orient").map(str::trim) {
+            Some("auto") => v.angle,
+            Some("auto-start-reverse") if is_start => v.angle + 180.0,
+            Some("auto-start-reverse") => v.angle,
+            Some(a) => parse_angle(a).unwrap_or(0.0),
+            None => 0.0,
+        };
+        let vb = doc.attr(marker, "viewBox").and_then(ViewBox::parse);
+        let content = match vb {
+            Some(vb) => {
+                let ar = doc
+                    .attr(marker, "preserveAspectRatio")
+                    .map(AspectRatio::parse)
+                    .unwrap_or_default();
+                view_box_transform(&vb, ar, mw, mh)
+            }
+            None => Transform::IDENTITY,
+        };
+        let r = content.apply(Point::new(num("refX", 0.0), num("refY", 0.0)));
+        let viewport = t
+            * Transform::translate(v.point.x, v.point.y)
+            * Transform::rotate(angle)
+            * Transform::scale(scale, scale)
+            * Transform::translate(-r.x, -r.y);
+        let clip = !matches!(doc.attr(marker, "overflow").map(str::trim), Some("visible" | "auto"));
+        if clip {
+            self.commands.push(SceneCommand::PushLayer(LayerCommand {
+                opacity: 1.0,
+                clip: Some(ClipPath {
+                    shapes: vec![ClipShape {
+                        path: Arc::new(Path::rect(0.0, 0.0, mw, mh, 0.0, 0.0)),
+                        transform: viewport,
+                        rule: FillRule::NonZero,
+                    }],
+                    clip: None,
+                }),
+                mask: None,
+                blend: BlendMode::Normal,
+                filter: None,
+            }));
+        }
+        self.marker_stack.push(marker);
+        let mstyle = self.cascade(&Style::initial(self.current_color), marker, vp);
+        let inner = viewport * content;
+        let mvp = vb.map_or(Viewport { w: mw, h: mh }, |vb| Viewport {
+            w: vb.width,
+            h: vb.height,
+        });
+        for child in doc.element_children(marker) {
+            self.render_node(child, &mstyle, inner, mvp, depth + 1);
+        }
+        self.marker_stack.pop();
+        if clip {
+            self.commands.push(SceneCommand::PopLayer);
+        }
+        true
+    }
+
+    /// Resolves the `filter` property. `None`: the element must not be
+    /// rendered (invalid reference). `Some(None)`: no filter.
+    fn build_filter(
+        &mut self,
+        id: NodeId,
+        value: &str,
+        t: &Transform,
+        vp: Viewport,
+        depth: usize,
+    ) -> Option<Option<Filter>> {
+        let value = value.trim();
+        if value == "none" {
+            return Some(None);
+        }
+        let bbox = self
+            .node_bbox(id, vp, depth)
+            .filter(|b| b.width() >= 0.0 && b.height() >= 0.0);
+        let mut chain = FilterChain::default();
+        for (name, args) in split_functions(value)? {
+            if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
+                return None;
+            }
+            if name == "url" {
+                let target = args.trim().trim_matches(|c| c == '"' || c == '\'');
+                let fid = self
+                    .doc
+                    .resolve_fragment(target)
+                    .filter(|&f| self.doc.name(f) == "filter")?;
+                self.filter_element(fid, bbox, vp, &mut chain)?;
+            } else {
+                self.css_filter_function(name, args, bbox, &mut chain)?;
+            }
+        }
+        if chain.prims.is_empty() {
+            return Some(None);
+        }
+        Some(Some(Filter {
+            region: chain.region?,
+            transform: *t,
+            primitives: chain.prims,
+        }))
+    }
+
+    /// Appends the primitives of a `<filter>` element to the chain.
+    fn filter_element(&mut self, fid: NodeId, bbox: Option<Rect>, vp: Viewport, chain: &mut FilterChain) -> Option<()> {
+        if !self.spend() {
+            return None;
+        }
+        let doc = self.doc;
+        let refs = self.ref_chain(fid, &["filter"]);
+        let attr = |name: &str| refs.iter().find_map(|&g| doc.attr(g, name));
+        let owner = refs.iter().copied().find(|&g| doc.element_children(g).next().is_some());
+        let bbox_units = attr("filterUnits").map(str::trim) != Some("userSpaceOnUse");
+        let prim_bbox = attr("primitiveUnits").map(str::trim) == Some("objectBoundingBox");
+        if (bbox_units || prim_bbox) && bbox.is_none_or(|b| b.width() <= 0.0 || b.height() <= 0.0) {
+            return None; // no bounding box: element not rendered
+        }
+        let b = bbox.unwrap_or(Rect::from_xywh(0.0, 0.0, 0.0, 0.0));
+        let len = |v: Option<&str>, default: f32, reference: f32, bbox_mode: bool, origin: f32, size: f32| -> f32 {
+            let l = v
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(default, crate::style::Unit::Percent));
+            if bbox_mode {
+                origin + l.resolve(16.0, 1.0) * size
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let rx = len(attr("x"), -10.0, vp.w, bbox_units, b.x0, b.width());
+        let ry = len(attr("y"), -10.0, vp.h, bbox_units, b.y0, b.height());
+        let rw = len(attr("width"), 120.0, vp.w, bbox_units, 0.0, b.width());
+        let rh = len(attr("height"), 120.0, vp.h, bbox_units, 0.0, b.height());
+        if !(rw > 0.0 && rh > 0.0) {
+            return None;
+        }
+        let region = Rect::from_xywh(rx, ry, rw, rh);
+        chain.region = Some(chain.region.map_or(region, |r| r.union(&region)));
+        let owner = owner?;
+        // Values in primitive units: user space, or fractions of the bbox.
+        let scale_x = if prim_bbox { b.width() } else { 1.0 };
+        let scale_y = if prim_bbox { b.height() } else { 1.0 };
+        let filter_linear = doc.prop(fid, "color-interpolation-filters").map(str::trim) != Some("sRGB");
+        let base = chain.prims.len();
+        let start_source = chain.last_output();
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        for fe in doc.element_children(owner) {
+            if chain.prims.len() > crate::filter::MAX_PRIMITIVES || !self.spend() {
+                return None;
+            }
+            let fa = |n: &str| doc.attr(fe, n);
+            let num = |n: &str, d: f32| fa(n).and_then(parse_single_number).unwrap_or(d);
+            let pair = |n: &str, d: f32| -> (f32, f32) {
+                let v = fa(n).map(parse_number_list).unwrap_or_default();
+                match v.as_slice() {
+                    [a] => (*a, *a),
+                    [a, b, ..] => (*a, *b),
+                    _ => (d, d),
+                }
+            };
+            let prev = if chain.prims.len() > base {
+                Some(chain.prims.len() - 1)
+            } else {
+                start_source
+            };
+            let input = |n: &str, chain: &mut FilterChain| -> FilterInput {
+                match fa(n).map(str::trim) {
+                    None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
+                    Some("SourceGraphic") => chain.source(start_source),
+                    Some("SourceAlpha") => chain.source_alpha(start_source),
+                    Some(name) => names
+                        .get(name)
+                        .map(|&i| FilterInput::Result(i))
+                        .unwrap_or(FilterInput::Result(usize::MAX)), // unknown: transparent
+                }
+            };
+            let flood = |chain: &FilterChain| -> Color {
+                let _ = chain;
+                let c = match doc.prop(fe, "flood-color").map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => self.current_color,
+                    Some(v) => parse_color(v).unwrap_or(Color::BLACK),
+                    None => Color::BLACK,
+                };
+                c.with_opacity(doc.prop(fe, "flood-opacity").and_then(parse_opacity).unwrap_or(1.0))
+            };
+            let kind = match doc.name(fe) {
+                "feGaussianBlur" => {
+                    let (sx, sy) = pair("stdDeviation", 0.0);
+                    FilterKind::GaussianBlur {
+                        input: input("in", chain),
+                        std_dev_x: sx.max(0.0) * scale_x,
+                        std_dev_y: sy.max(0.0) * scale_y,
+                    }
+                }
+                "feOffset" => FilterKind::Offset {
+                    input: input("in", chain),
+                    dx: num("dx", 0.0) * scale_x,
+                    dy: num("dy", 0.0) * scale_y,
+                },
+                "feFlood" => FilterKind::Flood { color: flood(chain) },
+                "feColorMatrix" => {
+                    let values = fa("values").map(parse_number_list).unwrap_or_default();
+                    let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
+                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0)),
+                        "hueRotate" => hue_rotate_matrix(values.first().copied().unwrap_or(0.0)),
+                        "luminanceToAlpha" => {
+                            let mut m = [0.0; 20];
+                            m[15] = 0.2125;
+                            m[16] = 0.7154;
+                            m[17] = 0.0721;
+                            m
+                        }
+                        _ if values.len() == 20 => values.try_into().unwrap_or(IDENTITY_MATRIX),
+                        _ => IDENTITY_MATRIX,
+                    };
+                    FilterKind::ColorMatrix {
+                        input: input("in", chain),
+                        matrix,
+                    }
+                }
+                "feComponentTransfer" => {
+                    let mut funcs = [const { TransferFn::Identity }; 4];
+                    for f in doc.element_children(fe) {
+                        let k = match doc.name(f) {
+                            "feFuncR" => 0,
+                            "feFuncG" => 1,
+                            "feFuncB" => 2,
+                            "feFuncA" => 3,
+                            _ => continue,
+                        };
+                        let g = |n: &str, d: f32| doc.attr(f, n).and_then(parse_single_number).unwrap_or(d);
+                        let table = || {
+                            doc.attr(f, "tableValues")
+                                .map(parse_number_list)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .take(1024)
+                                .collect::<Vec<f32>>()
+                        };
+                        funcs[k] = match doc.attr(f, "type").map(str::trim) {
+                            Some("table") => TransferFn::Table(table()),
+                            Some("discrete") => TransferFn::Discrete(table()),
+                            Some("linear") => TransferFn::Linear {
+                                slope: g("slope", 1.0),
+                                intercept: g("intercept", 0.0),
+                            },
+                            Some("gamma") => TransferFn::Gamma {
+                                amplitude: g("amplitude", 1.0),
+                                exponent: g("exponent", 1.0),
+                                offset: g("offset", 0.0),
+                            },
+                            _ => TransferFn::Identity,
+                        };
+                    }
+                    FilterKind::ComponentTransfer {
+                        input: input("in", chain),
+                        funcs,
+                    }
+                }
+                "feComposite" => {
+                    let op = match fa("operator").map(str::trim) {
+                        Some("in") => CompositeOp::In,
+                        Some("out") => CompositeOp::Out,
+                        Some("atop") => CompositeOp::Atop,
+                        Some("xor") => CompositeOp::Xor,
+                        Some("arithmetic") => CompositeOp::Arithmetic {
+                            k1: num("k1", 0.0),
+                            k2: num("k2", 0.0),
+                            k3: num("k3", 0.0),
+                            k4: num("k4", 0.0),
+                        },
+                        _ => CompositeOp::Over,
+                    };
+                    FilterKind::Composite {
+                        input: input("in", chain),
+                        input2: input("in2", chain),
+                        op,
+                    }
+                }
+                "feMerge" => {
+                    let mut inputs = Vec::new();
+                    for node in doc
+                        .element_children(fe)
+                        .filter(|&n| doc.name(n) == "feMergeNode")
+                        .take(256)
+                    {
+                        inputs.push(match doc.attr(node, "in").map(str::trim) {
+                            None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
+                            Some("SourceGraphic") => chain.source(start_source),
+                            Some("SourceAlpha") => chain.source_alpha(start_source),
+                            Some(n) => names
+                                .get(n)
+                                .map_or(FilterInput::Result(usize::MAX), |&i| FilterInput::Result(i)),
+                        });
+                    }
+                    FilterKind::Merge { inputs }
+                }
+                "feBlend" => FilterKind::Blend {
+                    input: input("in", chain),
+                    input2: input("in2", chain),
+                    mode: fa("mode").and_then(BlendMode::parse).unwrap_or_default(),
+                },
+                "feMorphology" => {
+                    let (rx, ry) = pair("radius", 0.0);
+                    FilterKind::Morphology {
+                        input: input("in", chain),
+                        dilate: fa("operator").map(str::trim) == Some("dilate"),
+                        rx: rx * scale_x,
+                        ry: ry * scale_y,
+                    }
+                }
+                "feTile" => {
+                    let inp = input("in", chain);
+                    let tile = match inp {
+                        FilterInput::Result(i) => chain.prims.get(i).map_or(region, |p| p.subregion),
+                        _ => region,
+                    };
+                    FilterKind::Tile { input: inp, tile }
+                }
+                "feDropShadow" => {
+                    let (sx, sy) = pair("stdDeviation", 2.0);
+                    FilterKind::DropShadow {
+                        input: input("in", chain),
+                        dx: num("dx", 2.0) * scale_x,
+                        dy: num("dy", 2.0) * scale_y,
+                        std_dev_x: sx.max(0.0) * scale_x,
+                        std_dev_y: sy.max(0.0) * scale_y,
+                        color: flood(chain),
+                    }
+                }
+                "feTurbulence" => {
+                    let (fx, fy) = pair("baseFrequency", 0.0);
+                    FilterKind::Turbulence {
+                        base_freq_x: fx,
+                        base_freq_y: fy,
+                        octaves: num("numOctaves", 1.0).clamp(0.0, 10.0) as u32,
+                        seed: num("seed", 0.0),
+                        stitch: fa("stitchTiles").map(str::trim) == Some("stitch"),
+                        fractal_noise: fa("type").map(str::trim) == Some("fractalNoise"),
+                    }
+                }
+                "feConvolveMatrix" => {
+                    let order = fa("order").map(parse_number_list).unwrap_or_default();
+                    let (ox, oy) = match order.as_slice() {
+                        [a] => (*a, *a),
+                        [a, b, ..] => (*a, *b),
+                        _ => (3.0, 3.0),
+                    };
+                    let (ox, oy) = (ox.clamp(0.0, 1000.0) as usize, oy.clamp(0.0, 1000.0) as usize);
+                    let kernel: Vec<f32> = fa("kernelMatrix")
+                        .map(parse_number_list)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(crate::filter::MAX_KERNEL * crate::filter::MAX_KERNEL + 1)
+                        .collect();
+                    FilterKind::ConvolveMatrix {
+                        input: input("in", chain),
+                        order_x: ox,
+                        order_y: oy,
+                        kernel,
+                        divisor: num("divisor", 0.0),
+                        bias: num("bias", 0.0),
+                        target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
+                        target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
+                        edge: match fa("edgeMode").map(str::trim) {
+                            Some("wrap") => EdgeMode::Wrap,
+                            Some("none") => EdgeMode::None,
+                            _ => EdgeMode::Duplicate,
+                        },
+                        preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                    }
+                }
+                "feDisplacementMap" => {
+                    let channel = |n: &str| match fa(n).map(str::trim) {
+                        Some("R") => 0,
+                        Some("G") => 1,
+                        Some("B") => 2,
+                        _ => 3,
+                    };
+                    FilterKind::DisplacementMap {
+                        input: input("in", chain),
+                        input2: input("in2", chain),
+                        scale: num("scale", 0.0) * scale_x.max(scale_y),
+                        x_channel: channel("xChannelSelector"),
+                        y_channel: channel("yChannelSelector"),
+                    }
+                }
+                n if n.starts_with("fe") => FilterKind::Unsupported,
+                _ => continue,
+            };
+            // Primitive subregion (defaults to the filter region).
+            let sub = |n: &str, d: f32, reference: f32, origin: f32, size: f32| -> f32 {
+                match fa(n).and_then(Length::parse) {
+                    Some(l) if prim_bbox => origin + l.resolve(16.0, 1.0) * size,
+                    Some(l) => l.resolve(16.0, reference),
+                    None => d,
+                }
+            };
+            let subregion = Rect::from_xywh(
+                sub("x", region.x0, vp.w, b.x0, b.width()),
+                sub("y", region.y0, vp.h, b.y0, b.height()),
+                sub("width", region.width(), vp.w, 0.0, b.width()),
+                sub("height", region.height(), vp.h, 0.0, b.height()),
+            );
+            let linear = match doc.prop(fe, "color-interpolation-filters").map(str::trim) {
+                Some("sRGB") => false,
+                Some("linearRGB") => true,
+                _ => filter_linear,
+            };
+            chain.prims.push(FilterPrimitive {
+                kind,
+                subregion,
+                linear_rgb: linear,
+            });
+            if let Some(r) = fa("result").map(str::trim).filter(|r| !r.is_empty()) {
+                names.insert(r, chain.prims.len() - 1);
+            }
+        }
+        Some(())
+    }
+
+    /// Appends a CSS filter function (`blur()`, `drop-shadow()`, …).
+    fn css_filter_function(
+        &mut self,
+        name: &str,
+        args: &str,
+        bbox: Option<Rect>,
+        chain: &mut FilterChain,
+    ) -> Option<()> {
+        let b = bbox?;
+        let source = chain.last_output();
+        let input = chain.source(source);
+        let amount = |default: f32| -> f32 {
+            let a = args.trim();
+            if a.is_empty() {
+                return default;
+            }
+            if let Some(p) = a.strip_suffix('%') {
+                parse_single_number(p).map_or(default, |v| v / 100.0)
+            } else {
+                parse_single_number(a).unwrap_or(default)
+            }
+        };
+        let matrix = |m: [f32; 20]| FilterKind::ColorMatrix { input, matrix: m };
+        let linear = |slope: f32, intercept: f32| TransferFn::Linear { slope, intercept };
+        let (kind, margin) = match name {
+            "blur" => {
+                let s = Length::parse(args.trim())
+                    .map_or(0.0, |l| l.resolve(16.0, 1.0))
+                    .max(0.0);
+                (
+                    FilterKind::GaussianBlur {
+                        input,
+                        std_dev_x: s,
+                        std_dev_y: s,
+                    },
+                    3.0 * s,
+                )
+            }
+            "brightness" => {
+                let a = amount(1.0);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [linear(a, 0.0), linear(a, 0.0), linear(a, 0.0), TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "contrast" => {
+                let a = amount(1.0);
+                let c = linear(a, 0.5 - 0.5 * a);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [c.clone(), c.clone(), c, TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "grayscale" => (matrix(saturate_matrix(1.0 - amount(1.0).clamp(0.0, 1.0))), 0.0),
+            "saturate" => (matrix(saturate_matrix(amount(1.0))), 0.0),
+            "hue-rotate" => (matrix(hue_rotate_matrix(parse_angle(args).unwrap_or(0.0))), 0.0),
+            "sepia" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                let k = 1.0 - a;
+                (
+                    matrix([
+                        0.393 + 0.607 * k,
+                        0.769 - 0.769 * k,
+                        0.189 - 0.189 * k,
+                        0.0,
+                        0.0,
+                        0.349 - 0.349 * k,
+                        0.686 + 0.314 * k,
+                        0.168 - 0.168 * k,
+                        0.0,
+                        0.0,
+                        0.272 - 0.272 * k,
+                        0.534 - 0.534 * k,
+                        0.131 + 0.869 * k,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.0,
+                    ]),
+                    0.0,
+                )
+            }
+            "invert" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                let f = TransferFn::Table(vec![a, 1.0 - a]);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [f.clone(), f.clone(), f, TransferFn::Identity],
+                    },
+                    0.0,
+                )
+            }
+            "opacity" => {
+                let a = amount(1.0).clamp(0.0, 1.0);
+                (
+                    FilterKind::ComponentTransfer {
+                        input,
+                        funcs: [
+                            TransferFn::Identity,
+                            TransferFn::Identity,
+                            TransferFn::Identity,
+                            TransferFn::Table(vec![0.0, a]),
+                        ],
+                    },
+                    0.0,
+                )
+            }
+            "drop-shadow" => {
+                // <offset-x> <offset-y> [<blur>] [<color>] in any order of color.
+                let mut lengths = Vec::new();
+                let mut color = self.current_color;
+                for tok in split_css_tokens(args) {
+                    match Length::parse(tok) {
+                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(16.0, 1.0)),
+                        _ => color = parse_color(tok).unwrap_or(color),
+                    }
+                }
+                let (dx, dy) = (lengths.first().copied()?, lengths.get(1).copied()?);
+                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0) / 2.0;
+                (
+                    FilterKind::DropShadow {
+                        input,
+                        dx,
+                        dy,
+                        std_dev_x: blur,
+                        std_dev_y: blur,
+                        color,
+                    },
+                    dx.abs().max(dy.abs()) + 3.0 * blur,
+                )
+            }
+            _ => return None,
+        };
+        let region =
+            Rect::from_xywh(b.x0, b.y0, b.width(), b.height()).outset(margin + 0.1 * b.width().max(b.height()));
+        chain.region = Some(chain.region.map_or(region, |r| r.union(&region)));
+        chain.prims.push(FilterPrimitive {
+            kind,
+            subregion: region,
+            linear_rgb: false,
+        });
+        Some(())
+    }
+
+    /// Resolves a `<mask>` for the element `referencing` (whose user space
+    /// maps to device space by `t`). Invalid or cyclic masks yield an empty
+    /// mask, which hides the element, as browsers do.
+    fn build_mask(&mut self, mask_id: NodeId, referencing: NodeId, t: &Transform, vp: Viewport, depth: usize) -> Mask {
+        if self.mask_stack.contains(&mask_id) || self.mask_stack.len() >= MAX_MASK_NESTING || !self.spend() {
+            return Mask::default();
+        }
+        let doc = self.doc;
+        let bbox_units = doc.attr(mask_id, "maskUnits").map(str::trim) != Some("userSpaceOnUse");
+        let content_bbox = doc.attr(mask_id, "maskContentUnits").map(str::trim) == Some("objectBoundingBox");
+        let bbox = if bbox_units || content_bbox {
+            match self.node_bbox(referencing, vp, depth) {
+                Some(b) if b.width() > 0.0 && b.height() > 0.0 => Some(b),
+                _ => return Mask::default(),
+            }
+        } else {
+            None
+        };
+        // Mask region (default -10% -10% 120% 120% of the bounding box).
+        let coord = |name: &str, default: f32, reference: f32| -> f32 {
+            let l = doc
+                .attr(mask_id, name)
+                .and_then(Length::parse)
+                .unwrap_or(Length::new(default, crate::style::Unit::Percent));
+            if bbox_units {
+                l.resolve(16.0, 1.0)
+            } else {
+                l.resolve(16.0, reference)
+            }
+        };
+        let (mut x, mut y) = (coord("x", -10.0, vp.w), coord("y", -10.0, vp.h));
+        let (mut w, mut h) = (coord("width", 120.0, vp.w), coord("height", 120.0, vp.h));
+        if bbox_units && let Some(b) = bbox {
+            x = b.x0 + x * b.width();
+            y = b.y0 + y * b.height();
+            w *= b.width();
+            h *= b.height();
+        }
+        if !(w > 0.0 && h > 0.0) {
+            return Mask::default();
+        }
+        let region = ClipShape {
+            path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
+            transform: *t,
+            rule: FillRule::NonZero,
+        };
+        let kind = match doc.prop(mask_id, "mask-type").map(str::trim) {
+            Some("alpha") => MaskKind::Alpha,
+            _ => MaskKind::Luminance,
+        };
+        let content_t = match (content_bbox, bbox) {
+            (true, Some(b)) => *t * Transform::from_bbox(b),
+            _ => *t,
+        };
+
+        self.mask_stack.push(mask_id);
+        let saved = core::mem::take(&mut self.commands);
+        let style = self.cascade(&Style::initial(self.current_color), mask_id, vp);
+        for child in doc.element_children(mask_id) {
+            self.render_node(child, &style, content_t, vp, depth + 1);
+        }
+        let commands = core::mem::replace(&mut self.commands, saved);
+        let nested = doc
+            .prop(mask_id, "mask")
+            .and_then(parse_url)
+            .and_then(|(target, _)| doc.resolve_fragment(target))
+            .filter(|&m| doc.name(m) == "mask")
+            .map(|m| Box::new(self.build_mask(m, referencing, t, vp, depth)));
+        self.mask_stack.pop();
+        Mask {
+            kind,
+            region: Some(region),
+            commands,
+            mask: nested,
+        }
+    }
+
     fn push_clip_geometry(&self, id: NodeId, style: &Style, t: Transform, vp: Viewport, out: &mut Vec<ClipShape>) {
         let name = self.doc.name(id);
         if SHAPES.contains(&name) {
@@ -1155,106 +2827,280 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Collects positioned text outlines (path in the text element's user
-    /// space, plus the style of the run).
+    /// Lays out a `<text>` element into positioned outlines (paths in the
+    /// text element's user space, each with the style of its run).
+    ///
+    /// Consecutive characters without individual positioning, rotation or
+    /// spacing are shaped as one run (keeping kerning and ligatures); the
+    /// others are shaped one character at a time.
     fn text_paths(&self, id: NodeId, style: &Style, vp: Viewport) -> Vec<(Path, Style)> {
         let Some(outliner) = self.outliner else {
             return Vec::new();
         };
-        let mut runs: Vec<TextRun> = Vec::new();
-        self.collect_runs(id, style, vp, &mut runs, 0);
-        collapse_whitespace(&mut runs);
-
-        // Only the first value of `x` / `y` lists is used.
-        let first_coord = |id: NodeId, name: &str, r: f32| -> Option<f32> {
-            let v = self.doc.attr(id, name)?;
-            let first = v
-                .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                .find(|t| !t.is_empty())?;
-            Length::parse(first)
-                .map(|l| l.resolve(style.font_size, r))
-                .filter(|v| v.is_finite())
+        // Leading whitespace is dropped (as if preceded by a space).
+        let mut layout = TextCollect {
+            prev_space: true,
+            ..TextCollect::default()
         };
-        let first_x = |id: NodeId, r: f32| first_coord(id, "x", r);
-        let first_y = |id: NodeId, r: f32| first_coord(id, "y", r);
-        let mut pen_x = first_x(id, vp.w).unwrap_or(0.0);
-        let mut pen_y = first_y(id, vp.h).unwrap_or(0.0);
-
-        // Group runs into chunks (a new chunk starts at absolute positioning).
-        let mut out = Vec::new();
-        let mut chunk: Vec<(Path, f32, Style, f32)> = Vec::new(); // path, x, style, y
-        let mut chunk_width = 0.0f32;
-        let flush = |chunk: &mut Vec<(Path, f32, Style, f32)>, width: f32, out: &mut Vec<(Path, Style)>| {
-            if let Some(first) = chunk.first() {
-                let shift = match first.2.anchor {
-                    Anchor::Start => 0.0,
-                    Anchor::Middle => -width / 2.0,
-                    Anchor::End => -width,
-                };
-                for (path, x, st, y) in chunk.drain(..) {
-                    out.push((path.transform(&Transform::translate(x + shift, y)), st));
-                }
-            }
-        };
-        for run in runs {
-            let new_x = run.pos_owner.and_then(|o| first_x(o, vp.w));
-            let new_y = run.pos_owner.and_then(|o| first_y(o, vp.h));
-            if new_x.is_some() || new_y.is_some() {
-                flush(&mut chunk, chunk_width, &mut out);
-                chunk_width = 0.0;
-                if let Some(x) = new_x {
-                    pen_x = x;
-                }
-                if let Some(y) = new_y {
-                    pen_y = y;
-                }
-            }
-            if run.text.is_empty() {
-                continue;
-            }
-            let req = TextRequest {
-                text: &run.text,
-                font_family: &run.style.font_family,
-                font_size: run.style.font_size,
-                font_weight: run.style.font_weight,
-                italic: run.style.italic,
-            };
-            if let Some(outline) = outliner.outline(&req) {
-                let adv = if outline.advance.is_finite() {
-                    outline.advance
-                } else {
-                    0.0
-                };
-                chunk.push((outline.path, pen_x, run.style.clone(), pen_y));
-                pen_x += adv;
-                chunk_width += adv;
+        let preserve = self.doc.attr(id, "xml:space") == Some("preserve");
+        self.collect_text(id, style, vp, None, preserve, &mut layout, 0);
+        if !preserve {
+            while layout.chars.last().is_some_and(|c| c.ch == ' ') {
+                layout.chars.pop();
             }
         }
-        flush(&mut chunk, chunk_width, &mut out);
+        let TextCollect { runs, chars, .. } = layout;
+        let shape = |text: &str, st: &Style| -> Option<(Path, f32)> {
+            let req = TextRequest {
+                text,
+                font_family: &st.font_family,
+                font_size: st.font_size,
+                font_weight: st.font_weight,
+                italic: st.italic,
+            };
+            let o = outliner.outline(&req)?;
+            Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
+        };
+
+        let mut out = Vec::new();
+        let mut chunk: Vec<(Path, usize)> = Vec::new();
+        let mut chunk_start = 0.0f32;
+        let (mut pen_x, mut pen_y) = (0.0f32, 0.0f32);
+        let flush = |chunk: &mut Vec<(Path, usize)>, width: f32, out: &mut Vec<(Path, Style)>| {
+            let Some(&(_, first_run)) = chunk.first() else { return };
+            let shift = match runs[first_run].style.anchor {
+                Anchor::Start => 0.0,
+                Anchor::Middle => -width / 2.0,
+                Anchor::End => -width,
+            };
+            for (path, run) in chunk.drain(..) {
+                out.push((
+                    path.transform(&Transform::translate(shift, 0.0)),
+                    runs[run].style.clone(),
+                ));
+            }
+        };
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let run = &runs[c.run];
+            if let Some(tp) = run.path {
+                // All characters of this textPath run are placed along the path.
+                let mut j = i;
+                while j < chars.len() && chars[j].run == c.run {
+                    j += 1;
+                }
+                flush(&mut chunk, pen_x - chunk_start, &mut out);
+                if let Some((end_x, end_y)) = self.place_on_path(tp, &chars[i..j], run, vp, &shape, &mut out) {
+                    pen_x = end_x;
+                    pen_y = end_y;
+                }
+                chunk_start = pen_x;
+                i = j;
+                continue;
+            }
+            if c.x.is_some() || c.y.is_some() {
+                flush(&mut chunk, pen_x - chunk_start, &mut out);
+                pen_x = c.x.unwrap_or(pen_x);
+                pen_y = c.y.unwrap_or(pen_y);
+                chunk_start = pen_x;
+            }
+            pen_x += c.dx;
+            pen_y += c.dy;
+            let st = &run.style;
+            let spaced = st.letter_spacing != 0.0 || st.word_spacing != 0.0;
+            let mut j = i + 1;
+            if c.rotate == 0.0 && !spaced {
+                while j < chars.len() && chars[j].run == c.run && chars[j].is_plain() {
+                    j += 1;
+                }
+            }
+            let text: String = chars[i..j].iter().map(|c| c.ch).collect();
+            if let Some((path, adv)) = shape(&text, st) {
+                let mut t = Transform::translate(pen_x, pen_y);
+                if c.rotate != 0.0 {
+                    t = t * Transform::rotate(c.rotate);
+                }
+                chunk.push((path.transform(&t), c.run));
+                let spaces = text.chars().filter(|ch| *ch == ' ').count() as f32;
+                pen_x += adv + st.letter_spacing * (j - i) as f32 + st.word_spacing * spaces;
+            }
+            i = j;
+        }
+        flush(&mut chunk, pen_x - chunk_start, &mut out);
         out
     }
 
-    fn collect_runs(&self, id: NodeId, style: &Style, vp: Viewport, runs: &mut Vec<TextRun>, depth: usize) {
-        if depth > 32 {
+    /// Places a run of characters along a `<textPath>`. Returns the final
+    /// pen position, or `None` if the path is missing.
+    fn place_on_path(
+        &self,
+        text_path: NodeId,
+        chars: &[TextChar],
+        run: &TextRun,
+        vp: Viewport,
+        shape: &ShapeFn<'_>,
+        out: &mut Vec<(Path, Style)>,
+    ) -> Option<(f32, f32)> {
+        let doc = self.doc;
+        let geometry = match doc.attr(text_path, "path") {
+            Some(d) => Path::from_svg(d),
+            None => {
+                let target = doc.href(text_path).and_then(|h| doc.resolve_fragment(h))?;
+                let p = self.shape_path(target, vp, run.style.font_size)?;
+                p.transform(&self.transform_attr(target))
+            }
+        };
+        let measure = PathMeasure::new(&geometry, 0.1);
+        let total = measure.length();
+        if total.is_nan() || total <= 0.0 {
+            return None;
+        }
+        let st = &run.style;
+        let start = doc
+            .attr(text_path, "startOffset")
+            .and_then(Length::parse)
+            .map_or(0.0, |l| l.resolve(st.font_size, total));
+        // Shape every character first (needed for text-anchor).
+        let glyphs: Vec<(Option<(Path, f32)>, &TextChar)> =
+            chars.iter().map(|c| (shape(&c.ch.to_string(), st), c)).collect();
+        let width: f32 = glyphs
+            .iter()
+            .map(|(g, c)| {
+                g.as_ref().map_or(0.0, |g| g.1) + st.letter_spacing + if c.ch == ' ' { st.word_spacing } else { 0.0 }
+            })
+            .sum();
+        let mut along = start
+            + match st.anchor {
+                Anchor::Start => 0.0,
+                Anchor::Middle => -width / 2.0,
+                Anchor::End => -width,
+            };
+        let mut offset_y = 0.0f32;
+        let mut last = None;
+        for (g, c) in glyphs {
+            along += c.dx;
+            offset_y += c.dy;
+            let Some((path, adv)) = g else { continue };
+            let mid = along + adv / 2.0;
+            if mid >= 0.0
+                && mid <= total
+                && let Some((p, angle)) = measure.point_at(mid)
+            {
+                let t = Transform::translate(p.x, p.y)
+                    * Transform::rotate(angle + c.rotate)
+                    * Transform::translate(-adv / 2.0, offset_y);
+                out.push((path.transform(&t), st.clone()));
+                last = Some(t.apply(Point::new(adv, 0.0)));
+            }
+            along += adv + st.letter_spacing + if c.ch == ' ' { st.word_spacing } else { 0.0 };
+        }
+        last.map(|p| (p.x, p.y))
+    }
+
+    /// Walks text content, collapsing whitespace and assigning per-character
+    /// positioning from `x`/`y`/`dx`/`dy`/`rotate` lists.
+    #[expect(clippy::too_many_arguments, reason = "recursive walk state")]
+    fn collect_text(
+        &self,
+        id: NodeId,
+        style: &Style,
+        vp: Viewport,
+        path: Option<NodeId>,
+        preserve: bool,
+        acc: &mut TextCollect,
+        depth: usize,
+    ) {
+        if depth > 32 || acc.chars.len() >= MAX_TEXT_CHARS {
             return;
         }
         let doc = self.doc;
-        let mut first_in_element = depth > 0;
+        let list = |name: &str, reference: f32| -> Vec<f32> {
+            doc.attr(id, name).map_or(Vec::new(), |v| {
+                v.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|t| !t.is_empty())
+                    .take(MAX_TEXT_CHARS)
+                    .map_while(|t| Length::parse(t).map(|l| l.resolve(style.font_size, reference)))
+                    .filter(|v| v.is_finite())
+                    .collect()
+            })
+        };
+        let ctx = PositionLists {
+            start: acc.chars.len(),
+            x: list("x", vp.w),
+            y: list("y", vp.h),
+            dx: list("dx", vp.w),
+            dy: list("dy", vp.h),
+            rotate: doc.attr(id, "rotate").map_or(Vec::new(), |v| {
+                v.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|t| !t.is_empty())
+                    .take(MAX_TEXT_CHARS)
+                    .map_while(parse_single_number)
+                    .filter(|v| v.is_finite())
+                    .collect()
+            }),
+        };
+        let pushed =
+            !(ctx.x.is_empty() && ctx.y.is_empty() && ctx.dx.is_empty() && ctx.dy.is_empty() && ctx.rotate.is_empty());
+        if pushed {
+            acc.lists.push(ctx);
+        }
         for &c in doc.children(id) {
             if let Some(text) = doc.text(c) {
-                runs.push(TextRun {
-                    text: text.to_string(),
+                let run = acc.runs.len();
+                acc.runs.push(TextRun {
                     style: style.clone(),
-                    pos_owner: if first_in_element { Some(id) } else { None },
+                    path,
                 });
-                first_in_element = false;
-            } else if doc.name(c) == "tspan" {
-                if doc.prop(c, "display") == Some("none") {
+                for ch in text.chars() {
+                    if acc.chars.len() >= MAX_TEXT_CHARS {
+                        break;
+                    }
+                    let ch = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
+                    if ch == ' ' && !preserve {
+                        if acc.prev_space {
+                            continue;
+                        }
+                        acc.prev_space = true;
+                    } else {
+                        acc.prev_space = false;
+                    }
+                    let i = acc.chars.len();
+                    let pick = |f: fn(&PositionLists) -> &Vec<f32>| {
+                        acc.lists.iter().rev().find_map(|l| f(l).get(i - l.start).copied())
+                    };
+                    let rotate = acc
+                        .lists
+                        .iter()
+                        .rev()
+                        .find_map(|l| {
+                            l.rotate
+                                .get((i - l.start).min(l.rotate.len().saturating_sub(1)))
+                                .copied()
+                        })
+                        .unwrap_or(0.0);
+                    acc.chars.push(TextChar {
+                        ch,
+                        run,
+                        x: pick(|l| &l.x),
+                        y: pick(|l| &l.y),
+                        dx: pick(|l| &l.dx).unwrap_or(0.0),
+                        dy: pick(|l| &l.dy).unwrap_or(0.0),
+                        rotate,
+                    });
+                }
+            } else if matches!(doc.name(c), "tspan" | "textPath") {
+                if doc.prop(c, "display") == Some("none") || !self.conditions_pass(c) {
                     continue;
                 }
                 let st = self.cascade(style, c, vp);
-                self.collect_runs(c, &st, vp, runs, depth + 1);
+                let p = if doc.name(c) == "textPath" { Some(c) } else { path };
+                let keep = preserve || doc.attr(c, "xml:space") == Some("preserve");
+                self.collect_text(c, &st, vp, p, keep, acc, depth + 1);
             }
+        }
+        if pushed {
+            acc.lists.pop();
         }
     }
 
@@ -1265,36 +3111,105 @@ impl Builder<'_, '_> {
     }
 }
 
+/// Shapes a string with a style into (outline, advance).
+type ShapeFn<'a> = dyn Fn(&str, &Style) -> Option<(Path, f32)> + 'a;
+
+/// Maximum characters laid out per `<text>` element.
+const MAX_TEXT_CHARS: usize = 1 << 20;
+
+/// A run of characters sharing a style (one text node).
 struct TextRun {
-    text: String,
     style: Style,
-    /// Element whose `x`/`y` attributes position this run (first run of a tspan).
-    pos_owner: Option<NodeId>,
+    /// The `<textPath>` the run is placed along, if any.
+    path: Option<NodeId>,
 }
 
-/// Applies `xml:space="default"` whitespace handling across runs.
-fn collapse_whitespace(runs: &mut [TextRun]) {
-    let mut prev_space = true; // trims leading whitespace
-    for run in runs.iter_mut() {
-        let mut s = String::with_capacity(run.text.len());
-        for ch in run.text.chars() {
-            let ch = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
-            if ch == ' ' {
-                if !prev_space {
-                    s.push(' ');
+/// One character with its positioning attributes.
+#[derive(Clone, Copy, Debug)]
+struct TextChar {
+    ch: char,
+    run: usize,
+    x: Option<f32>,
+    y: Option<f32>,
+    dx: f32,
+    dy: f32,
+    rotate: f32,
+}
+
+impl TextChar {
+    /// No individual positioning or rotation: may be shaped with neighbours.
+    fn is_plain(&self) -> bool {
+        self.x.is_none() && self.y.is_none() && self.dx == 0.0 && self.dy == 0.0 && self.rotate == 0.0
+    }
+}
+
+/// Positioning lists of one element, indexed from its first character.
+struct PositionLists {
+    start: usize,
+    x: Vec<f32>,
+    y: Vec<f32>,
+    dx: Vec<f32>,
+    dy: Vec<f32>,
+    rotate: Vec<f32>,
+}
+
+#[derive(Default)]
+struct TextCollect {
+    runs: Vec<TextRun>,
+    chars: Vec<TextChar>,
+    lists: Vec<PositionLists>,
+    prev_space: bool,
+}
+
+/// Arc-length parameterisation of a flattened path (for `<textPath>`).
+struct PathMeasure {
+    /// Polyline points with cumulative length; subpath jumps add no length.
+    points: Vec<(Point, f32)>,
+}
+
+impl PathMeasure {
+    fn new(path: &Path, tolerance: f32) -> PathMeasure {
+        let mut points: Vec<(Point, f32)> = Vec::new();
+        let mut total = 0.0f32;
+        for poly in path.flatten(tolerance) {
+            let mut prev: Option<Point> = None;
+            let mut pts = poly.points.clone();
+            if poly.closed
+                && let Some(&first) = pts.first()
+            {
+                pts.push(first);
+            }
+            for p in pts {
+                if let Some(q) = prev {
+                    let d = q.distance(p);
+                    if d.is_finite() {
+                        total += d;
+                    }
                 }
-                prev_space = true;
-            } else {
-                s.push(ch);
-                prev_space = false;
+                points.push((p, total));
+                prev = Some(p);
             }
         }
-        run.text = s;
+        PathMeasure { points }
     }
-    if let Some(last) = runs.iter_mut().rev().find(|r| !r.text.is_empty()) {
-        while last.text.ends_with(' ') {
-            last.text.pop();
-        }
+
+    fn length(&self) -> f32 {
+        self.points.last().map_or(0.0, |p| p.1)
+    }
+
+    /// Point and tangent angle (degrees) at arc length `d`.
+    fn point_at(&self, d: f32) -> Option<(Point, f32)> {
+        let i = self.points.partition_point(|p| p.1 < d).max(1);
+        let (a, la) = *self.points.get(i - 1)?;
+        let (b, lb) = *self.points.get(i).or(self.points.last())?;
+        let seg = lb - la;
+        let k = if seg > 0.0 {
+            ((d - la) / seg).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dir = b - a;
+        Some((a.lerp(b, k), dir.y.atan2(dir.x).to_degrees()))
     }
 }
 

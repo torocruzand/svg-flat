@@ -1,0 +1,1239 @@
+//! SVG filter effects: scene types and the CPU implementation.
+//!
+//! Filters operate on a layer's premultiplied pixels in device space.
+//! Primitive parameters are stored in user units; the rasterizer scales them
+//! by the user→device transform's axis scales.
+//!
+//! Resource bounds: at most [`MAX_PRIMITIVES`] primitives, a filter working
+//! area of at most [`MAX_FILTER_PIXELS`] pixels, intermediate results freed
+//! after their last use, convolution kernels up to [`MAX_KERNEL`]², and
+//! O(n) blur / morphology regardless of radius.
+
+use crate::geometry::{Point, Rect};
+use crate::scene::BlendMode;
+use crate::style::Color;
+use crate::transform::Transform;
+
+/// Maximum primitives per filter chain (longer chains disable the element).
+pub const MAX_PRIMITIVES: usize = 64;
+/// Maximum filter working area in device pixels.
+pub const MAX_FILTER_PIXELS: usize = 4096 * 4096;
+/// Maximum `feConvolveMatrix` order per axis.
+pub const MAX_KERNEL: usize = 15;
+/// Maximum `feTurbulence` octaves.
+const MAX_OCTAVES: u32 = 10;
+
+/// A filter chain applied to a layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter {
+    /// Filter region in user space.
+    pub region: Rect,
+    /// User space → device pixels.
+    pub transform: Transform,
+    /// Primitives in order; the last one's result is the filter output.
+    pub primitives: Vec<FilterPrimitive>,
+}
+
+/// One filter primitive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterPrimitive {
+    /// The operation.
+    pub kind: FilterKind,
+    /// Primitive subregion in user space (output is transparent outside).
+    pub subregion: Rect,
+    /// Operate in linearRGB (`color-interpolation-filters`, the default)
+    /// rather than sRGB.
+    pub linear_rgb: bool,
+}
+
+/// A primitive input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterInput {
+    /// The element's rendering.
+    SourceGraphic,
+    /// The element's alpha channel (black with source alpha).
+    SourceAlpha,
+    /// The result of an earlier primitive (by index).
+    Result(usize),
+}
+
+/// `feComposite` operators.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(missing_docs, reason = "operator names follow the SVG keywords")]
+pub enum CompositeOp {
+    Over,
+    In,
+    Out,
+    Atop,
+    Xor,
+    Arithmetic { k1: f32, k2: f32, k3: f32, k4: f32 },
+}
+
+/// A `feComponentTransfer` function.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransferFn {
+    /// Unchanged.
+    Identity,
+    /// Piecewise linear interpolation of the table.
+    Table(Vec<f32>),
+    /// Step function.
+    Discrete(Vec<f32>),
+    /// `slope * c + intercept`.
+    Linear {
+        /// Slope.
+        slope: f32,
+        /// Intercept.
+        intercept: f32,
+    },
+    /// `amplitude * c^exponent + offset`.
+    Gamma {
+        /// Amplitude.
+        amplitude: f32,
+        /// Exponent.
+        exponent: f32,
+        /// Offset.
+        offset: f32,
+    },
+}
+
+/// `feConvolveMatrix` / `feGaussianBlur` edge handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeMode {
+    /// Extend edge pixels.
+    Duplicate,
+    /// Wrap around.
+    Wrap,
+    /// Transparent black outside.
+    None,
+}
+
+/// Filter operations.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum FilterKind {
+    /// `feGaussianBlur` (standard deviations in user units).
+    GaussianBlur {
+        /// Input.
+        input: FilterInput,
+        /// Standard deviation along x.
+        std_dev_x: f32,
+        /// Standard deviation along y.
+        std_dev_y: f32,
+    },
+    /// `feOffset`.
+    Offset {
+        /// Input.
+        input: FilterInput,
+        /// Horizontal offset.
+        dx: f32,
+        /// Vertical offset.
+        dy: f32,
+    },
+    /// `feFlood` (opacity folded into the color).
+    Flood {
+        /// Color.
+        color: Color,
+    },
+    /// `feColorMatrix` as a 4×5 row-major matrix on unpremultiplied RGBA.
+    ColorMatrix {
+        /// Input.
+        input: FilterInput,
+        /// Matrix.
+        matrix: [f32; 20],
+    },
+    /// `feComponentTransfer` (R, G, B, A).
+    ComponentTransfer {
+        /// Input.
+        input: FilterInput,
+        /// Transfer functions.
+        funcs: [TransferFn; 4],
+    },
+    /// `feComposite`.
+    Composite {
+        /// Source (`in`).
+        input: FilterInput,
+        /// Destination (`in2`).
+        input2: FilterInput,
+        /// Operator.
+        op: CompositeOp,
+    },
+    /// `feMerge` (inputs composited over each other in order).
+    Merge {
+        /// Inputs, bottom first.
+        inputs: Vec<FilterInput>,
+    },
+    /// `feBlend` (`input` blended onto `input2`).
+    Blend {
+        /// Source.
+        input: FilterInput,
+        /// Backdrop.
+        input2: FilterInput,
+        /// Mode.
+        mode: BlendMode,
+    },
+    /// `feMorphology`.
+    Morphology {
+        /// Input.
+        input: FilterInput,
+        /// `true` for dilate, `false` for erode.
+        dilate: bool,
+        /// Radius along x (user units).
+        rx: f32,
+        /// Radius along y (user units).
+        ry: f32,
+    },
+    /// `feTile` (the input's subregion repeated).
+    Tile {
+        /// Input.
+        input: FilterInput,
+        /// The input primitive's subregion (the tile) in user space.
+        tile: Rect,
+    },
+    /// `feDropShadow`.
+    DropShadow {
+        /// Input.
+        input: FilterInput,
+        /// Offset.
+        dx: f32,
+        /// Offset.
+        dy: f32,
+        /// Blur standard deviation (x).
+        std_dev_x: f32,
+        /// Blur standard deviation (y).
+        std_dev_y: f32,
+        /// Shadow color (opacity folded in).
+        color: Color,
+    },
+    /// `feTurbulence`.
+    Turbulence {
+        /// Base frequency (x).
+        base_freq_x: f32,
+        /// Base frequency (y).
+        base_freq_y: f32,
+        /// Octaves (capped at 10).
+        octaves: u32,
+        /// Seed.
+        seed: f32,
+        /// `stitchTiles="stitch"`.
+        stitch: bool,
+        /// `type="fractalNoise"` (else turbulence).
+        fractal_noise: bool,
+    },
+    /// `feConvolveMatrix`.
+    ConvolveMatrix {
+        /// Input.
+        input: FilterInput,
+        /// Kernel columns.
+        order_x: usize,
+        /// Kernel rows.
+        order_y: usize,
+        /// Kernel values, row-major (`order_x * order_y`).
+        kernel: Vec<f32>,
+        /// Divisor.
+        divisor: f32,
+        /// Bias.
+        bias: f32,
+        /// Target column.
+        target_x: usize,
+        /// Target row.
+        target_y: usize,
+        /// Edge mode.
+        edge: EdgeMode,
+        /// Leave alpha untouched.
+        preserve_alpha: bool,
+    },
+    /// `feDisplacementMap`.
+    DisplacementMap {
+        /// Input to displace.
+        input: FilterInput,
+        /// Displacement map.
+        input2: FilterInput,
+        /// Scale (user units).
+        scale: f32,
+        /// Channel for x (0 = R … 3 = A).
+        x_channel: usize,
+        /// Channel for y.
+        y_channel: usize,
+    },
+    /// A primitive svg4rust does not implement (lighting, `feImage`):
+    /// transparent output.
+    Unsupported,
+}
+
+impl FilterKind {
+    fn inputs(&self) -> Vec<FilterInput> {
+        match self {
+            FilterKind::GaussianBlur { input, .. }
+            | FilterKind::Offset { input, .. }
+            | FilterKind::ColorMatrix { input, .. }
+            | FilterKind::ComponentTransfer { input, .. }
+            | FilterKind::Morphology { input, .. }
+            | FilterKind::Tile { input, .. }
+            | FilterKind::DropShadow { input, .. }
+            | FilterKind::ConvolveMatrix { input, .. } => vec![*input],
+            FilterKind::Composite { input, input2, .. }
+            | FilterKind::Blend { input, input2, .. }
+            | FilterKind::DisplacementMap { input, input2, .. } => vec![*input, *input2],
+            FilterKind::Merge { inputs } => inputs.clone(),
+            FilterKind::Flood { .. } | FilterKind::Turbulence { .. } | FilterKind::Unsupported => Vec::new(),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// CPU implementation
+// ----------------------------------------------------------------------------
+
+/// A premultiplied RGBA working buffer over a `w × h` pixel area.
+#[derive(Clone)]
+pub(crate) struct Buf {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<[f32; 4]>,
+    linear: bool,
+}
+
+impl Buf {
+    /// Wraps premultiplied sRGB pixels.
+    pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[f32; 4]>) -> Buf {
+        Buf {
+            w,
+            h,
+            px,
+            linear: false,
+        }
+    }
+
+    fn new(w: usize, h: usize, linear: bool) -> Buf {
+        Buf {
+            w,
+            h,
+            px: vec![[0.0; 4]; w * h],
+            linear,
+        }
+    }
+
+    fn to_space(&self, linear: bool) -> Buf {
+        if self.linear == linear {
+            return self.clone();
+        }
+        let conv = if linear { srgb_to_linear } else { linear_to_srgb };
+        let px = self
+            .px
+            .iter()
+            .map(|p| {
+                if p[3] <= 0.0 {
+                    return [0.0; 4];
+                }
+                let a = p[3];
+                [conv(p[0] / a) * a, conv(p[1] / a) * a, conv(p[2] / a) * a, a]
+            })
+            .collect();
+        Buf {
+            w: self.w,
+            h: self.h,
+            px,
+            linear,
+        }
+    }
+
+    fn mask_to(&mut self, r: &PxRect) {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if !r.contains(x, y) {
+                    self.px[y * self.w + x] = [0.0; 4];
+                }
+            }
+        }
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// A pixel rectangle `[x0, x1) × [y0, y1)` in buffer coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PxRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl PxRect {
+    fn contains(&self, x: usize, y: usize) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+/// Applies `filter` to a buffer whose pixel (0, 0) is at device position
+/// `origin`. Returns `None` if the filter cannot run within limits (the
+/// caller then hides the element).
+pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes: usize) -> Option<Buf> {
+    let (w, h) = (source.w, source.h);
+    if filter.primitives.is_empty() || filter.primitives.len() > MAX_PRIMITIVES || w * h > MAX_FILTER_PIXELS {
+        return None;
+    }
+    let t = filter.transform;
+    let (sx, sy) = ((t.a * t.a + t.b * t.b).sqrt(), (t.c * t.c + t.d * t.d).sqrt());
+    if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+        return None;
+    }
+    let to_px = |r: &Rect| -> PxRect {
+        let d = r.transform(&t);
+        let c = |v: f32, hi: usize| -> usize { (v.clamp(0.0, hi as f32)) as usize };
+        PxRect {
+            x0: c((d.x0 - origin.0).floor(), w),
+            y0: c((d.y0 - origin.1).floor(), h),
+            x1: c((d.x1 - origin.0).ceil(), w),
+            y1: c((d.y1 - origin.1).ceil(), h),
+        }
+    };
+    let region = to_px(&filter.region);
+    let n = filter.primitives.len();
+    // Last use of each result, so buffers can be freed early.
+    let mut last_use = vec![0usize; n];
+    for (i, p) in filter.primitives.iter().enumerate() {
+        for input in p.kind.inputs() {
+            if let FilterInput::Result(j) = input
+                && j < n
+            {
+                last_use[j] = i;
+            }
+        }
+    }
+    let buf_bytes = w * h * 16;
+    let source_alpha = {
+        let mut b = Buf::new(w, h, false);
+        for (o, s) in b.px.iter_mut().zip(&source.px) {
+            o[3] = s[3];
+        }
+        b
+    };
+    let mut live = 2 * buf_bytes;
+    let mut results: Vec<Option<Buf>> = vec![None; n];
+    let inv = t.invert()?;
+    for (i, prim) in filter.primitives.iter().enumerate() {
+        let sub = to_px(&prim.subregion);
+        let sub = PxRect {
+            x0: sub.x0.max(region.x0),
+            y0: sub.y0.max(region.y0),
+            x1: sub.x1.min(region.x1),
+            y1: sub.y1.min(region.y1),
+        };
+        let lin = prim.linear_rgb;
+        let get = |inp: FilterInput, results: &[Option<Buf>]| -> Buf {
+            match inp {
+                FilterInput::SourceGraphic => source.to_space(lin),
+                FilterInput::SourceAlpha => source_alpha.clone(),
+                FilterInput::Result(j) => match results.get(j).and_then(Option::as_ref) {
+                    Some(b) => b.to_space(lin),
+                    None => Buf::new(w, h, lin),
+                },
+            }
+        };
+        live = live.saturating_add(buf_bytes * 2);
+        if live > max_bytes {
+            return None;
+        }
+        let mut out = match &prim.kind {
+            FilterKind::GaussianBlur {
+                input,
+                std_dev_x,
+                std_dev_y,
+            } => {
+                let mut b = get(*input, &results);
+                blur(&mut b, std_dev_x * sx, std_dev_y * sy);
+                b
+            }
+            FilterKind::Offset { input, dx, dy } => offset(&get(*input, &results), dx * sx, dy * sy),
+            FilterKind::Flood { color } => {
+                let mut b = Buf::new(w, h, lin);
+                let c = premul_color(*color, lin);
+                b.px.iter_mut().for_each(|p| *p = c);
+                b
+            }
+            FilterKind::ColorMatrix { input, matrix } => {
+                let mut b = get(*input, &results);
+                for p in &mut b.px {
+                    *p = color_matrix(*p, matrix);
+                }
+                b
+            }
+            FilterKind::ComponentTransfer { input, funcs } => {
+                let mut b = get(*input, &results);
+                for p in &mut b.px {
+                    *p = transfer(*p, funcs);
+                }
+                b
+            }
+            FilterKind::Composite { input, input2, op } => {
+                let (a, b) = (get(*input, &results), get(*input2, &results));
+                let mut o = Buf::new(w, h, lin);
+                for ((o, a), b) in o.px.iter_mut().zip(&a.px).zip(&b.px) {
+                    *o = composite(*a, *b, *op);
+                }
+                o
+            }
+            FilterKind::Merge { inputs } => {
+                let mut o = Buf::new(w, h, lin);
+                for inp in inputs {
+                    let b = get(*inp, &results);
+                    for (o, s) in o.px.iter_mut().zip(&b.px) {
+                        *o = composite(*s, *o, CompositeOp::Over);
+                    }
+                }
+                o
+            }
+            FilterKind::Blend { input, input2, mode } => {
+                let (a, b) = (get(*input, &results), get(*input2, &results));
+                let mut o = Buf::new(w, h, lin);
+                for ((o, s), d) in o.px.iter_mut().zip(&a.px).zip(&b.px) {
+                    let c = crate::raster::blend_premul(*mode, [s[0], s[1], s[2]], s[3], [d[0], d[1], d[2]], d[3]);
+                    *o = [c[0], c[1], c[2], s[3] + d[3] - s[3] * d[3]];
+                }
+                o
+            }
+            FilterKind::Morphology { input, dilate, rx, ry } => {
+                let mut b = get(*input, &results);
+                let (rx, ry) = ((rx * sx).round(), (ry * sy).round());
+                // Negative or zero radii disable the primitive (transparent).
+                if rx < 0.0 || ry < 0.0 || (rx == 0.0 && ry == 0.0) || !rx.is_finite() || !ry.is_finite() {
+                    Buf::new(w, h, lin)
+                } else {
+                    // Windows wider than the buffer behave the same: clamp.
+                    let cap = (w + h) as f32;
+                    morphology(&mut b, rx.min(cap) as usize, ry.min(cap) as usize, *dilate);
+                    b
+                }
+            }
+            FilterKind::Tile { input, tile } => tile_buf(&get(*input, &results), &to_px(tile)),
+            FilterKind::DropShadow {
+                input,
+                dx,
+                dy,
+                std_dev_x,
+                std_dev_y,
+                color,
+            } => {
+                let src = get(*input, &results);
+                let c = premul_color(*color, lin);
+                let mut shadow = Buf::new(w, h, lin);
+                for (o, s) in shadow.px.iter_mut().zip(&src.px) {
+                    *o = c.map(|v| v * s[3]);
+                }
+                blur(&mut shadow, std_dev_x * sx, std_dev_y * sy);
+                let mut shadow = offset(&shadow, dx * sx, dy * sy);
+                for (o, s) in shadow.px.iter_mut().zip(&src.px) {
+                    *o = composite(*s, *o, CompositeOp::Over);
+                }
+                shadow
+            }
+            FilterKind::Turbulence {
+                base_freq_x,
+                base_freq_y,
+                octaves,
+                seed,
+                stitch,
+                fractal_noise,
+            } => turbulence(
+                w,
+                h,
+                origin,
+                &inv,
+                &sub,
+                TurbulenceParams {
+                    freq: (*base_freq_x, *base_freq_y),
+                    octaves: (*octaves).min(MAX_OCTAVES),
+                    seed: *seed,
+                    stitch: *stitch,
+                    fractal: *fractal_noise,
+                    tile: prim.subregion,
+                },
+                lin,
+            ),
+            FilterKind::ConvolveMatrix {
+                input,
+                order_x,
+                order_y,
+                kernel,
+                divisor,
+                bias,
+                target_x,
+                target_y,
+                edge,
+                preserve_alpha,
+            } => {
+                let src = get(*input, &results);
+                if *order_x == 0
+                    || *order_y == 0
+                    || *order_x > MAX_KERNEL
+                    || *order_y > MAX_KERNEL
+                    || kernel.len() != order_x * order_y
+                    || target_x >= order_x
+                    || target_y >= order_y
+                {
+                    Buf::new(w, h, lin)
+                } else {
+                    convolve(
+                        &src,
+                        *order_x,
+                        *order_y,
+                        kernel,
+                        *divisor,
+                        *bias,
+                        (*target_x, *target_y),
+                        *edge,
+                        *preserve_alpha,
+                    )
+                }
+            }
+            FilterKind::DisplacementMap {
+                input,
+                input2,
+                scale,
+                x_channel,
+                y_channel,
+            } => {
+                let (src, map) = (get(*input, &results), get(*input2, &results).to_space(false));
+                displace(&src, &map, scale * sx, scale * sy, *x_channel, *y_channel)
+            }
+            FilterKind::Unsupported => Buf::new(w, h, lin),
+        };
+        out.linear = lin;
+        out.mask_to(&sub);
+        live = live.saturating_sub(buf_bytes);
+        results[i] = Some(out);
+        // Free results no later primitive reads.
+        for j in 0..i {
+            if last_use[j] <= i && results[j].is_some() {
+                results[j] = None;
+                live = live.saturating_sub(buf_bytes);
+            }
+        }
+    }
+    let mut out = results.pop().flatten()?.to_space(false);
+    out.mask_to(&region);
+    Some(out)
+}
+
+fn premul_color(c: Color, linear: bool) -> [f32; 4] {
+    let a = c.a as f32 / 255.0;
+    let f = |v: u8| {
+        let v = v as f32 / 255.0;
+        (if linear { srgb_to_linear(v) } else { v }) * a
+    };
+    [f(c.r), f(c.g), f(c.b), a]
+}
+
+fn unpremul(p: [f32; 4]) -> [f32; 4] {
+    if p[3] <= 0.0 {
+        [0.0; 4]
+    } else {
+        [p[0] / p[3], p[1] / p[3], p[2] / p[3], p[3]]
+    }
+}
+
+fn repremul(c: [f32; 4]) -> [f32; 4] {
+    let a = c[3].clamp(0.0, 1.0);
+    [
+        c[0].clamp(0.0, 1.0) * a,
+        c[1].clamp(0.0, 1.0) * a,
+        c[2].clamp(0.0, 1.0) * a,
+        a,
+    ]
+}
+
+fn color_matrix(p: [f32; 4], m: &[f32; 20]) -> [f32; 4] {
+    let c = unpremul(p);
+    let row =
+        |r: usize| m[r * 5] * c[0] + m[r * 5 + 1] * c[1] + m[r * 5 + 2] * c[2] + m[r * 5 + 3] * c[3] + m[r * 5 + 4];
+    repremul([row(0), row(1), row(2), row(3)])
+}
+
+fn transfer_one(c: f32, f: &TransferFn) -> f32 {
+    match f {
+        TransferFn::Identity => c,
+        TransferFn::Table(v) if v.len() >= 2 => {
+            let n = (v.len() - 1) as f32;
+            let k = ((c * n).floor() as usize).min(v.len() - 2);
+            v[k] + (c * n - k as f32) * (v[k + 1] - v[k])
+        }
+        TransferFn::Table(v) => v.first().copied().unwrap_or(c),
+        TransferFn::Discrete(v) if !v.is_empty() => {
+            let k = ((c * v.len() as f32).floor() as usize).min(v.len() - 1);
+            v[k]
+        }
+        TransferFn::Discrete(_) => c,
+        TransferFn::Linear { slope, intercept } => slope * c + intercept,
+        TransferFn::Gamma {
+            amplitude,
+            exponent,
+            offset,
+        } => amplitude * c.powf(*exponent) + offset,
+    }
+}
+
+fn transfer(p: [f32; 4], funcs: &[TransferFn; 4]) -> [f32; 4] {
+    let c = unpremul(p);
+    repremul([0, 1, 2, 3].map(|k| transfer_one(c[k].clamp(0.0, 1.0), &funcs[k])))
+}
+
+fn composite(a: [f32; 4], b: [f32; 4], op: CompositeOp) -> [f32; 4] {
+    let (aa, ba) = (a[3], b[3]);
+    match op {
+        CompositeOp::Over => [0, 1, 2, 3].map(|k| a[k] + b[k] * (1.0 - aa)),
+        CompositeOp::In => a.map(|v| v * ba),
+        CompositeOp::Out => a.map(|v| v * (1.0 - ba)),
+        CompositeOp::Atop => [0, 1, 2, 3].map(|k| a[k] * ba + b[k] * (1.0 - aa)),
+        CompositeOp::Xor => [0, 1, 2, 3].map(|k| a[k] * (1.0 - ba) + b[k] * (1.0 - aa)),
+        CompositeOp::Arithmetic { k1, k2, k3, k4 } => {
+            let r = [0, 1, 2, 3].map(|k| (k1 * a[k] * b[k] + k2 * a[k] + k3 * b[k] + k4).clamp(0.0, 1.0));
+            [r[0].min(r[3]), r[1].min(r[3]), r[2].min(r[3]), r[3]]
+        }
+    }
+}
+
+/// Box blur of one line with window `[i - left, i + right]`, transparent
+/// outside (running sum: O(n) for any size).
+fn box_line(src: &[[f32; 4]], dst: &mut [[f32; 4]], left: usize, right: usize) {
+    let n = src.len();
+    let size = (left + right + 1) as f32;
+    let mut sum = [0f32; 4];
+    for p in src.iter().take(right.min(n)) {
+        for k in 0..4 {
+            sum[k] += p[k];
+        }
+    }
+    for i in 0..n {
+        if let Some(p) = src.get(i + right) {
+            for k in 0..4 {
+                sum[k] += p[k];
+            }
+        }
+        dst[i] = sum.map(|v| (v / size).max(0.0));
+        if i >= left {
+            let p = src[i - left];
+            for k in 0..4 {
+                sum[k] -= p[k];
+            }
+        }
+    }
+}
+
+/// Gaussian blur: exact kernel for small deviations, three box blurs
+/// (as the specification allows) otherwise.
+fn blur(b: &mut Buf, sdx: f32, sdy: f32) {
+    let (w, h) = (b.w, b.h);
+    let pass = |b: &mut Buf, sd: f32, horizontal: bool| {
+        if sd.is_nan() || sd <= 0.0 || !sd.is_finite() {
+            return;
+        }
+        let (len, count) = if horizontal { (w, h) } else { (h, w) };
+        let mut line = vec![[0f32; 4]; len];
+        let mut tmp = vec![[0f32; 4]; len];
+        let read = |b: &Buf, line: &mut Vec<[f32; 4]>, i: usize| {
+            for (j, l) in line.iter_mut().enumerate() {
+                *l = if horizontal { b.px[i * w + j] } else { b.px[j * w + i] };
+            }
+        };
+        if sd < 2.0 {
+            let r = (sd * 3.0).ceil() as usize;
+            let weights: Vec<f32> = (0..=2 * r)
+                .map(|k| {
+                    let d = k as f32 - r as f32;
+                    (-d * d / (2.0 * sd * sd)).exp()
+                })
+                .collect();
+            let total: f32 = weights.iter().sum();
+            for i in 0..count {
+                read(b, &mut line, i);
+                for (j, out) in tmp.iter_mut().enumerate() {
+                    let mut acc = [0f32; 4];
+                    for (k, wgt) in weights.iter().enumerate() {
+                        let idx = j as isize + k as isize - r as isize;
+                        if idx >= 0 && (idx as usize) < len {
+                            let p = line[idx as usize];
+                            for c in 0..4 {
+                                acc[c] += p[c] * wgt;
+                            }
+                        }
+                    }
+                    *out = acc.map(|v| v / total);
+                }
+                for (j, v) in tmp.iter().enumerate() {
+                    if horizontal {
+                        b.px[i * w + j] = *v;
+                    } else {
+                        b.px[j * w + i] = *v;
+                    }
+                }
+            }
+            return;
+        }
+        let d = ((sd * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0) + 0.5)
+            .floor()
+            .min(len as f32 * 2.0) as usize;
+        let d = d.max(1);
+        let (l1, r1, l3, r3) = if d % 2 == 1 {
+            (d / 2, d / 2, d / 2, d / 2)
+        } else {
+            (d / 2, d / 2 - 1, d / 2 - 1, d / 2)
+        };
+        for i in 0..count {
+            read(b, &mut line, i);
+            box_line(&line, &mut tmp, l1, r1);
+            box_line(&tmp, &mut line, r1, l1);
+            if d % 2 == 1 {
+                box_line(&line, &mut tmp, l3, r3);
+            } else {
+                box_line(&line, &mut tmp, d / 2, d / 2);
+            }
+            for (j, v) in tmp.iter().enumerate() {
+                if horizontal {
+                    b.px[i * w + j] = *v;
+                } else {
+                    b.px[j * w + i] = *v;
+                }
+            }
+        }
+    };
+    pass(b, sdx, true);
+    pass(b, sdy, false);
+}
+
+fn offset(b: &Buf, dx: f32, dy: f32) -> Buf {
+    let mut o = Buf::new(b.w, b.h, b.linear);
+    if !(dx.is_finite() && dy.is_finite()) {
+        return o;
+    }
+    // Offsets beyond the buffer just produce transparency; clamping keeps
+    // the index arithmetic far from overflow.
+    let lim = (b.w + b.h) as f32 + 1.0;
+    let (dx, dy) = (dx.round().clamp(-lim, lim) as i64, dy.round().clamp(-lim, lim) as i64);
+    for y in 0..b.h {
+        let sy = y as i64 - dy;
+        if sy < 0 || sy >= b.h as i64 {
+            continue;
+        }
+        for x in 0..b.w {
+            let sx = x as i64 - dx;
+            if sx >= 0 && sx < b.w as i64 {
+                o.px[y * b.w + x] = b.px[sy as usize * b.w + sx as usize];
+            }
+        }
+    }
+    o
+}
+
+/// Sliding-window min/max over one line (monotone deque: O(n) for any radius).
+fn morph_line(src: &[[f32; 4]], dst: &mut [[f32; 4]], r: usize, dilate: bool) {
+    let n = src.len();
+    for k in 0..4 {
+        let better = |a: f32, b: f32| if dilate { a >= b } else { a <= b };
+        let mut dq: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut next = 0usize;
+        for (i, out) in dst.iter_mut().enumerate().take(n) {
+            let hi = (i + r).min(n - 1);
+            while next <= hi {
+                while dq.back().is_some_and(|&j| better(src[next][k], src[j][k])) {
+                    dq.pop_back();
+                }
+                dq.push_back(next);
+                next += 1;
+            }
+            while dq.front().is_some_and(|&j| j + r < i) {
+                dq.pop_front();
+            }
+            // Outside the buffer counts as transparent black.
+            let edge = i < r || i + r >= n;
+            let v = dq.front().map_or(0.0, |&j| src[j][k]);
+            out[k] = if edge && !dilate { 0.0 } else { v };
+        }
+    }
+}
+
+fn morphology(b: &mut Buf, rx: usize, ry: usize, dilate: bool) {
+    let (w, h) = (b.w, b.h);
+    let mut line = vec![[0f32; 4]; w.max(h)];
+    let mut out = vec![[0f32; 4]; w.max(h)];
+    for y in 0..h {
+        line[..w].copy_from_slice(&b.px[y * w..(y + 1) * w]);
+        morph_line(&line[..w], &mut out[..w], rx, dilate);
+        b.px[y * w..(y + 1) * w].copy_from_slice(&out[..w]);
+    }
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = b.px[y * w + x];
+        }
+        morph_line(&line[..h], &mut out[..h], ry, dilate);
+        for y in 0..h {
+            b.px[y * w + x] = out[y];
+        }
+    }
+}
+
+fn tile_buf(b: &Buf, tile: &PxRect) -> Buf {
+    let mut o = Buf::new(b.w, b.h, b.linear);
+    let (tw, th) = (tile.x1.saturating_sub(tile.x0), tile.y1.saturating_sub(tile.y0));
+    if tw == 0 || th == 0 {
+        return o;
+    }
+    for y in 0..b.h {
+        let sy = tile.y0 + (y + th - tile.y0 % th) % th;
+        for x in 0..b.w {
+            let sx = tile.x0 + (x + tw - tile.x0 % tw) % tw;
+            if sx < b.w && sy < b.h {
+                o.px[y * b.w + x] = b.px[sy * b.w + sx];
+            }
+        }
+    }
+    o
+}
+
+#[expect(clippy::too_many_arguments, reason = "mirrors the primitive's attributes")]
+fn convolve(
+    b: &Buf,
+    ox: usize,
+    oy: usize,
+    kernel: &[f32],
+    divisor: f32,
+    bias: f32,
+    target: (usize, usize),
+    edge: EdgeMode,
+    preserve_alpha: bool,
+) -> Buf {
+    let mut o = Buf::new(b.w, b.h, b.linear);
+    let sum: f32 = kernel.iter().sum();
+    let div = if divisor != 0.0 && divisor.is_finite() {
+        divisor
+    } else if sum != 0.0 {
+        sum
+    } else {
+        1.0
+    };
+    let fetch = |x: i64, y: i64| -> [f32; 4] {
+        let (w, h) = (b.w as i64, b.h as i64);
+        let (x, y) = match edge {
+            EdgeMode::Duplicate => (x.clamp(0, w - 1), y.clamp(0, h - 1)),
+            EdgeMode::Wrap => (x.rem_euclid(w), y.rem_euclid(h)),
+            EdgeMode::None => {
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    return [0.0; 4];
+                }
+                (x, y)
+            }
+        };
+        let p = b.px[y as usize * b.w + x as usize];
+        if preserve_alpha { unpremul(p) } else { p }
+    };
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let mut acc = [0f32; 4];
+            for j in 0..oy {
+                for i in 0..ox {
+                    // The kernel is applied rotated by 180° (per spec).
+                    let kv = kernel[(oy - 1 - j) * ox + (ox - 1 - i)];
+                    let p = fetch(
+                        x as i64 - target.0 as i64 + i as i64,
+                        y as i64 - target.1 as i64 + j as i64,
+                    );
+                    for k in 0..4 {
+                        acc[k] += p[k] * kv;
+                    }
+                }
+            }
+            let src = b.px[y * b.w + x];
+            o.px[y * b.w + x] = if preserve_alpha {
+                let a = src[3];
+                let c = [0, 1, 2].map(|k| (acc[k] / div + bias).clamp(0.0, 1.0) * a);
+                [c[0], c[1], c[2], a]
+            } else {
+                let a = (acc[3] / div + bias).clamp(0.0, 1.0);
+                let c = [0, 1, 2].map(|k| (acc[k] / div + bias * a).clamp(0.0, a));
+                [c[0], c[1], c[2], a]
+            };
+        }
+    }
+    o
+}
+
+fn displace(src: &Buf, map: &Buf, sx: f32, sy: f32, xc: usize, yc: usize) -> Buf {
+    let mut o = Buf::new(src.w, src.h, src.linear);
+    if !(sx.is_finite() && sy.is_finite()) {
+        return o;
+    }
+    for y in 0..src.h {
+        for x in 0..src.w {
+            let m = unpremul(map.px[y * src.w + x]);
+            let dx = sx * (m[xc.min(3)] - 0.5);
+            let dy = sy * (m[yc.min(3)] - 0.5);
+            let (fx, fy) = ((x as f32 + dx).round(), (y as f32 + dy).round());
+            if fx >= 0.0 && fy >= 0.0 && (fx as usize) < src.w && (fy as usize) < src.h {
+                o.px[y * src.w + x] = src.px[fy as usize * src.w + fx as usize];
+            }
+        }
+    }
+    o
+}
+
+#[derive(Clone, Copy)]
+struct TurbulenceParams {
+    freq: (f32, f32),
+    octaves: u32,
+    seed: f32,
+    stitch: bool,
+    fractal: bool,
+    tile: Rect,
+}
+
+/// Perlin turbulence following the reference code in the SVG specification.
+struct Noise {
+    lattice: [usize; 514],
+    gradient: Vec<[[f64; 2]; 514]>,
+}
+
+const BSIZE: usize = 0x100;
+const BM: usize = 0xff;
+const PERLIN_N: f64 = 4096.0;
+
+impl Noise {
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "mirrors the reference code in the SVG specification"
+    )]
+    fn new(seed: f32) -> Noise {
+        // Park–Miller "minimal standard" generator, as in the spec.
+        let mut s = seed.round() as i64;
+        if s <= 0 {
+            s = -(s % 2_147_483_646) + 1;
+        }
+        if s > 2_147_483_646 {
+            s = 2_147_483_646;
+        }
+        let mut random = || {
+            s = 16807 * (s % 127_773) - 2836 * (s / 127_773);
+            if s <= 0 {
+                s += 2_147_483_647;
+            }
+            s
+        };
+        let mut lattice = [0usize; 514];
+        let mut gradient = vec![[[0f64; 2]; 514]; 4];
+        for k in 0..4 {
+            for i in 0..BSIZE {
+                lattice[i] = i;
+                for j in 0..2 {
+                    gradient[k][i][j] = ((random() % (2 * BSIZE as i64)) - BSIZE as i64) as f64 / BSIZE as f64;
+                }
+                let g = gradient[k][i];
+                let len = (g[0] * g[0] + g[1] * g[1]).sqrt();
+                if len > 0.0 {
+                    gradient[k][i] = [g[0] / len, g[1] / len];
+                }
+            }
+        }
+        for i in (1..BSIZE).rev() {
+            let j = (random() as usize) % BSIZE;
+            lattice.swap(i, j);
+        }
+        for i in 0..BSIZE + 2 {
+            lattice[BSIZE + i] = lattice[i];
+            for k in 0..4 {
+                gradient[k][BSIZE + i] = gradient[k][i];
+            }
+        }
+        Noise { lattice, gradient }
+    }
+
+    fn noise2(&self, channel: usize, vx: f64, vy: f64, stitch: Option<(usize, usize, usize, usize)>) -> f64 {
+        let s_curve = |t: f64| t * t * (3.0 - 2.0 * t);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        // Lattice cell and fractional position. `floor` + `rem_euclid` keep
+        // this exact for normal inputs and overflow-free for huge ones.
+        let cell = |v: f64| -> (usize, f64) {
+            let t = v + PERLIN_N;
+            if !t.is_finite() {
+                return (0, 0.0);
+            }
+            let f = t.floor();
+            (f.rem_euclid(BSIZE as f64) as usize & BM, t - f)
+        };
+        let (bx, rx0) = cell(vx);
+        let (by, ry0) = cell(vy);
+        let (mut bx0, mut bx1) = (bx, (bx + 1) & BM);
+        let (mut by0, mut by1) = (by, (by + 1) & BM);
+        let rx1 = rx0 - 1.0;
+        let ry1 = ry0 - 1.0;
+        if let Some((w, h, wrap_x, wrap_y)) = stitch {
+            // The reference code uses C ints that may go negative before
+            // the final `& BM`; wrapping arithmetic reproduces that exactly.
+            if bx0 >= wrap_x {
+                bx0 = bx0.wrapping_sub(w);
+            }
+            if bx1 >= wrap_x {
+                bx1 = bx1.wrapping_sub(w);
+            }
+            if by0 >= wrap_y {
+                by0 = by0.wrapping_sub(h);
+            }
+            if by1 >= wrap_y {
+                by1 = by1.wrapping_sub(h);
+            }
+        }
+        let (bx0, bx1, by0, by1) = (bx0 & BM, bx1 & BM, by0 & BM, by1 & BM);
+        let i = self.lattice[bx0];
+        let j = self.lattice[bx1];
+        let b00 = self.lattice[i + by0];
+        let b10 = self.lattice[j + by0];
+        let b01 = self.lattice[i + by1];
+        let b11 = self.lattice[j + by1];
+        let sx = s_curve(rx0);
+        let sy = s_curve(ry0);
+        let g = &self.gradient[channel];
+        let dot = |q: [f64; 2], x: f64, y: f64| x * q[0] + y * q[1];
+        let a = lerp(sx, dot(g[b00], rx0, ry0), dot(g[b10], rx1, ry0));
+        let b = lerp(sx, dot(g[b01], rx0, ry1), dot(g[b11], rx1, ry1));
+        lerp(sy, a, b)
+    }
+}
+
+fn turbulence(
+    w: usize,
+    h: usize,
+    origin: (f32, f32),
+    inv: &Transform,
+    sub: &PxRect,
+    p: TurbulenceParams,
+    linear: bool,
+) -> Buf {
+    let mut o = Buf::new(w, h, linear);
+    if !(p.freq.0 >= 0.0 && p.freq.1 >= 0.0 && p.freq.0.is_finite() && p.freq.1.is_finite()) {
+        return o;
+    }
+    let noise = Noise::new(p.seed);
+    let (mut fx, mut fy) = (p.freq.0 as f64, p.freq.1 as f64);
+    let tile = p.tile;
+    let mut stitch = None;
+    if p.stitch && tile.width() > 0.0 && tile.height() > 0.0 {
+        let (tw, th) = (tile.width() as f64, tile.height() as f64);
+        if fx != 0.0 {
+            let lo = (tw * fx).floor() / tw;
+            let hi = (tw * fx).ceil() / tw;
+            fx = if lo > 0.0 && fx / lo < hi / fx { lo } else { hi };
+        }
+        if fy != 0.0 {
+            let lo = (th * fy).floor() / th;
+            let hi = (th * fy).ceil() / th;
+            fy = if lo > 0.0 && fy / lo < hi / fy { lo } else { hi };
+        }
+        let sw = (tw * fx + 0.5) as usize;
+        let sh = (th * fy + 0.5) as usize;
+        let wrap_x = ((tile.x0 as f64 * fx + PERLIN_N) as usize).saturating_add(sw);
+        let wrap_y = ((tile.y0 as f64 * fy + PERLIN_N) as usize).saturating_add(sh);
+        stitch = Some((sw, sh, wrap_x, wrap_y));
+    }
+    for y in sub.y0..sub.y1 {
+        for x in sub.x0..sub.x1 {
+            let pt = inv.apply(Point::new(x as f32 + 0.5 + origin.0, y as f32 + 0.5 + origin.1));
+            let mut c = [0f64; 4];
+            for (ch, cv) in c.iter_mut().enumerate() {
+                let (mut vx, mut vy) = (pt.x as f64 * fx, pt.y as f64 * fy);
+                let mut sum = 0.0;
+                let mut ratio = 1.0;
+                let mut st = stitch;
+                for _ in 0..p.octaves {
+                    let n = noise.noise2(ch, vx, vy, st);
+                    sum += if p.fractal { n / ratio } else { n.abs() / ratio };
+                    vx *= 2.0;
+                    vy *= 2.0;
+                    ratio *= 2.0;
+                    if let Some((sw, sh, wx, wy)) = st.as_mut() {
+                        *sw = sw.saturating_mul(2);
+                        *sh = sh.saturating_mul(2);
+                        *wx = wx.saturating_mul(2).saturating_sub(PERLIN_N as usize);
+                        *wy = wy.saturating_mul(2).saturating_sub(PERLIN_N as usize);
+                    }
+                }
+                *cv = if p.fractal { (sum + 1.0) / 2.0 } else { sum };
+            }
+            let a = c[3].clamp(0.0, 1.0) as f32;
+            o.px[y * w + x] = [
+                c[0].clamp(0.0, 1.0) as f32 * a,
+                c[1].clamp(0.0, 1.0) as f32 * a,
+                c[2].clamp(0.0, 1.0) as f32 * a,
+                a,
+            ];
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(w: usize, h: usize, c: [f32; 4]) -> Buf {
+        let mut b = Buf::new(w, h, false);
+        b.px.iter_mut().for_each(|p| *p = c);
+        b
+    }
+
+    #[test]
+    fn blur_preserves_mass() {
+        let mut b = Buf::new(64, 1, false);
+        b.px[32] = [1.0; 4];
+        blur(&mut b, 1.0, 0.0);
+        let total: f32 = b.px.iter().map(|p| p[3]).sum();
+        assert!((total - 1.0).abs() < 1e-3);
+        let mut b = Buf::new(200, 1, false);
+        b.px[100] = [1.0; 4];
+        blur(&mut b, 10.0, 0.0);
+        let total: f32 = b.px.iter().map(|p| p[3]).sum();
+        assert!((total - 1.0).abs() < 1e-3, "{total}");
+        assert!(b.px[100][3] < 0.05 && b.px[100][3] > 0.0);
+    }
+
+    #[test]
+    fn morphology_erode_dilate() {
+        let mut b = Buf::new(9, 1, false);
+        b.px[4] = [1.0; 4];
+        let mut d = b.clone();
+        morphology(&mut d, 2, 0, true);
+        assert_eq!(d.px.iter().filter(|p| p[3] > 0.5).count(), 5);
+        let mut e = solid(9, 1, [1.0; 4]);
+        morphology(&mut e, 2, 0, false);
+        assert_eq!(e.px.iter().filter(|p| p[3] > 0.5).count(), 5);
+    }
+
+    #[test]
+    fn composite_ops() {
+        let a = [0.5, 0.0, 0.0, 0.5];
+        let b = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(composite(a, b, CompositeOp::In), a);
+        assert_eq!(composite(a, b, CompositeOp::Out), [0.0; 4]);
+        assert_eq!(composite(a, b, CompositeOp::Over), [0.5, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn color_space_roundtrip() {
+        for v in [0.0, 0.01, 0.2, 0.5, 0.9, 1.0] {
+            assert!((linear_to_srgb(srgb_to_linear(v)) - v).abs() < 1e-4);
+        }
+    }
+}

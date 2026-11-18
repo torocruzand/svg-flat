@@ -246,3 +246,268 @@ fn fill_edge_budget_skips_monster_paths() {
     let pm = doc.render_rgba_with_options(32, 32, Color::BLACK, &opts).unwrap();
     assert!(pm.data().iter().all(|&b| b == 0), "over-budget fill must be skipped");
 }
+
+#[test]
+fn cyclic_masks_are_rejected() {
+    let svg = r##"<svg><mask id="m"><rect width="1" height="1" mask="url(#m)"/></mask><rect mask="url(#m)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+    let svg = r##"<svg><mask id="a"><g mask="url(#b)"/></mask><mask id="b"><g mask="url(#a)"/></mask></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+}
+
+#[test]
+fn deep_mask_chains_and_mask_floods_are_bounded() {
+    // A chain of masks, each masked by the next (nesting is capped).
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10">"#);
+    for i in 0..60 {
+        let _ = write!(
+            s,
+            r##"<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="10" fill="white" mask="url(#m{})"/></mask>"##,
+            i + 1
+        );
+    }
+    s.push_str(r##"<rect width="10" height="10" mask="url(#m0)"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // Thousands of masked elements, each mask covering the full canvas.
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="white"/></mask>"#,
+    );
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="1" height="1" mask="url(#m)"/>"##,
+            i % 100,
+            i / 100
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+}
+
+#[test]
+fn over_budget_masked_layer_is_hidden_not_revealed() {
+    let svg = r##"<svg viewBox="0 0 10 10"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><rect width="10" height="10" fill="black"/></mask><rect width="10" height="10" fill="red" mask="url(#m)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_layer_bytes: 64 * 64 * 8, // only the base canvas fits
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
+    assert!(pm.data().iter().all(|&b| b == 0), "a black mask must hide the element");
+}
+
+#[test]
+fn cyclic_patterns_are_rejected() {
+    let svg = r##"<svg><pattern id="p" width="1" height="1"><rect width="1" height="1" fill="url(#p)"/></pattern><rect fill="url(#p)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+    let svg = r##"<svg><pattern id="a"><rect fill="url(#b)"/></pattern><pattern id="b"><rect stroke="url(#a)"/></pattern></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+}
+
+#[test]
+fn pattern_chains_tiny_tiles_and_floods_are_bounded() {
+    // Patterns nested 60 deep (nesting is capped).
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10">"#);
+    for i in 0..60 {
+        let _ = write!(
+            s,
+            r##"<pattern id="p{i}" patternUnits="userSpaceOnUse" width="5" height="5"><rect width="5" height="5" fill="url(#p{})"/></pattern>"##,
+            i + 1
+        );
+    }
+    s.push_str(r##"<rect width="10" height="10" fill="url(#p0)"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // Microscopic tiles over a large area.
+    let svg = r##"<svg viewBox="0 0 10 10"><pattern id="p" patternUnits="userSpaceOnUse" width="0.000001" height="0.000001"><rect width="1" height="1" fill="red"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+
+    // Huge tiles (capped resolution).
+    let svg = r##"<svg viewBox="0 0 10 10"><pattern id="p" patternUnits="userSpaceOnUse" width="1e9" height="1e9"><rect width="1" height="1" fill="red"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+
+    // A heavy pattern used by thousands of differently sized shapes.
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><pattern id="p" width="0.5" height="0.5">"#);
+    for i in 0..300 {
+        let _ = write!(s, r#"<circle cx="{}" cy="{}" r="2"/>"#, i % 20, i / 20);
+    }
+    s.push_str("</pattern>");
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="{}" height="1" fill="url(#p)"/>"##,
+            i % 100,
+            i / 100 % 100,
+            1 + i % 7
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+}
+
+#[test]
+fn cyclic_markers_are_rejected_and_marker_floods_bounded() {
+    let svg = r##"<svg><marker id="m"><path d="M0 0L1 1" marker-end="url(#m)"/></marker><path d="M0 0L1 1" marker-end="url(#m)"/></svg>"##;
+    assert!(matches!(SvgDocument::parse(svg), Err(SvgError::CyclicReference { .. })));
+
+    // A marker with 200 shapes on a polyline with 50k vertices.
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100"><marker id="m" markerWidth="10" markerHeight="10">"#);
+    for i in 0..200 {
+        let _ = write!(s, r#"<circle cx="{}" cy="{}" r="1"/>"#, i % 10, i / 20);
+    }
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    for i in 0..50_000 {
+        let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(256, 256, Color::BLACK));
+}
+
+#[test]
+fn scene_command_budget_caps_amplification() {
+    let mut s = String::from(r#"<svg viewBox="0 0 10 10"><defs><rect id="r" width="1" height="1"/></defs>"#);
+    s.push_str(&r##"<use href="#r"/>"##.repeat(1000));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions {
+        limits: RenderLimits {
+            max_scene_commands: 100,
+            ..RenderLimits::default()
+        },
+        ..RenderOptions::default()
+    };
+    let scene = doc.flatten_with_options(10, 10, Color::BLACK, &opts);
+    let draws = scene
+        .commands
+        .iter()
+        .filter(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
+        .count();
+    assert_eq!(draws, 100);
+}
+
+#[test]
+fn non_scaling_stroke_copies_are_charged() {
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 100 100"><defs><path id="p" vector-effect="non-scaling-stroke" stroke="black" fill="none" d="M0 0"#,
+    );
+    for i in 0..20_000 {
+        let _ = write!(s, " L{} {}", i % 100, (i * 3) % 100);
+    }
+    s.push_str(r#""/></defs>"#);
+    s.push_str(&r##"<use href="#p"/>"##.repeat(150));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.flatten(256, 256, Color::BLACK));
+}
+
+#[test]
+fn backtracking_selectors_are_budgeted() {
+    // Deep tree + long descendant chain: classic exponential backtracking.
+    let mut s = String::from("<svg><style>");
+    s.push_str(&"g ".repeat(30));
+    s.push_str("rect.miss { fill: red }</style>");
+    s.push_str(&"<g>".repeat(250));
+    s.push_str(&r#"<rect class="miss"/>"#.repeat(200));
+    s.push_str(&"</g>".repeat(250));
+    s.push_str("</svg>");
+    let r = timed(|| SvgDocument::parse(&s));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+
+    // Wide tree + long general-sibling chain.
+    let mut s = String::from("<svg><style>");
+    s.push_str(&"rect ~ ".repeat(30));
+    s.push_str("circle { fill: red }</style><g>");
+    s.push_str(&"<rect/>".repeat(5000));
+    s.push_str(&"<circle/>".repeat(200));
+    s.push_str("</g></svg>");
+    let r = timed(|| SvgDocument::parse(&s));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+}
+
+struct TinyOutliner;
+
+impl svg4rust::GlyphOutliner for TinyOutliner {
+    fn outline(&self, req: &svg4rust::TextRequest<'_>) -> Option<svg4rust::TextOutline> {
+        let n = req.text.chars().count() as f32;
+        Some(svg4rust::TextOutline {
+            path: svg4rust::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0),
+            advance: n,
+        })
+    }
+}
+
+#[test]
+fn per_glyph_text_floods_are_bounded() {
+    let n = 100_000;
+    let dx = vec!["0.01"; n].join(" ");
+    let s = format!(
+        r##"<svg viewBox="0 0 100 100"><path id="p" d="M0 0{}"/>
+            <text x="0" y="50" dx="{dx}" rotate="1 2 3">{}</text>
+            <text><textPath href="#p">{}</textPath></text></svg>"##,
+        " l0.002 0.002".repeat(50_000),
+        "x".repeat(n),
+        "y".repeat(n)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions {
+        glyph_outliner: Some(&TinyOutliner),
+        ..RenderOptions::default()
+    };
+    timed(|| doc.render_rgba_with_options(128, 128, Color::BLACK, &opts).unwrap());
+}
+
+#[test]
+fn hostile_filters_are_bounded() {
+    let cases = [
+        r#"<feGaussianBlur stdDeviation="1e9"/>"#.to_string(),
+        r#"<feMorphology operator="dilate" radius="1e9"/>"#.to_string(),
+        r#"<feMorphology radius="-5"/>"#.to_string(),
+        r#"<feConvolveMatrix order="1000" kernelMatrix="1"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="0.05" numOctaves="1000000000"/>"#.to_string(),
+        r#"<feOffset dx="1e30" dy="-1e30"/>"#.to_string(),
+        r#"<feDisplacementMap scale="1e30" in2="SourceGraphic"/>"#.to_string(),
+        r#"<feComponentTransfer><feFuncR type="table" tableValues=""/><feFuncA type="gamma" exponent="1e30"/></feComponentTransfer>"#.to_string(),
+        r#"<feTile in="nothing"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="1e30 1e-30" stitchTiles="stitch" numOctaves="10" seed="-1e30"/>"#.to_string(),
+        r#"<feTurbulence baseFrequency="0.01" stitchTiles="stitch" numOctaves="10" x="1e20" width="5"/>"#.to_string(),
+        r#"<feDiffuseLighting><feDistantLight/></feDiffuseLighting>"#.to_string(),
+        r#"<feBlend in="a" in2="b"/>"#.repeat(200),
+    ];
+    for prims in cases {
+        let s = format!(
+            r##"<svg viewBox="0 0 100 100"><filter id="f" filterUnits="userSpaceOnUse" x="-1e9" y="-1e9" width="2e9" height="2e9">{prims}</filter><rect width="50" height="50" filter="url(#f)"/></svg>"##
+        );
+        let doc = SvgDocument::parse(&s).unwrap();
+        timed(|| doc.render_rgba(512, 512, Color::BLACK));
+    }
+
+    // Thousands of blurred elements.
+    let mut s =
+        String::from(r#"<svg viewBox="0 0 100 100"><filter id="b"><feGaussianBlur stdDeviation="1"/></filter>"#);
+    for i in 0..3000 {
+        let _ = write!(
+            s,
+            r##"<rect x="{}" y="{}" width="1" height="1" filter="url(#b)"/>"##,
+            i % 100,
+            i / 100
+        );
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(1024, 1024, Color::BLACK));
+
+    // External references inside filter lists are rejected.
+    let s = r#"<svg><rect filter="blur(2px) url(http://evil/f.svg#x)"/></svg>"#;
+    assert!(matches!(SvgDocument::parse(s), Err(SvgError::ExternalReference { .. })));
+}

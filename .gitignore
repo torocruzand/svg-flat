@@ -3,3 +3,4 @@ Cargo.lock
 /tests/golden/*.actual.pam
 *.png
 .DS_Store
+!tests/data/**/*.png

@@ -6,6 +6,81 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added (phase 3: rendering features)
+- `<mask>`: luminance and alpha (`mask-type`) masks, `maskUnits`,
+  `maskContentUnits`, mask regions and nested masks (`Mask`, `MaskKind`,
+  `LayerCommand::mask`). Cyclic masks are rejected; over-budget masked
+  layers are hidden rather than revealed.
+- `<pattern>` paint (`Paint::Pattern`, `PatternPaint`): `patternUnits`,
+  `patternContentUnits`, `viewBox`, `preserveAspectRatio`,
+  `patternTransform` and `href` inheritance. Tiles are rendered at device
+  resolution (capped at 2048 px per axis / 1 MPx) and sampled bilinearly;
+  content and tiles are cached; pattern cycles are rejected and nesting is
+  capped.
+
+- Markers: `marker-start`, `marker-mid`, `marker-end` and the `marker`
+  shorthand on paths, lines, polylines and polygons, with `orient`
+  (`auto`, `auto-start-reverse`, angles), `markerUnits`, `refX`/`refY`,
+  `markerWidth`/`markerHeight`, `viewBox` and overflow clipping. Marker
+  cycles are rejected and nesting is capped.
+
+- Painting: `paint-order`, `vector-effect: non-scaling-stroke`,
+  `shape-rendering` (`crispEdges` / `optimizeSpeed` disable anti-aliasing;
+  `FillCommand::anti_alias`, `StrokeCommand::anti_alias`), `mix-blend-mode`
+  with all 16 CSS blend modes (`BlendMode`, `LayerCommand::blend`) and
+  `isolation`.
+
+- CSS: combinators (descendant, `>`, `+`, `~`), attribute selectors,
+  `:first-child`, `:last-child`, `:only-child`, `:root`, `:empty`,
+  `!important`, the `transform` property (CSS syntax and angle units,
+  `translateX/Y`, `scaleX/Y`, `skew`), `transform-origin` and the `font`
+  shorthand. Selector matching charges every backtracking step to
+  `max_css_work`; unsupported selectors are skipped.
+
+- CSS Color 4: `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()` and
+  `color()` (`srgb`, `srgb-linear`, `display-p3`, `xyz`, `xyz-d50`,
+  `xyz-d65`), with hue units and `none` components; results are clamped
+  to sRGB.
+
+- Conditional processing: `systemLanguage` (matched against the new
+  `RenderOptions::languages`, default `["en"]`) and `requiredExtensions`
+  on any element, and `<switch>` renders its first passing child.
+
+- Text layout: per-glyph `x`/`y`/`dx`/`dy`/`rotate` lists,
+  `letter-spacing`, `word-spacing`, `xml:space="preserve"` and
+  `<textPath>` (`href` or `path`, `startOffset`, `text-anchor`). Plain runs
+  are still shaped whole (kerning kept); adjusted characters are shaped
+  individually. Layout is capped at 1M characters per `<text>`.
+
+- `<image>` with `data:` URIs (`SceneCommand::Image`, `ImageCommand`):
+  PNG through a new hardened zero-dependency decoder (`image::decode_png`:
+  every color type and bit depth, palette + `tRNS`, Adam7, CRC checks,
+  4096 × 4096 limit, exact inflate limit), SVG images rendered as vectors
+  one level deep, and other formats through a host `ImageDecoder`
+  (`RenderOptions::image_decoder`). Supports `preserveAspectRatio`,
+  intrinsic sizes and `image-rendering`. Decoding happens once per element
+  and is charged to the builder budget; external images are never fetched.
+
+- Filters (`filter::Filter`, `LayerCommand::filter`): `url()` chains and
+  CSS filter functions; `feGaussianBlur`, `feOffset`, `feFlood`,
+  `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feMerge`,
+  `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`,
+  `feConvolveMatrix`, `feDisplacementMap`, with `filterUnits`,
+  `primitiveUnits`, subregions, named results, `SourceGraphic` /
+  `SourceAlpha` and linearRGB/sRGB per primitive. Bounded: at most 64
+  primitives, 16 MPx working area, results freed after last use, O(n)
+  blur and morphology for any radius, 15×15 kernels, 10 octaves. Lighting
+  and `feImage` produce transparent output. Invalid filter references hide
+  the element. Known limitation: content outside the canvas does not
+  bleed into filters near the canvas edge.
+
+### Security (phase 3)
+- `RenderLimits::max_scene_commands` (default 1M) caps emitted draw
+  commands, bounding amplification such as markers on every vertex.
+
+### Changed (phase 3)
+- `Paint` and `SceneCommand` are `#[non_exhaustive]`.
+
 ### Security
 - Curves are culled against the visible area before flattening; huge
   off-screen control points no longer cause unbounded subdivision.
