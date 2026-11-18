@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Nothing has been published to crates.io yet: the first release will be
+**0.1.0**. Until then this section records development history; the
+"Changed" entries describe changes between development snapshots, not
+breaking changes for crate users.
+
 ### Performance (phase 4)
 - Scan conversion is limited to each shape's horizontal extent and clears
   only touched accumulator cells (edges right of the target are collapsed
@@ -164,8 +169,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Layers composite in premultiplied 16-bit precision (deep opacity nesting
   is now accurate).
 
-## [0.1.0] - 2026-11-17
-
-### Added
-- Initial release: SVG parser, `VectorScene` emitter and anti-aliased CPU
-  rasterizer with zero dependencies.
+### Initial development snapshot (2026-11-17, not published)
+- SVG parser, `VectorScene` emitter and anti-aliased CPU rasterizer with
+  zero dependencies.
