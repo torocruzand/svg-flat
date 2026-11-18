@@ -1290,3 +1290,14 @@ fn ellipse_auto_radius() {
         assert_eq!(alpha_sum(&pm), 0.0, "{e}");
     }
 }
+
+#[test]
+fn symbol_group_effects_apply() {
+    let svg = r##"<svg width="10" height="10"><symbol id="s" opacity="0.5"><rect width="10" height="10" fill="#000"/></symbol><use href="#s"/></svg>"##;
+    let a = px(&render(svg, 10, 10), 5, 5)[3];
+    assert!((126..=129).contains(&a), "{a}");
+    let svg = r##"<svg width="10" height="10"><clipPath id="c"><rect width="5" height="10"/></clipPath><symbol id="s" clip-path="url(#c)"><rect width="10" height="10"/></symbol><use href="#s"/></svg>"##;
+    let pm = render(svg, 10, 10);
+    assert_eq!(px(&pm, 2, 5)[3], 255);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}

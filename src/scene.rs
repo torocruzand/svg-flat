@@ -1595,7 +1595,14 @@ impl Builder<'_, '_> {
                         .or_else(|| self.length_attr(target, "height", style.font_size, vp.h))
                         .unwrap_or(vp.h);
                     let tt = t2 * self.transform_attr(target);
-                    self.render_viewport(target, &tstyle, tt, Rect::from_xywh(0.0, 0.0, w, h), depth + 1);
+                    // The instantiated symbol is a group: its own opacity,
+                    // clip-path, mask and filter apply.
+                    if let Some(pushed) = self.begin_effects(target, &tt, vp, false, depth + 1) {
+                        self.render_viewport(target, &tstyle, tt, Rect::from_xywh(0.0, 0.0, w, h), depth + 1);
+                        if pushed {
+                            self.commands.push(SceneCommand::PopLayer);
+                        }
+                    }
                 }
             }
             _ => self.render_node(target, style, t2, vp, depth + 1),
