@@ -621,22 +621,30 @@ fn split_selector_list(prelude: &str) -> Vec<&str> {
     out
 }
 
-/// Parses a stylesheet into rules. At-rules (`@media`, `@import`, …) are
-/// skipped: nothing is ever fetched.
-pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
+/// Maximum nesting of `@media` blocks.
+const MAX_MEDIA_NESTING: usize = 8;
+
+/// Parses a stylesheet into rules. `@media` blocks are applied when their
+/// query matches `scheme` (a screen with that color scheme); other at-rules
+/// (`@import`, `@font-face`, …) are skipped: nothing is ever fetched.
+pub(crate) fn parse_stylesheet(css: &str, scheme: crate::ColorScheme, out: &mut Vec<CssRule>) {
     let css = strip_css_comments(css);
-    let mut rest = css.as_str();
+    parse_rules(&css, scheme, out, 0);
+}
+
+fn parse_rules(css: &str, scheme: crate::ColorScheme, out: &mut Vec<CssRule>, depth: usize) {
+    let mut rest = css;
     while let Some(open) = rest.find('{') {
         let prelude = rest[..open].trim();
         // Find the matching close brace (nested blocks for at-rules).
-        let mut depth = 0usize;
+        let mut level = 0usize;
         let mut close = None;
         for (i, ch) in rest[open..].char_indices() {
             match ch {
-                '{' => depth += 1,
+                '{' => level += 1,
                 '}' => {
-                    depth -= 1;
-                    if depth == 0 {
+                    level -= 1;
+                    if level == 0 {
                         close = Some(open + i);
                         break;
                     }
@@ -651,7 +659,11 @@ pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
         // `@import url(...);` style statements before a block are dropped
         // with the prelude.
         let prelude = prelude.rsplit(';').next().unwrap_or(prelude).trim();
-        if !prelude.starts_with('@') {
+        if let Some(query) = strip_prefix_ci(prelude, "@media") {
+            if depth < MAX_MEDIA_NESTING && media_matches(query, scheme) {
+                parse_rules(body, scheme, out, depth + 1);
+            }
+        } else if !prelude.starts_with('@') {
             let (normal, important) = filter_declarations(parse_declarations(body));
             if !normal.is_empty() || !important.is_empty() {
                 let normal: Arc<[Decl]> = normal.into();
@@ -670,6 +682,89 @@ pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
             }
         }
         rest = &rest[close + 1..];
+    }
+}
+
+/// Strips an ASCII prefix, ignoring case.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// Evaluates a media query list for a screen with color scheme `scheme`.
+/// Unknown media types or features make their query false.
+fn media_matches(list: &str, scheme: crate::ColorScheme) -> bool {
+    let list = list.trim();
+    list.is_empty()
+        || split_selector_list(list)
+            .into_iter()
+            .any(|q| media_query(q, scheme) == Some(true))
+}
+
+/// One media query: `[not | only] [type] [and (feature)]*` or
+/// `(feature) [and (feature)]*`. `None`: unknown or malformed.
+fn media_query(q: &str, scheme: crate::ColorScheme) -> Option<bool> {
+    let q = q.trim().to_ascii_lowercase();
+    let mut rest = q.as_str();
+    let mut negate = false;
+    if let Some(r) = rest.strip_prefix("not ") {
+        negate = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("only ") {
+        rest = r;
+    }
+    let mut result = true;
+    let mut first = true;
+    loop {
+        rest = rest.trim_start();
+        if !first {
+            if rest.is_empty() {
+                break;
+            }
+            rest = rest.strip_prefix("and")?;
+            if !rest.starts_with([' ', '(']) {
+                return None;
+            }
+            rest = rest.trim_start();
+        }
+        let term = if let Some(r) = rest.strip_prefix('(') {
+            let end = r.find(')')?;
+            rest = &r[end + 1..];
+            media_feature(&r[..end], scheme)?
+        } else {
+            if !first {
+                return None; // a media type only comes first
+            }
+            let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+            let ty = &rest[..end];
+            rest = &rest[end..];
+            match ty {
+                "all" | "screen" => true,
+                "print" | "speech" | "tty" | "tv" | "projection" | "handheld" | "braille" | "embossed" | "aural" => {
+                    false
+                }
+                _ => return None,
+            }
+        };
+        result &= term;
+        first = false;
+    }
+    Some(result != negate)
+}
+
+fn media_feature(f: &str, scheme: crate::ColorScheme) -> Option<bool> {
+    let (name, value) = match f.split_once(':') {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (f.trim(), None),
+    };
+    match (name, value) {
+        ("prefers-color-scheme", None) => Some(true),
+        ("prefers-color-scheme", Some("light")) => Some(scheme == crate::ColorScheme::Light),
+        ("prefers-color-scheme", Some("dark")) => Some(scheme == crate::ColorScheme::Dark),
+        ("color", None) => Some(true),
+        ("monochrome", None) | ("prefers-reduced-motion", Some("reduce")) => Some(false),
+        ("prefers-reduced-motion", Some("no-preference")) => Some(true),
+        _ => None,
     }
 }
 
@@ -838,6 +933,7 @@ mod tests {
         let mut rules = Vec::new();
         parse_stylesheet(
             "@import url(x.css); a, b { fill: red !important; stroke: blue }",
+            crate::ColorScheme::Light,
             &mut rules,
         );
         assert_eq!(rules.len(), 2);
@@ -885,6 +981,40 @@ mod tests {
         for s in ["", "n+", "3n 2", "1n+1n", "9999999999n", "--n"] {
             assert_eq!(parse_nth(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn media_queries() {
+        use crate::ColorScheme::{Dark, Light};
+        for (q, light, dark) in [
+            ("", true, true),
+            ("screen", true, true),
+            ("all and (prefers-color-scheme: dark)", false, true),
+            ("(prefers-color-scheme: light)", true, false),
+            ("not all and (prefers-color-scheme: dark)", true, false),
+            ("ONLY screen AND (prefers-color-scheme:dark)", false, true),
+            ("print", false, false),
+            ("print, (prefers-color-scheme: dark)", false, true),
+            ("(min-width: 100px)", false, false),
+            ("not (min-width: 100px)", false, false),
+            ("screen and", false, false),
+            ("(prefers-color-scheme: dark", false, false),
+            ("(color) and screen", false, false),
+        ] {
+            assert_eq!(media_matches(q, Light), light, "{q} light");
+            assert_eq!(media_matches(q, Dark), dark, "{q} dark");
+        }
+        let mut rules = Vec::new();
+        parse_stylesheet(
+            "a { fill: red } @media (prefers-color-scheme: dark) { a { fill: white } @media screen { b { fill: blue } } } @media print { c { fill: red } }",
+            Dark,
+            &mut rules,
+        );
+        assert_eq!(rules.len(), 3);
+        let mut rules = Vec::new();
+        let deep = format!("{}a {{ fill: red }}{}", "@media all { ".repeat(20), " }".repeat(20));
+        parse_stylesheet(&deep, Light, &mut rules);
+        assert!(rules.is_empty()); // nesting beyond the cap is dropped
     }
 
     #[test]

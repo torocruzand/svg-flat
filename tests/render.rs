@@ -1444,3 +1444,16 @@ fn css_logical_and_nth_selectors() {
     assert_eq!(px(&pm, 8, 0), red); // child 11
     assert_eq!(px(&pm, 9, 0), [0, 0, 255, 255]); // last rect
 }
+
+#[test]
+fn media_prefers_color_scheme() {
+    use svg_flat::{ColorScheme, ParseOptions, SvgDocument};
+    let svg = r#"<svg width="4" height="4"><style>rect { fill: #000 } @media (prefers-color-scheme: dark) { rect { fill: #fff } }</style><rect width="4" height="4"/></svg>"#;
+    let light = SvgDocument::parse(svg).unwrap().render_rgba(4, 4, Color::BLACK);
+    assert_eq!(px(&light, 2, 2), [0, 0, 0, 255]);
+    let opts = ParseOptions::default().color_scheme(ColorScheme::Dark);
+    let dark = SvgDocument::parse_with_options(svg, &opts)
+        .unwrap()
+        .render_rgba(4, 4, Color::BLACK);
+    assert_eq!(px(&dark, 2, 2), [255, 255, 255, 255]);
+}

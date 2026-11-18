@@ -198,6 +198,20 @@ pub struct ParseOptions {
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
     /// When `false`, they are silently ignored instead.
     pub reject_external_references: bool,
+    /// The color scheme `@media (prefers-color-scheme: …)` rules in
+    /// `<style>` sheets are evaluated against. Defaults to light.
+    pub color_scheme: ColorScheme,
+}
+
+/// A user color-scheme preference (`prefers-color-scheme`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorScheme {
+    /// A light background with dark content (the default).
+    #[default]
+    Light,
+    /// A dark background with light content.
+    Dark,
 }
 
 impl Default for ParseOptions {
@@ -210,6 +224,7 @@ impl Default for ParseOptions {
             max_attributes: 1024,
             max_css_work: 50_000_000,
             reject_external_references: true,
+            color_scheme: ColorScheme::Light,
         }
     }
 }
@@ -222,6 +237,7 @@ setters!(ParseOptions {
     max_attributes: usize,
     max_css_work: usize,
     reject_external_references: bool,
+    color_scheme: ColorScheme,
 });
 
 setters!(RenderOptions<'a> {
@@ -558,7 +574,7 @@ impl SvgDocument {
                 let ty = self.attr(id, "type").unwrap_or("text/css").trim();
                 if ty.is_empty() || ty == "text/css" {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
-                    css::parse_stylesheet(&css, &mut rules);
+                    css::parse_stylesheet(&css, self.options.color_scheme, &mut rules);
                 }
             }
         }
