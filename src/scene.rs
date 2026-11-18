@@ -1947,7 +1947,11 @@ impl Builder<'_, '_> {
                 content
             }
         };
-        let transform = attr("patternTransform").and_then(Transform::parse).unwrap_or_default();
+        // A non-invertible transform is ignored (undefined in the spec).
+        let transform = attr("patternTransform")
+            .and_then(Transform::parse)
+            .filter(|t| t.invert().is_some())
+            .unwrap_or_default();
         // transform-origin: the bounding box for objectBoundingBox patterns
         // (the tile is already in user space), the viewport otherwise.
         let (reference, offset) = match (bbox_units, bbox) {
@@ -2038,7 +2042,11 @@ impl Builder<'_, '_> {
         };
 
         let bbox_units = attr("gradientUnits").map(str::trim) != Some("userSpaceOnUse");
-        let gt = attr("gradientTransform").and_then(Transform::parse).unwrap_or_default();
+        // A non-invertible transform is ignored (undefined in the spec).
+        let gt = attr("gradientTransform")
+            .and_then(Transform::parse)
+            .filter(|t| t.invert().is_some())
+            .unwrap_or_default();
         // transform-origin is resolved in gradient space: the unit square for
         // objectBoundingBox gradients, the viewport otherwise.
         let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };

@@ -1329,3 +1329,12 @@ fn invalid_filter_function_list_is_ignored() {
         assert!(!near(draw(f), plain, 4), "{f}");
     }
 }
+
+#[test]
+fn singular_paint_server_transforms_are_ignored() {
+    let svg = r##"<svg width="10" height="10"><linearGradient id="g" gradientTransform="matrix(0 0 0 0 0 0)"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient><rect width="10" height="10" fill="url(#g)"/></svg>"##;
+    let pm = render(svg, 10, 10);
+    assert!(px(&pm, 0, 5)[0] > 200 && px(&pm, 9, 5)[2] > 200);
+    let svg = r##"<svg width="10" height="10"><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="scale(0)"><rect width="10" height="10" fill="#0f0"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    assert!(near(px(&render(svg, 10, 10), 5, 5), [0, 255, 0, 255], 1));
+}
