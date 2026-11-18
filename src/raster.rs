@@ -559,6 +559,11 @@ struct Modifiers<'m> {
 }
 
 impl Modifiers<'_> {
+    /// No virtual-layer opacity or clip is active.
+    fn is_trivial(&self) -> bool {
+        self.alpha >= 1.0 && self.clips.is_empty()
+    }
+
     #[inline]
     fn at(&self, x: usize, y: usize) -> f32 {
         let mut a = self.alpha;
@@ -1311,6 +1316,36 @@ fn blend_row(
         return;
     }
     let line = (y - r.y0) * r.w();
+    if let Shader::Solid(src) = shader
+        && mods.is_trivial()
+        && x0 >= r.x0
+        && x0 + row.len() <= r.x1
+    {
+        // Fast path: solid paint, no virtual-layer modifiers, row inside.
+        let base = (line + x0 - r.x0) * 4;
+        for (i, &cov) in row.iter().enumerate() {
+            let cov = if anti_alias || cov <= 0.0 {
+                cov
+            } else {
+                (cov >= 0.5) as u8 as f32
+            };
+            let sa = src[3] * cov;
+            if sa <= 0.0 {
+                continue;
+            }
+            let d = &mut layer.data[base + i * 4..base + i * 4 + 4];
+            if sa >= 1.0 {
+                d.copy_from_slice(&[to_u16(src[0]), to_u16(src[1]), to_u16(src[2]), u16::MAX]);
+                continue;
+            }
+            let inv = 1.0 - sa;
+            for k in 0..3 {
+                d[k] = to_u16(src[k] * cov + d[k] as f32 / U16_SCALE * inv);
+            }
+            d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+        }
+        return;
+    }
     for (i, &cov) in row.iter().enumerate() {
         let x = x0 + i;
         // Without anti-aliasing a pixel is in or out by its coverage.
