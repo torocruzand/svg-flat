@@ -21,7 +21,7 @@ anti-aliased software rasterizer.
   and rasterizer are all written against `std`.
 - **No unsafe code.** The crate root has `#![forbid(unsafe_code)]`.
 - **Every SVG input format.** Plain or gzip-compressed `.svgz`, in UTF-8,
-  UTF-16 (LE/BE), ISO-8859-1 or Windows-1252.
+  UTF-16 (LE/BE), ISO-8859-1/2/15, Windows-1250/1251/1252 or KOI8-R.
 - **Hardened against malicious input.** No entity expansion, cyclic-reference
   detection, node/depth/expansion limits, rejection of external references,
   and structured errors (`Result<SvgDocument, SvgError>`) instead of panics.

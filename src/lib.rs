@@ -304,8 +304,9 @@ impl SvgDocument {
     }
 
     /// Parses an SVG document from raw bytes: plain or gzip-compressed
-    /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or ISO-8859-1 /
-    /// Windows-1252 when the XML declaration says so.
+    /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or a single-byte
+    /// encoding (ISO-8859-1/2/15, Windows-1250/1251/1252, KOI8-R) when the
+    /// XML declaration says so.
     pub fn from_bytes(data: &[u8]) -> Result<SvgDocument, SvgError> {
         Self::from_bytes_with_options(data, &ParseOptions::default())
     }
