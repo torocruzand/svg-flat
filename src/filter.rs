@@ -629,9 +629,10 @@ pub(crate) fn apply(
             FilterKind::Morphology { input, dilate, rx, ry } => {
                 let mut b = get(*input, &results);
                 let (rx, ry) = ((rx * sx).round(), (ry * sy).round());
-                // Negative or zero radii disable the primitive (transparent).
+                // Negative or zero radii disable the primitive: the result
+                // is its input (Filter Effects 1).
                 if rx < 0.0 || ry < 0.0 || (rx == 0.0 && ry == 0.0) || !rx.is_finite() || !ry.is_finite() {
-                    Buf::new(w, h, lin)
+                    b
                 } else {
                     // Windows wider than the buffer behave the same: clamp.
                     let cap = (w + h) as f32;

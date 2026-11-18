@@ -1584,3 +1584,13 @@ fn convolve_matrix_errors_are_transparent() {
         assert_eq!(px(&render(&svg, 4, 4), 2, 2)[3], 0, "{attrs}");
     }
 }
+
+#[test]
+fn zero_morphology_radius_passes_the_input_through() {
+    for r in ["0", "-1", ""] {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feMorphology radius="{r}"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#
+        );
+        assert_eq!(px(&render(&svg, 4, 4), 2, 2), [255, 0, 0, 255], "{r:?}");
+    }
+}
