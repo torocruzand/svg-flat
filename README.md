@@ -145,6 +145,10 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
 - **Golden images** (`tests/golden/*.pam`) were rendered by svg-std itself
   and checked by eye. They guard against regressions; they are not a
   comparison with another renderer.
+- **Reference suite**: `examples/reference_suite.rs` compares renders with
+  the reference images of the [resvg test suite](https://github.com/linebender/resvg/tree/main/crates/resvg/tests);
+  a weekly workflow runs it (no panics or hangs; about 80% of the
+  non-text tests match).
 
 ## Contributing
 

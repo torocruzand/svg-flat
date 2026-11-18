@@ -1,0 +1,44 @@
+name: Reference suite (weekly)
+
+# Renders the resvg test suite (Apache-2.0 / MIT) and compares every result
+# with its reference image. Fails on panics or hangs; the match rate is a
+# report. The suite is pinned to a commit so the numbers are comparable.
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      resvg_ref:
+        description: resvg commit to test against
+        default: 433d0213a98d611793d105e08e141325e13720e3
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: resvg test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RESVG_REF: ${{ github.event.inputs.resvg_ref || '433d0213a98d611793d105e08e141325e13720e3' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the resvg tests
+        run: |
+          git init -q resvg && cd resvg
+          git remote add origin https://github.com/linebender/resvg.git
+          git sparse-checkout set crates/resvg/tests/tests
+          git fetch -q --depth 1 --filter=blob:none origin "$RESVG_REF"
+          git checkout -q FETCH_HEAD
+      - name: Run
+        shell: bash # pipefail: a failing run is not hidden by tee
+        run: |
+          cargo run --release --example reference_suite -- resvg/crates/resvg/tests/tests results.tsv | tee summary.txt
+          { echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reference-suite-results
+          path: results.tsv

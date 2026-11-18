@@ -1038,6 +1038,16 @@ impl Renderer<'_> {
             .iter()
             .map(|p| {
                 let v = match mask.kind {
+                    MaskKind::Luminance if mask.linear_rgb => {
+                        // Unpremultiply, linearize, weight, premultiply.
+                        let a = p[3] as f32;
+                        if a <= 0.0 {
+                            0.0
+                        } else {
+                            let lin = |c: u16| crate::filter::srgb_to_linear(c as f32 / a);
+                            (0.2125 * lin(p[0]) + 0.7154 * lin(p[1]) + 0.0721 * lin(p[2])) * a / U16_SCALE
+                        }
+                    }
                     MaskKind::Luminance => {
                         (0.2125 * p[0] as f32 + 0.7154 * p[1] as f32 + 0.0721 * p[2] as f32) / U16_SCALE
                     }
@@ -1092,6 +1102,7 @@ impl Renderer<'_> {
     /// intersected with a nested clip if any.
     fn clip_mask(&mut self, clip: &ClipPath, rect: IRect, depth: usize) -> Vec<u8> {
         let mut acc = vec![0f32; rect.area()];
+        let mut own_cache: Option<(Arc<ClipPath>, Vec<u8>)> = None;
         let cull = rect.to_rect().outset(1.0);
         for shape in &clip.shapes {
             if self.cancelled() {
@@ -1106,10 +1117,32 @@ impl Renderer<'_> {
             }
             let edges = core::mem::take(&mut self.edges);
             let mut crossings = core::mem::take(&mut self.crossings);
+            // A shape with its own clip contributes only inside it. Children
+            // usually share one clip, so the last mask is reused.
+            let own: Option<&[u8]> = match &shape.clip {
+                None => None,
+                Some(_) if depth >= MAX_CLIP_NESTING => {
+                    self.edges = edges;
+                    self.crossings = crossings;
+                    continue;
+                }
+                Some(c) => {
+                    if !own_cache.as_ref().is_some_and(|(k, _)| Arc::ptr_eq(k, c)) {
+                        let m = self.clip_mask(c, rect, depth + 1);
+                        own_cache = Some((Arc::clone(c), m));
+                    }
+                    own_cache.as_ref().map(|(_, m)| m.as_slice())
+                }
+            };
             let _ = scan(&edges, &mut crossings, shape.rule, rect, self.cancel, |y, x0, row| {
                 let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
-                for (m, &c) in acc[base..base + row.len()].iter_mut().zip(row) {
-                    *m = *m + c - *m * c;
+                let cells = acc[base..base + row.len()].iter_mut().zip(row);
+                match own {
+                    None => cells.for_each(|(m, &c)| *m = *m + c - *m * c),
+                    Some(k) => cells.zip(&k[base..base + row.len()]).for_each(|((m, &c), &k)| {
+                        let c = c * k as f32 / 255.0;
+                        *m = *m + c - *m * c;
+                    }),
                 }
             });
             self.edges = edges;
@@ -1712,6 +1745,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
                 .iter()
                 .map(|s| ClipShape {
                     transform: *e * s.transform,
+                    clip: s.clip.as_ref().map(|n| Arc::new(clip(n, e))),
                     ..s.clone()
                 })
                 .collect(),
@@ -1727,6 +1761,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
             }),
             commands: prefix_transform(&m.commands, e),
             mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+            linear_rgb: m.linear_rgb,
         }
     }
     commands
@@ -1761,7 +1796,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
-/// (O(stops + LUT_SIZE)), interpolating premultiplied colors.
+/// (O(stops + LUT_SIZE)).
 fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
     let Some((first, last)) = stops.first().zip(stops.last()) else {
         return vec![[0.0; 4]; LUT_SIZE];
@@ -1785,12 +1820,17 @@ fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
         } else {
             1.0
         };
-        let (a, b) = (premul(s0.color), premul(s1.color));
+        // SVG gradients interpolate unpremultiplied color (as resvg and
+        // the major browsers do), then premultiply: a transparent white
+        // stop fading into blue tints the middle of the ramp.
+        let (a, b) = (s0.color, s1.color);
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k) / 255.0;
+        let alpha = mix(a.a, b.a);
         [
-            a[0] + (b[0] - a[0]) * k,
-            a[1] + (b[1] - a[1]) * k,
-            a[2] + (b[2] - a[2]) * k,
-            a[3] + (b[3] - a[3]) * k,
+            mix(a.r, b.r) * alpha,
+            mix(a.g, b.g) * alpha,
+            mix(a.b, b.b) * alpha,
+            alpha,
         ]
     })
 }

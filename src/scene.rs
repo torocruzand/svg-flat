@@ -215,6 +215,9 @@ pub struct Mask {
     pub commands: Vec<SceneCommand>,
     /// A nested mask (from `mask` on the `<mask>` element itself).
     pub mask: Option<Box<Mask>>,
+    /// Compute luminance from linear-light colors
+    /// (`color-interpolation: linearRGB` on the `<mask>`).
+    pub linear_rgb: bool,
 }
 
 /// A clip region: the union of `shapes`, intersected with `clip` if present.
@@ -237,6 +240,9 @@ pub struct ClipShape {
     pub transform: Transform,
     /// `clip-rule`.
     pub rule: FillRule,
+    /// The shape's own clip (from `clip-path` on a `<clipPath>` child):
+    /// only the part of the shape inside it contributes.
+    pub clip: Option<Arc<ClipPath>>,
 }
 
 /// A resolved paint.
@@ -552,6 +558,44 @@ fn hue_rotate_matrix(deg: f32) -> [f32; 20] {
 }
 
 /// Splits `a(…) b(…)` into (name, args) pairs, honouring nested parens.
+/// Checks the argument syntax of one entry of a `filter` list (`url()` and
+/// the CSS filter functions). Unknown functions are invalid.
+fn css_filter_syntax_ok(name: &str, args: &str) -> bool {
+    let a = args.trim();
+    let amount = || {
+        a.is_empty()
+            || a.strip_suffix('%')
+                .map_or_else(|| parse_single_number(a), parse_single_number)
+                .is_some_and(|v| v >= 0.0)
+    };
+    match name {
+        "url" => true,
+        "blur" => a.is_empty() || Length::parse(a).is_some_and(|l| l.value >= 0.0),
+        "grayscale" | "sepia" | "saturate" | "invert" | "opacity" | "brightness" | "contrast" => amount(),
+        // An angle needs a unit, except zero.
+        "hue-rotate" => {
+            a.is_empty()
+                || parse_single_number(a) == Some(0.0)
+                || (a.ends_with(char::is_alphabetic) && parse_angle(a).is_some())
+        }
+        // Two or three lengths and at most one color, space separated.
+        "drop-shadow" => {
+            let (mut lengths, mut colors) = (0, 0);
+            for tok in split_css_tokens(a) {
+                if Length::parse(tok).is_some() {
+                    lengths += 1;
+                } else if !tok.contains(',') && parse_color(tok).is_some() {
+                    colors += 1;
+                } else {
+                    return false;
+                }
+            }
+            (2..=3).contains(&lengths) && colors <= 1
+        }
+        _ => false,
+    }
+}
+
 fn split_functions(s: &str) -> Option<Vec<(&str, &str)>> {
     let mut out = Vec::new();
     let mut rest = s.trim();
@@ -609,6 +653,47 @@ fn split_css_tokens(s: &str) -> Vec<&str> {
     out
 }
 
+/// Parses a CSS `transform-origin` (one or two values; keywords or
+/// lengths, in either order for keywords) into a point, resolving
+/// percentages and keywords against `reference` (width, height). A third
+/// (z) value is ignored. Returns `None` if the value is invalid.
+fn parse_origin(value: &str, reference: (f32, f32)) -> Option<(f32, f32)> {
+    let parts: Vec<&str> = value.split_ascii_whitespace().take(4).collect();
+    let is_x_kw = |p: &str| matches!(p, "left" | "right");
+    let is_y_kw = |p: &str| matches!(p, "top" | "bottom");
+    let (x, y) = match parts.as_slice() {
+        [] => return None,
+        [one] if is_y_kw(one) => ("center", *one),
+        [one] => (*one, "center"),
+        [a, b, ..] if is_y_kw(a) || is_x_kw(b) => (*b, *a),
+        [a, b, ..] => (*a, *b),
+    };
+    let axis = |v: &str, r: f32, start: &str, end: &str| -> Option<f32> {
+        match v {
+            "center" => Some(r / 2.0),
+            _ if v == start => Some(0.0),
+            _ if v == end => Some(r),
+            _ => Length::parse(v).map(|l| l.resolve(16.0, r)).filter(|v| v.is_finite()),
+        }
+    };
+    Some((
+        axis(x, reference.0, "left", "right")?,
+        axis(y, reference.1, "top", "bottom")?,
+    ))
+}
+
+/// Applies `transform-origin` to a transform: `T(o) · t · T(-o)`.
+fn with_origin(t: Transform, origin: Option<&str>, reference: (f32, f32), offset: (f32, f32)) -> Transform {
+    let Some((ox, oy)) = origin.and_then(|v| parse_origin(v, reference)) else {
+        return t;
+    };
+    let (ox, oy) = (ox + offset.0, oy + offset.1);
+    if ox == 0.0 && oy == 0.0 {
+        return t;
+    }
+    Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
+}
+
 /// Parses `paint-order` (`normal`, or a permutation prefix of
 /// `fill`/`stroke`/`markers`; omitted items follow in default order).
 fn parse_paint_order(s: &str) -> Option<[u8; 3]> {
@@ -658,6 +743,32 @@ const MAX_PATTERN_NESTING: usize = 4;
 
 /// Budget spends between polls of `RenderOptions::cancel` while building.
 const CANCEL_CHECK_VISITS: u32 = 256;
+
+/// Maximum number of clip shapes, copies of per-child clips included, in one
+/// resolved `clip-path`. Clipped children of a `<clipPath>` that reference
+/// further clipped clip paths would otherwise multiply without bound.
+const MAX_CLIP_SHAPES: usize = 1 << 16;
+
+/// Number of shapes in a clip tree.
+fn clip_size(c: &ClipPath) -> usize {
+    let own = c
+        .shapes
+        .iter()
+        .map(|s| 1usize.saturating_add(s.clip.as_deref().map_or(0, clip_size)))
+        .fold(0usize, usize::saturating_add);
+    own.saturating_add(c.clip.as_deref().map_or(0, clip_size))
+}
+
+/// Sniffs SVG content in a `data:` URI without a media type: gzip data, or
+/// markup with an `<svg` tag in its first KiB.
+fn looks_like_svg(data: &[u8]) -> bool {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return true;
+    }
+    let head = &data[..data.len().min(1024)];
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    text.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && text.windows(4).any(|w| w == b"<svg")
+}
 
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
@@ -782,6 +893,7 @@ impl ClipShape {
             path: path.into(),
             transform,
             rule,
+            clip: None,
         }
     }
 }
@@ -794,6 +906,7 @@ impl Mask {
             region: None,
             commands,
             mask: None,
+            linear_rgb: false,
         }
     }
 }
@@ -999,6 +1112,9 @@ struct Builder<'d, 'o> {
     commands: Vec<SceneCommand>,
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
+    /// Clip shapes (clones included) emitted for the clip being built;
+    /// capped by `MAX_CLIP_SHAPES`.
+    clip_shapes: usize,
     mask_stack: Vec<NodeId>,
     marker_stack: Vec<NodeId>,
     pattern_stack: Vec<NodeId>,
@@ -1055,6 +1171,7 @@ fn build_scene_at(
         commands: Vec::new(),
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
+        clip_shapes: 0,
         mask_stack: Vec::new(),
         marker_stack: Vec::new(),
         pattern_stack: Vec::new(),
@@ -1111,8 +1228,21 @@ impl Builder<'_, '_> {
         if doc.prop(root, "display") == Some("none") {
             return;
         }
-        let base = view_box_transform(&vb, doc.aspect_ratio(), w, h);
-        let t = base * self.transform_attr(root);
+        let ar = doc.aspect_ratio();
+        // The root `transform` applies in the canvas, after the viewBox
+        // mapping; as for any CSS box its origin defaults to the center.
+        let root_t = self.transform_with_origin(root, (dw, dh), Some("50% 50%"));
+        let t = if root_t.is_identity() || !(dw > 0.0 && dh > 0.0) {
+            view_box_transform(&vb, ar, w, h)
+        } else {
+            let canvas = ViewBox {
+                x: 0.0,
+                y: 0.0,
+                width: dw,
+                height: dh,
+            };
+            view_box_transform(&canvas, ar, w, h) * root_t * view_box_transform(&vb, ar, dw, dh)
+        };
         let style = self.cascade(&Style::initial(color), root, vp);
         let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
@@ -1177,6 +1307,13 @@ impl Builder<'_, '_> {
     /// around `transform-origin` (lengths or keywords; percentages refer to
     /// the root viewport, the SVG `view-box` reference box).
     fn transform_attr(&self, id: NodeId) -> Transform {
+        let (vw, vh) = self.root_size;
+        self.transform_with_origin(id, (vw, vh), None)
+    }
+
+    /// The `transform` of `id` about its `transform-origin` (resolved
+    /// against `reference`, defaulting to `default_origin` or `0 0`).
+    fn transform_with_origin(&self, id: NodeId, reference: (f32, f32), default_origin: Option<&str>) -> Transform {
         let doc = self.doc;
         let Some(t) = doc
             .prop(id, "transform")
@@ -1185,25 +1322,12 @@ impl Builder<'_, '_> {
         else {
             return Transform::IDENTITY;
         };
-        let Some(origin) = doc.prop(id, "transform-origin") else {
-            return t;
-        };
-        let (vw, vh) = self.root_size;
-        let mut parts = origin.split_ascii_whitespace();
-        let axis = |v: Option<&str>, reference: f32| -> f32 {
-            match v {
-                Some("left" | "top") | None => 0.0,
-                Some("center") => reference / 2.0,
-                Some("right" | "bottom") => reference,
-                Some(l) => Length::parse(l).map_or(0.0, |l| l.resolve(16.0, reference)),
-            }
-        };
-        let ox = axis(parts.next(), vw);
-        let oy = axis(parts.next(), vh);
-        if !(ox.is_finite() && oy.is_finite()) || (ox == 0.0 && oy == 0.0) {
-            return t;
-        }
-        Transform::translate(ox, oy) * t * Transform::translate(-ox, -oy)
+        with_origin(
+            t,
+            doc.prop(id, "transform-origin").or(default_origin),
+            reference,
+            (0.0, 0.0),
+        )
     }
 
     fn length_attr(&self, id: NodeId, name: &str, font_size: f32, reference: f32) -> Option<f32> {
@@ -1438,7 +1562,8 @@ impl Builder<'_, '_> {
             return;
         }
         let style = self.cascade(parent, id, vp);
-        let local = if name == "svg" { t } else { t * self.transform_attr(id) };
+        // SVG 2 allows `transform` on nested `<svg>` elements too.
+        let local = t * self.transform_attr(id);
 
         let is_shape = SHAPES.contains(&name);
         let has_fill = style.fill != SpecPaint::None;
@@ -1518,6 +1643,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(rect.x0, rect.y0, w, h, 0.0, 0.0)),
                         transform: t,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -1570,8 +1696,24 @@ impl Builder<'_, '_> {
                         .length_attr(id, "height", style.font_size, vp.h)
                         .or_else(|| self.length_attr(target, "height", style.font_size, vp.h))
                         .unwrap_or(vp.h);
+                    // A referenced `<svg>` keeps its own position.
+                    let (sx, sy) = if doc.name(target) == "svg" {
+                        (
+                            self.length_attr(target, "x", style.font_size, vp.w).unwrap_or(0.0),
+                            self.length_attr(target, "y", style.font_size, vp.h).unwrap_or(0.0),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
                     let tt = t2 * self.transform_attr(target);
-                    self.render_viewport(target, &tstyle, tt, Rect::from_xywh(0.0, 0.0, w, h), depth + 1);
+                    // The instantiated symbol is a group: its own opacity,
+                    // clip-path, mask and filter apply.
+                    if let Some(pushed) = self.begin_effects(target, &tt, vp, false, depth + 1) {
+                        self.render_viewport(target, &tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
+                        if pushed {
+                            self.commands.push(SceneCommand::PopLayer);
+                        }
+                    }
                 }
             }
             _ => self.render_node(target, style, t2, vp, depth + 1),
@@ -1623,14 +1765,19 @@ impl Builder<'_, '_> {
                 Path::circle(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), r)
             }
             "ellipse" => {
-                let rx = len("rx", vp.w).filter(|v| *v > 0.0);
-                let ry = len("ry", vp.h).filter(|v| *v > 0.0);
+                // SVG 2: a missing, negative or invalid radius is `auto` and
+                // takes the other radius; an explicit zero disables rendering.
+                let rx = len("rx", vp.w).filter(|v| *v >= 0.0);
+                let ry = len("ry", vp.h).filter(|v| *v >= 0.0);
                 let (rx, ry) = match (rx, ry) {
                     (Some(a), Some(b)) => (a, b),
-                    (Some(a), None) if doc.attr(id, "ry").map(str::trim) == Some("auto") => (a, a),
-                    (None, Some(b)) if doc.attr(id, "rx").map(str::trim) == Some("auto") => (b, b),
-                    _ => return None,
+                    (Some(a), None) => (a, a),
+                    (None, Some(b)) => (b, b),
+                    (None, None) => return None,
                 };
+                if rx <= 0.0 || ry <= 0.0 {
+                    return None;
+                }
                 Path::ellipse(len("cx", vp.w).unwrap_or(0.0), len("cy", vp.h).unwrap_or(0.0), rx, ry)
             }
             "line" => {
@@ -1886,7 +2033,18 @@ impl Builder<'_, '_> {
                 content
             }
         };
-        let transform = attr("patternTransform").and_then(Transform::parse).unwrap_or_default();
+        // A non-invertible transform is ignored (undefined in the spec).
+        let transform = attr("patternTransform")
+            .and_then(Transform::parse)
+            .filter(|t| t.invert().is_some())
+            .unwrap_or_default();
+        // transform-origin: the bounding box for objectBoundingBox patterns
+        // (the tile is already in user space), the viewport otherwise.
+        let (reference, offset) = match (bbox_units, bbox) {
+            (true, Some(b)) => ((b.width(), b.height()), (b.x0, b.y0)),
+            _ => ((vp.w, vp.h), (0.0, 0.0)),
+        };
+        let transform = with_origin(transform, doc.prop(id, "transform-origin"), reference, offset);
         Some(Paint::Pattern(PatternPaint {
             tile: Rect::from_xywh(x, y, w, h),
             transform,
@@ -1970,7 +2128,15 @@ impl Builder<'_, '_> {
         };
 
         let bbox_units = attr("gradientUnits").map(str::trim) != Some("userSpaceOnUse");
-        let gt = attr("gradientTransform").and_then(Transform::parse).unwrap_or_default();
+        // A non-invertible transform is ignored (undefined in the spec).
+        let gt = attr("gradientTransform")
+            .and_then(Transform::parse)
+            .filter(|t| t.invert().is_some())
+            .unwrap_or_default();
+        // transform-origin is resolved in gradient space: the unit square for
+        // objectBoundingBox gradients, the viewport otherwise.
+        let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
+        let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
@@ -2128,6 +2294,10 @@ impl Builder<'_, '_> {
         if self.clip_stack.contains(&clip_id) || self.clip_stack.len() > 32 {
             return ClipPath::default(); // cyclic: clip everything
         }
+        let top = self.clip_stack.is_empty();
+        if top {
+            self.clip_shapes = 0;
+        }
         self.clip_stack.push(clip_id);
         let doc = self.doc;
         let mut base = *t * self.transform_attr(clip_id);
@@ -2151,6 +2321,7 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 let ct = base * self.transform_attr(child);
+                let start = shapes.len();
                 match doc.name(child) {
                     "use" => {
                         let Some(target) = doc.href(child).and_then(|h| doc.resolve_fragment(h)) else {
@@ -2167,6 +2338,28 @@ impl Builder<'_, '_> {
                     }
                     _ => self.push_clip_geometry(child, &cstyle, ct, vp, &mut shapes),
                 }
+                let added = shapes.len() - start;
+                self.clip_shapes = self.clip_shapes.saturating_add(added);
+                // A child's own clip-path, in the child's user space.
+                if added > 0
+                    && let Some(own) = doc
+                        .prop(child, "clip-path")
+                        .and_then(parse_url)
+                        .and_then(|(target, _)| doc.resolve_fragment(target))
+                        .filter(|&c| doc.name(c) == "clipPath")
+                {
+                    let own = Arc::new(self.build_clip(own, child, &ct, vp));
+                    let copies = clip_size(&own).saturating_mul(added);
+                    self.clip_shapes = self.clip_shapes.saturating_add(copies);
+                    if self.clip_shapes <= MAX_CLIP_SHAPES {
+                        for s in &mut shapes[start..] {
+                            s.clip = Some(Arc::clone(&own));
+                        }
+                    }
+                }
+                if self.clip_shapes > MAX_CLIP_SHAPES || !self.spend() {
+                    break;
+                }
             }
         }
         let nested = doc
@@ -2176,6 +2369,10 @@ impl Builder<'_, '_> {
             .filter(|&c| doc.name(c) == "clipPath")
             .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
         self.clip_stack.pop();
+        if self.clip_shapes > MAX_CLIP_SHAPES {
+            // Over budget: clip everything rather than reveal.
+            return ClipPath::default();
+        }
         ClipPath { shapes, clip: nested }
     }
 
@@ -2199,7 +2396,7 @@ impl Builder<'_, '_> {
                 let png = uri.data.starts_with(b"\x89PNG");
                 if png || uri.mime == "image/png" {
                     crate::image::decode_png(&uri.data).map(|p| ImageSource::Raster(Arc::new(p)))
-                } else if uri.mime == "image/svg+xml" {
+                } else if uri.mime == "image/svg+xml" || (uri.mime == "text/plain" && looks_like_svg(&uri.data)) {
                     if self.image_depth > 0 {
                         return None; // SVG images inside SVG images are not rendered
                     }
@@ -2264,6 +2461,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
                         transform: t,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -2413,6 +2611,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(0.0, 0.0, mw, mh, 0.0, 0.0)),
                         transform: viewport,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -2456,7 +2655,13 @@ impl Builder<'_, '_> {
             .node_bbox(id, vp, depth)
             .filter(|b| b.width() >= 0.0 && b.height() >= 0.0);
         let mut chain = FilterChain::default();
-        for (name, args) in split_functions(value)? {
+        let funcs = split_functions(value)?;
+        // CSS: one malformed filter function makes the whole property
+        // invalid, so no filter applies.
+        if !funcs.iter().all(|&(name, args)| css_filter_syntax_ok(name, args)) {
+            return Some(None);
+        }
+        for (name, args) in funcs {
             if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
                 return None;
             }
@@ -2997,6 +3202,7 @@ impl Builder<'_, '_> {
             path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
             transform: *t,
             rule: FillRule::NonZero,
+            clip: None,
         };
         let kind = match doc.prop(mask_id, "mask-type").map(str::trim) {
             Some("alpha") => MaskKind::Alpha,
@@ -3026,6 +3232,7 @@ impl Builder<'_, '_> {
             region: Some(region),
             commands,
             mask: nested,
+            linear_rgb: doc.prop(mask_id, "color-interpolation").map(str::trim) == Some("linearRGB"),
         }
     }
 
@@ -3037,6 +3244,7 @@ impl Builder<'_, '_> {
                     path,
                     transform: t,
                     rule: style.clip_rule,
+                    clip: None,
                 });
             }
         } else if name == "text" {
@@ -3045,6 +3253,7 @@ impl Builder<'_, '_> {
                     path: Arc::new(path),
                     transform: t,
                     rule: FillRule::NonZero,
+                    clip: None,
                 });
             }
         }

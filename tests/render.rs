@@ -1170,3 +1170,253 @@ fn large_coordinate_offsets_stay_precise() {
     assert_eq!(px(&pm, 100, 200)[3], 0);
     assert_eq!(px(&pm, 310, 200)[3], 0);
 }
+
+#[test]
+fn gradient_stops_interpolate_unpremultiplied() {
+    // Transparent white fading to opaque blue: half-way the color is the
+    // mean of white and blue (light blue) at 50% alpha, not pure blue.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="101" height="1"><linearGradient id="g" gradientUnits="userSpaceOnUse" x2="101">
+                 <stop offset="0" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="blue"/>
+               </linearGradient><rect width="101" height="1" fill="url(#g)"/></svg>"#
+        ),
+        101,
+        1,
+    );
+    assert!(near(px(&pm, 50, 0), [128, 128, 255, 128], 3), "{:?}", px(&pm, 50, 0));
+}
+
+#[test]
+fn css_only_properties_ignore_attributes() {
+    // `mix-blend-mode` and `isolation` are CSS properties, not presentation
+    // attributes: as attributes they must have no effect.
+    let mk = |attr: &str| {
+        let pm = render(
+            &format!(
+                r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="yellow"/><rect width="1" height="1" fill="blue" {attr}/></svg>"#
+            ),
+            1,
+            1,
+        );
+        px(&pm, 0, 0)
+    };
+    assert_eq!(
+        mk(r#"mix-blend-mode="multiply""#),
+        [0, 0, 255, 255],
+        "attribute ignored"
+    );
+    assert_eq!(
+        mk(r#"style="mix-blend-mode: multiply""#),
+        [0, 0, 0, 255],
+        "property applies"
+    );
+    // An `isolation` attribute does not isolate: the child still blends
+    // with the backdrop outside the group.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="1" height="1"><rect width="1" height="1" fill="yellow"/><g isolation="isolate"><rect width="1" height="1" fill="blue" style="mix-blend-mode: multiply"/></g></svg>"#
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 0, 255]);
+}
+
+#[test]
+fn transform_origin_keywords_and_paint_servers() {
+    // One-value `center` centers on both axes; `bottom` alone sets y.
+    let rotate = |origin: &str| {
+        render(
+            &format!(
+                r#"<svg {SVG} width="20" height="20"><rect x="8" y="8" width="4" height="2" transform="rotate(180)" transform-origin="{origin}"/></svg>"#
+            ),
+            20,
+            20,
+        )
+    };
+    // rotate(180) around (10, 10): (8..12, 8..10) -> (8..12, 10..12)
+    let c = rotate("center");
+    assert_eq!(px(&c, 10, 11)[3], 255);
+    assert_eq!(px(&c, 10, 9)[3], 0);
+    // around (10, 20) ("bottom" = center bottom): -> (8..12, 30..32), off canvas
+    assert!(rotate("bottom").data().iter().all(|&b| b == 0));
+    // around (0, 10) ("left"): -> (-12..-8, 10..12), off canvas
+    assert!(rotate("left").data().iter().all(|&b| b == 0));
+    // keyword order may be swapped: "top left" == "left top" == (0, 0)
+    assert_eq!(rotate("top left"), rotate("left top"));
+
+    // On a gradient in bounding-box units, "center" is the middle of the box:
+    // a horizontal ramp flipped by scale(-1, 1) around it runs right to left.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="10" height="1"><linearGradient id="g" gradientTransform="scale(-1 1)" transform-origin="center">
+                 <stop offset="0" stop-color="black"/><stop offset="1" stop-color="white"/></linearGradient>
+               <rect width="10" height="1" fill="url(#g)"/></svg>"#
+        ),
+        10,
+        1,
+    );
+    assert!(
+        px(&pm, 0, 0)[0] > 200 && px(&pm, 9, 0)[0] < 55,
+        "{:?} {:?}",
+        px(&pm, 0, 0),
+        px(&pm, 9, 0)
+    );
+}
+
+#[test]
+fn ellipse_auto_radius() {
+    // A missing or negative radius is `auto` (SVG 2) and takes the other one.
+    for e in [r#"rx="5""#, r#"ry="5""#, r#"rx="-1" ry="5""#, r#"rx="5" ry="auto""#] {
+        let pm = render(
+            &format!(r#"<svg width="20" height="20"><ellipse cx="10" cy="10" {e}/></svg>"#),
+            20,
+            20,
+        );
+        assert_eq!(px(&pm, 10, 10)[3], 255, "{e}");
+        assert_eq!(px(&pm, 10, 6)[3], 255, "{e}");
+        assert_eq!(px(&pm, 6, 10)[3], 255, "{e}");
+        assert_eq!(px(&pm, 10, 2)[3], 0, "{e}");
+        assert_eq!(px(&pm, 2, 10)[3], 0, "{e}");
+    }
+    // No radius at all, both negative, or an explicit zero: nothing.
+    for e in ["", r#"rx="-1" ry="-1""#, r#"rx="0" ry="5""#, r#"rx="5" ry="0""#] {
+        let pm = render(
+            &format!(r#"<svg width="20" height="20"><ellipse cx="10" cy="10" {e}/></svg>"#),
+            20,
+            20,
+        );
+        assert_eq!(alpha_sum(&pm), 0.0, "{e}");
+    }
+}
+
+#[test]
+fn symbol_group_effects_apply() {
+    let svg = r##"<svg width="10" height="10"><symbol id="s" opacity="0.5"><rect width="10" height="10" fill="#000"/></symbol><use href="#s"/></svg>"##;
+    let a = px(&render(svg, 10, 10), 5, 5)[3];
+    assert!((126..=129).contains(&a), "{a}");
+    let svg = r##"<svg width="10" height="10"><clipPath id="c"><rect width="5" height="10"/></clipPath><symbol id="s" clip-path="url(#c)"><rect width="10" height="10"/></symbol><use href="#s"/></svg>"##;
+    let pm = render(svg, 10, 10);
+    assert_eq!(px(&pm, 2, 5)[3], 255);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}
+
+#[test]
+fn invalid_filter_function_list_is_ignored() {
+    let draw = |f: &str| {
+        let svg = format!(
+            r#"<svg width="10" height="10"><rect width="10" height="10" fill="rgb(46,139,87)" filter="{f}"/></svg>"#
+        );
+        px(&render(&svg, 10, 10), 5, 5)
+    };
+    let plain = [46, 139, 87, 255];
+    for f in [
+        "hue-rotate(45)",
+        "grayscale() hue-rotate(random) opacity(0.5)",
+        "opacity(-1)",
+        "frobnicate(1)",
+        "blur(-2)",
+        "drop-shadow()",
+        "drop-shadow(4)",
+        "drop-shadow(red, 1, 2)",
+        "drop-shadow(1 2 3 4)",
+        "drop-shadow(1 2 red blue)",
+    ] {
+        assert!(near(draw(f), plain, 1), "{f}: {:?}", draw(f));
+    }
+    for f in [
+        "hue-rotate(45deg)",
+        "grayscale()",
+        "opacity(50%)",
+        "hue-rotate(0) invert()",
+        "drop-shadow(1 2 3 red) invert()",
+    ] {
+        assert!(!near(draw(f), plain, 4), "{f}");
+    }
+}
+
+#[test]
+fn singular_paint_server_transforms_are_ignored() {
+    let svg = r##"<svg width="10" height="10"><linearGradient id="g" gradientTransform="matrix(0 0 0 0 0 0)"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient><rect width="10" height="10" fill="url(#g)"/></svg>"##;
+    let pm = render(svg, 10, 10);
+    assert!(px(&pm, 0, 5)[0] > 200 && px(&pm, 9, 5)[2] > 200);
+    let svg = r##"<svg width="10" height="10"><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="scale(0)"><rect width="10" height="10" fill="#0f0"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
+    assert!(near(px(&render(svg, 10, 10), 5, 5), [0, 255, 0, 255], 1));
+}
+
+#[test]
+fn mask_color_interpolation_linear_rgb() {
+    let draw = |ci: &str| {
+        let svg = format!(
+            r##"<svg width="10" height="10"><mask id="m" {ci}><rect width="10" height="10" fill="rgb(128,128,128)"/></mask><rect width="10" height="10" mask="url(#m)"/></svg>"##
+        );
+        px(&render(&svg, 10, 10), 5, 5)[3]
+    };
+    assert!((126..=130).contains(&draw("")), "{}", draw(""));
+    assert!((126..=130).contains(&draw(r#"color-interpolation="sRGB""#)));
+    // sRGB 128 is 21.6% linear light.
+    let lin = draw(r#"color-interpolation="linearRGB""#);
+    assert!((53..=57).contains(&lin), "{lin}");
+}
+
+#[test]
+fn root_transform_applies_after_view_box_about_center() {
+    // scale(0.5) about the canvas center: the 20×20 canvas content shrinks to 5..15.
+    let svg = r#"<svg width="20" height="20" viewBox="0 0 10 10" transform="scale(0.5)"><rect width="10" height="10"/></svg>"#;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 4, 10)[3], 0);
+    assert_eq!(px(&pm, 6, 10)[3], 255);
+    assert_eq!(px(&pm, 14, 14)[3], 255);
+    assert_eq!(px(&pm, 16, 10)[3], 0);
+    let svg = r#"<svg width="20" height="20" transform="translate(5 0)" transform-origin="0 0"><rect width="5" height="5"/></svg>"#;
+    let pm = render(svg, 40, 40);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+    assert_eq!(px(&pm, 15, 5)[3], 255);
+}
+
+#[test]
+fn nested_svg_transform_applies() {
+    let svg = r#"<svg width="20" height="20"><svg width="5" height="5" transform="translate(10 10)"><rect width="10" height="10"/></svg></svg>"#;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 2, 2)[3], 0);
+    assert_eq!(px(&pm, 12, 12)[3], 255);
+    assert_eq!(px(&pm, 16, 16)[3], 0); // clipped to the 5×5 viewport
+}
+
+#[test]
+fn use_of_svg_keeps_its_position() {
+    let svg = r##"<svg width="20" height="20"><defs><svg id="s" x="10" y="10" width="5" height="5"><rect width="20" height="20"/></svg></defs><use href="#s" width="8" height="8"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+    assert_eq!(px(&pm, 11, 11)[3], 255);
+    assert_eq!(px(&pm, 17, 17)[3], 255); // use width/height override the svg's
+    assert_eq!(px(&pm, 19, 19)[3], 0);
+}
+
+#[test]
+fn clip_path_on_clip_path_children() {
+    // Each child is clipped to the top half of its own bounding box.
+    let svg = r##"<svg width="20" height="20"><clipPath id="half" clipPathUnits="objectBoundingBox"><rect width="1" height="0.5"/></clipPath><clipPath id="c"><rect width="8" height="20" clip-path="url(#half)"/><rect x="12" width="8" height="20" clip-path="url(#half)"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 4, 5)[3], 255);
+    assert_eq!(px(&pm, 16, 5)[3], 255);
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+    assert_eq!(px(&pm, 4, 15)[3], 0);
+    assert_eq!(px(&pm, 16, 15)[3], 0);
+    // A child clipped by an empty clip path contributes nothing.
+    let svg = r##"<svg width="20" height="20"><clipPath id="e"/><clipPath id="c"><rect width="20" height="20" clip-path="url(#e)"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
+    assert_eq!(alpha_sum(&render(svg, 20, 20)), 0.0);
+}
+
+#[test]
+fn untyped_data_uri_svg_image_is_sniffed() {
+    let inner = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10'/%3E%3C/svg%3E";
+    for uri in [format!("data:,{inner}"), format!("data:image/svg+xml,{inner}")] {
+        let svg = format!(r#"<svg width="10" height="10"><image width="10" height="10" href="{uri}"/></svg>"#);
+        assert_eq!(px(&render(&svg, 10, 10), 5, 5)[3], 255, "{uri}");
+    }
+    // Plain text is not an image.
+    let svg = r#"<svg width="10" height="10"><image width="10" height="10" href="data:,hello%20svg"/></svg>"#;
+    assert_eq!(alpha_sum(&render(svg, 10, 10)), 0.0);
+}
