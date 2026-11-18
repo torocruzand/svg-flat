@@ -321,6 +321,9 @@ pub struct LinearGradient {
     pub transform: Transform,
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
+    /// Interpolate stops in linear light (`color-interpolation: linearRGB`)
+    /// instead of sRGB.
+    pub linear_rgb: bool,
 }
 
 /// A (two-point conical) radial gradient; see [`LinearGradient`] for the
@@ -349,6 +352,9 @@ pub struct RadialGradient {
     pub transform: Transform,
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
+    /// Interpolate stops in linear light (`color-interpolation: linearRGB`)
+    /// instead of sRGB.
+    pub linear_rgb: bool,
 }
 
 /// Maximum nesting of markers (a marker whose content has markers …).
@@ -942,6 +948,7 @@ impl LinearGradient {
             spread: SpreadMethod::Pad,
             transform: Transform::IDENTITY,
             opacity: 1.0,
+            linear_rgb: false,
         }
     }
 }
@@ -961,6 +968,7 @@ impl RadialGradient {
             spread: SpreadMethod::Pad,
             transform: Transform::IDENTITY,
             opacity: 1.0,
+            linear_rgb: false,
         }
     }
 }
@@ -2137,6 +2145,7 @@ impl Builder<'_, '_> {
         // objectBoundingBox gradients, the viewport otherwise.
         let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
         let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
+        let linear_rgb = doc.prop(id, "color-interpolation").map(str::trim) == Some("linearRGB");
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
@@ -2171,6 +2180,7 @@ impl Builder<'_, '_> {
                 spread,
                 transform,
                 opacity,
+                linear_rgb,
             }))
         } else {
             let cx = coord("cx", pct(50.0), vp.w);
@@ -2201,6 +2211,7 @@ impl Builder<'_, '_> {
                 spread,
                 transform,
                 opacity,
+                linear_rgb,
             }))
         }
     }

@@ -1457,3 +1457,18 @@ fn media_prefers_color_scheme() {
         .render_rgba(4, 4, Color::BLACK);
     assert_eq!(px(&dark, 2, 2), [255, 255, 255, 255]);
 }
+
+#[test]
+fn gradient_color_interpolation_linear_rgb() {
+    let draw = |ci: &str| {
+        let svg = format!(
+            r##"<svg width="101" height="1"><linearGradient id="g" gradientUnits="userSpaceOnUse" x2="101" {ci}><stop stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient><rect width="101" height="1" fill="url(#g)"/></svg>"##
+        );
+        px(&render(&svg, 101, 1), 50, 0)[0]
+    };
+    let srgb = draw("");
+    assert!((125..=130).contains(&srgb), "{srgb}");
+    // Halfway in linear light is sRGB 188.
+    let lin = draw(r#"color-interpolation="linearRGB""#);
+    assert!((185..=191).contains(&lin), "{lin}");
+}
