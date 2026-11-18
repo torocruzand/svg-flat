@@ -1,0 +1,176 @@
+//! Grammar-based and mutation fuzzer for svg4rust (std only, never published).
+//!
+//! Generates random SVG documents from a grammar covering every supported
+//! element, attribute family and CSS feature, mutates half of them at the
+//! byte level, then parses, flattens and renders each one. Any panic, or a
+//! single input slower than the threshold, is saved and makes the run fail.
+//! Run in release mode with overflow checks (see `Cargo.toml`):
+//!
+//! ```sh
+//! cd fuzz && cargo run --release -- [iterations] [seed] [output-dir]
+//! ```
+use std::fmt::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Duration, Instant};
+use svg4rust::{Color, RenderOptions, SvgDocument};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+    fn below(&mut self, n: usize) -> usize { (self.next() % n.max(1) as u64) as usize }
+    fn chance(&mut self, p: u32) -> bool { self.below(100) < p as usize }
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str { xs[self.below(xs.len())] }
+}
+
+const NUMS: &[&str] = &["0", "1", "-1", "0.5", ".5", "1e38", "-1e38", "3.4e39", "1e-40", "NaN", "inf", "-0", "1e", "+.e1", "99999999999999999999", "50%", "10px", "2em", "1in", "-5mm", "", " ", "1,2", "1 2 3"];
+const COLORS: &[&str] = &["red", "#f00", "#ff000080", "rgb(1,2,3)", "rgba(1,2,3,.5)", "hsl(120 100% 50% / 50%)", "currentColor", "none", "url(#g)", "url(#c) red", "url(#missing)", "url(#p)", "transparent", "#ggg", "rgb(", "url(", "inherit"];
+const TAGS: &[&str] = &["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "svg", "symbol", "defs", "clipPath", "linearGradient", "radialGradient", "stop", "text", "tspan", "textPath", "a", "switch", "style", "mask", "pattern", "marker", "image", "filter", "feGaussianBlur", "feOffset", "feFlood", "feColorMatrix", "feComponentTransfer", "feFuncR", "feFuncA", "feComposite", "feMerge", "feMergeNode", "feBlend", "feMorphology", "feTile", "feDropShadow", "feTurbulence", "feConvolveMatrix", "feDisplacementMap", "feDiffuseLighting", "foo"];
+const IDS: &[&str] = &["g", "c", "p", "s", "u", "x"];
+
+fn num(r: &mut Rng) -> String {
+    if r.chance(70) { format!("{}", (r.next() % 2000) as f32 / 10.0 - 50.0) } else { r.pick(NUMS).to_string() }
+}
+
+fn path_data(r: &mut Rng) -> String {
+    let mut d = String::from("M");
+    for _ in 0..r.below(12) {
+        let c = r.pick(&["M", "m", "L", "l", "H", "h", "V", "v", "C", "c", "S", "s", "Q", "q", "T", "t", "A", "a", "Z", "z", ",", " "]);
+        d.push_str(c);
+        for _ in 0..r.below(8) { let _ = write!(d, "{} ", num(r)); }
+        if r.chance(10) { d.push_str(r.pick(&["0", "1", "2", "01"])); }
+    }
+    d
+}
+
+fn attrs(r: &mut Rng, tag: &str) -> String {
+    let mut a = String::new();
+    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow"];
+    for _ in 0..r.below(6) {
+        let name = pool[r.below(pool.len())];
+        let val = match name {
+            "fill" | "stroke" | "color" | "stop-color" => r.pick(COLORS).to_string(),
+            "transform" | "gradientTransform" => format!("{}({} {} {})", r.pick(&["translate", "scale", "rotate", "skewX", "skewY", "matrix", "bogus"]), num(r), num(r), num(r)),
+            "viewBox" => format!("{} {} {} {}", num(r), num(r), num(r), num(r)),
+            "clip-path" | "mask" | "marker-start" | "marker-mid" | "marker-end" => format!("url(#{})", r.pick(IDS)),
+            "filter" => r.pick(&["url(#f)", "url(#g) blur(2px)", "drop-shadow(1px 2px 3px red)", "grayscale(1) invert(50%)", "url(#missing)", "blur(1e30px)", "hue-rotate(1turn) sepia(2)"]).to_string(),
+            "in" | "in2" => r.pick(&["SourceGraphic", "SourceAlpha", "r1", "r2", "BackgroundImage", ""]).to_string(),
+            "result" => r.pick(&["r1", "r2"]).to_string(),
+            "operator" => r.pick(&["over", "in", "out", "atop", "xor", "arithmetic", "erode", "dilate"]).to_string(),
+            "type" => r.pick(&["matrix", "saturate", "hueRotate", "luminanceToAlpha", "table", "discrete", "linear", "gamma", "fractalNoise", "turbulence"]).to_string(),
+            "orient" => r.pick(&["auto", "auto-start-reverse", "45deg", "1turn", "x"]).to_string(),
+            "paint-order" => r.pick(&["stroke", "markers fill", "normal", "fill fill"]).to_string(),
+            "mix-blend-mode" => r.pick(&["multiply", "hue", "color-burn", "soft-light", "x"]).to_string(),
+            "systemLanguage" => r.pick(&["en", "fr, en-US", ""]).to_string(),
+            "style" => format!("fill:{};stroke-width:{};opacity:{}", r.pick(COLORS), num(r), num(r)),
+            "stroke-dasharray" => format!("{} {} {}", num(r), num(r), num(r)),
+            "stroke-linejoin" => r.pick(&["miter", "round", "bevel", "arcs", "x"]).to_string(),
+            "stroke-linecap" => r.pick(&["butt", "round", "square", "x"]).to_string(),
+            "gradientUnits" | "clipPathUnits" => r.pick(&["userSpaceOnUse", "objectBoundingBox", "x"]).to_string(),
+            "spreadMethod" => r.pick(&["pad", "reflect", "repeat"]).to_string(),
+            "class" => r.pick(&["a", "b", "a b", ""]).to_string(),
+            _ => num(r),
+        };
+        let _ = write!(a, " {name}=\"{}\"", val.replace('"', "'"));
+    }
+    match tag {
+        "path" => { let _ = write!(a, " d=\"{}\"", path_data(r)); }
+        "polyline" | "polygon" => { let _ = write!(a, " points=\"{} {} {} {} {} {}\"", num(r), num(r), num(r), num(r), num(r), num(r)); }
+        "use" | "textPath" => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
+        "image" => { let _ = write!(a, " href=\"{}\"", r.pick(&["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'/%3E%3C/svg%3E", "data:image/png;base64,iVBOR", "data:,x", "http://x/y.png"])); }
+        "linearGradient" | "radialGradient" if r.chance(30) => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
+        _ => {}
+    }
+    if r.chance(30) { let _ = write!(a, " id=\"{}\"", r.pick(IDS)); }
+    a
+}
+
+fn element(r: &mut Rng, out: &mut String, depth: usize) {
+    let tag = r.pick(TAGS);
+    if tag == "style" {
+        let _ = write!(out, "<style>.a{{fill:{}}} #{} {{stroke:{} !important}} g > rect.b + circle, * ~ [x^='1'], :first-child:empty {{ opacity: {}; transform: rotate({}deg) }} g g g g g g * {{ filter: blur(1px) }} @media x {{ g {{ }} }}</style>", r.pick(COLORS), r.pick(IDS), r.pick(COLORS), num(r), num(r));
+        return;
+    }
+    let a = attrs(r, tag);
+    if depth > 6 || r.chance(40) {
+        let _ = write!(out, "<{tag}{a}/>");
+        return;
+    }
+    let _ = write!(out, "<{tag}{a}>");
+    for _ in 0..r.below(5) {
+        if r.chance(15) { out.push_str(r.pick(&["text &amp; ", "&#x41;", "&#0;", "&bogus;", "<![CDATA[x]]>", "<!-- c -->"])); }
+        element(r, out, depth + 1);
+    }
+    let _ = write!(out, "</{tag}>");
+}
+
+fn generate(r: &mut Rng) -> String {
+    let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">"#);
+    for _ in 0..r.below(8) + 1 { element(r, &mut s, 0); }
+    s.push_str("</svg>");
+    s
+}
+
+fn mutate(r: &mut Rng, s: &str) -> Vec<u8> {
+    let mut b = s.as_bytes().to_vec();
+    let alphabet = b"<>/=\"' #-.0123456789eEMmLlCcAaZz(),;:%&!?[]";
+    for _ in 0..r.below(8) + 1 {
+        if b.is_empty() { break; }
+        let pos = r.below(b.len());
+        match r.below(5) {
+            0 => b[pos] = alphabet[r.below(alphabet.len())],
+            1 => { b.remove(pos); }
+            2 => b.insert(pos, alphabet[r.below(alphabet.len())]),
+            3 => { let end = (pos + r.below(16)).min(b.len()); let chunk = b[pos..end].to_vec(); let at = r.below(b.len()); for (i, c) in chunk.into_iter().enumerate() { b.insert(at + i, c); } }
+            _ => b[pos] = r.next() as u8,
+        }
+    }
+    b
+}
+
+/// Inputs slower than this are saved and fail the run.
+const SLOW: Duration = Duration::from_secs(2);
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let iters: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let seed: u64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);
+    let outdir = args.get(3).cloned().unwrap_or_else(|| "fuzz-findings".to_string());
+    std::fs::create_dir_all(&outdir).expect("create output directory");
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    std::panic::set_hook(Box::new(|_| {}));
+    let (mut crashes, mut slow, mut parsed_ok) = (0u64, 0u64, 0u64);
+    let mut slowest = Duration::ZERO;
+    for i in 0..iters {
+        let base = generate(&mut r);
+        let input: Vec<u8> = if r.chance(50) { base.into_bytes() } else { mutate(&mut r, &base) };
+        let size = [1u32, 7, 32, 64][r.below(4)];
+        let t = Instant::now();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(doc) = SvgDocument::from_bytes(&input) {
+                let _ = doc.flatten(size, size, Color::BLACK);
+                let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default());
+                true
+            } else {
+                false
+            }
+        }));
+        let el = t.elapsed();
+        slowest = slowest.max(el);
+        if el > SLOW {
+            slow += 1;
+            std::fs::write(format!("{outdir}/slow-{seed}-{i}.svg"), &input).expect("write finding");
+        }
+        match res {
+            Ok(true) => parsed_ok += 1,
+            Ok(false) => {}
+            Err(_) => {
+                crashes += 1;
+                std::fs::write(format!("{outdir}/crash-{seed}-{i}.svg"), &input).expect("write finding");
+            }
+        }
+    }
+    println!("seed {seed}: iterations {iters}, parsed {parsed_ok}, crashes {crashes}, slow {slow}, slowest {slowest:?}");
+    if crashes > 0 || slow > 0 {
+        std::process::exit(1);
+    }
+}
