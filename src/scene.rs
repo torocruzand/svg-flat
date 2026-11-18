@@ -776,6 +776,11 @@ fn looks_like_svg(data: &[u8]) -> bool {
     text.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && text.windows(4).any(|w| w == b"<svg")
 }
 
+/// Maximum nesting of `feImage` content (an `feImage` showing an element
+/// whose own filter uses `feImage` …). Each filter renders at most
+/// `filter::MAX_FE_IMAGES` images, so this bounds the sub-renders at 16.
+const MAX_FE_IMAGE_NESTING: usize = 2;
+
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
 
@@ -1114,6 +1119,8 @@ struct Builder<'d, 'o> {
     options: RenderOptions<'o>,
     /// Nesting of SVG documents rendered as images (only one level allowed).
     image_depth: usize,
+    /// Nesting of `feImage` content (capped at `MAX_FE_IMAGE_NESTING`).
+    fe_image_depth: usize,
     image_cache: HashMap<NodeId, Option<ImageSource>>,
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
@@ -1173,6 +1180,7 @@ fn build_scene_at(
     let mut b = Builder {
         options: *options,
         image_depth,
+        fe_image_depth: 0,
         image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
@@ -2456,6 +2464,19 @@ impl Builder<'_, '_> {
             .attr(id, "preserveAspectRatio")
             .map(AspectRatio::parse)
             .unwrap_or_default();
+        self.place_image(source, Rect::from_xywh(x, y, w, h), ar, t, style.smooth_images);
+    }
+
+    /// Emits an image fitted into `rect` (user space) by `ar`.
+    fn place_image(&mut self, source: ImageSource, rect: Rect, ar: AspectRatio, t: Transform, smooth: bool) {
+        let (iw, ih) = match &source {
+            ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
+            ImageSource::Svg(d) => d.size(),
+        };
+        let (x, y, w, h) = (rect.x0, rect.y0, rect.width(), rect.height());
+        if !(iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return;
+        }
         let vb = ViewBox {
             x: 0.0,
             y: 0.0,
@@ -2488,7 +2509,7 @@ impl Builder<'_, '_> {
                     self.commands.push(SceneCommand::Image(ImageCommand {
                         image,
                         transform: placement,
-                        smooth: style.smooth_images,
+                        smooth,
                     }));
                 }
             }
@@ -2682,7 +2703,7 @@ impl Builder<'_, '_> {
                     .doc
                     .resolve_fragment(target)
                     .filter(|&f| self.doc.name(f) == "filter")?;
-                self.filter_element(fid, bbox, vp, &mut chain)?;
+                self.filter_element(fid, bbox, t, vp, &mut chain)?;
             } else {
                 self.css_filter_function(name, args, bbox, &mut chain)?;
             }
@@ -2698,7 +2719,14 @@ impl Builder<'_, '_> {
     }
 
     /// Appends the primitives of a `<filter>` element to the chain.
-    fn filter_element(&mut self, fid: NodeId, bbox: Option<Rect>, vp: Viewport, chain: &mut FilterChain) -> Option<()> {
+    fn filter_element(
+        &mut self,
+        fid: NodeId,
+        bbox: Option<Rect>,
+        t: &Transform,
+        vp: Viewport,
+        chain: &mut FilterChain,
+    ) -> Option<()> {
         if !self.spend() {
             return None;
         }
@@ -3055,6 +3083,8 @@ impl Builder<'_, '_> {
                         y_channel: channel("yChannelSelector"),
                     }
                 }
+                // Built below, once the subregion is known.
+                "feImage" => FilterKind::Unsupported,
                 n if n.starts_with("fe") => FilterKind::Unsupported,
                 _ => continue,
             };
@@ -3072,6 +3102,11 @@ impl Builder<'_, '_> {
                 sub("width", region.width(), vp.w, 0.0, b.width()),
                 sub("height", region.height(), vp.h, 0.0, b.height()),
             );
+            let kind = if doc.name(fe) == "feImage" {
+                self.fe_image(fe, subregion, t, vp)
+            } else {
+                kind
+            };
             let linear = match doc.prop(fe, "color-interpolation-filters").map(str::trim) {
                 Some("sRGB") => false,
                 Some("linearRGB") => true,
@@ -3087,6 +3122,43 @@ impl Builder<'_, '_> {
             }
         }
         Some(())
+    }
+
+    /// The content of an `feImage`: a referenced element, rendered like
+    /// `<use>` in the filtered element's user space, or an embedded image
+    /// fitted into the subregion. Nesting is capped at
+    /// `MAX_FE_IMAGE_NESTING` (deeper `feImage`s are transparent).
+    fn fe_image(&mut self, fe: NodeId, sub: Rect, t: &Transform, vp: Viewport) -> FilterKind {
+        if self.fe_image_depth >= MAX_FE_IMAGE_NESTING || !self.spend() {
+            return FilterKind::Unsupported;
+        }
+        let doc = self.doc;
+        let saved = core::mem::take(&mut self.commands);
+        self.fe_image_depth += 1;
+        match doc.href(fe).map(str::trim) {
+            Some(h) if h.starts_with('#') => {
+                if let Some(target) = doc.resolve_fragment(h) {
+                    // Placed at the subregion origin (as resvg and browsers do).
+                    let style = Style::initial(self.current_color);
+                    let depth = self.cur_depth + 1;
+                    self.render_node(target, &style, *t * Transform::translate(sub.x0, sub.y0), vp, depth);
+                }
+            }
+            Some(_) => {
+                if let Some(source) = self.image_source(fe) {
+                    let ar = doc
+                        .attr(fe, "preserveAspectRatio")
+                        .map(AspectRatio::parse)
+                        .unwrap_or_default();
+                    let smooth = doc.prop(fe, "image-rendering").map(str::trim) != Some("optimizeSpeed");
+                    self.place_image(source, sub, ar, *t, smooth);
+                }
+            }
+            None => {}
+        }
+        self.fe_image_depth -= 1;
+        let commands = core::mem::replace(&mut self.commands, saved);
+        FilterKind::Image { commands }
     }
 
     /// Appends a CSS filter function (`blur()`, `drop-shadow()`, …).

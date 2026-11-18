@@ -254,3 +254,23 @@ fn nth_child_on_wide_sibling_lists_is_linear() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     let _ = doc.render_rgba(8, 8, Color::BLACK);
 }
+
+/// feImage fan-out: 64 feImages per filter, each showing a group whose own
+/// filter has 64 more, over a heavy group. Draw budgets, the per-filter
+/// image cap and the nesting cap keep it bounded.
+#[test]
+fn fe_image_fan_out_is_bounded() {
+    let mut svg = String::from(r#"<svg width="64" height="64"><defs><g id="heavy">"#);
+    svg.push_str(&r#"<rect width="64" height="64" fill="green"/>"#.repeat(2000));
+    svg.push_str(r#"</g><filter id="inner">"#);
+    svg.push_str(&r##"<feImage href="#heavy"/>"##.repeat(64));
+    svg.push_str(r##"</filter><g id="mid" filter="url(#inner)"><use href="#heavy"/></g><filter id="outer">"##);
+    svg.push_str(&r##"<feImage href="#mid"/>"##.repeat(64));
+    svg.push_str(r#"</filter></defs><rect width="64" height="64" filter="url(#outer)"/></svg>"#);
+    let opts = ParseOptions::default().max_expanded_nodes(usize::MAX);
+    let doc = SvgDocument::parse_with_options(&svg, &opts).unwrap();
+    let start = std::time::Instant::now();
+    let pm = doc.render_rgba(64, 64, Color::BLACK);
+    assert_eq!(pm.width(), 64);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

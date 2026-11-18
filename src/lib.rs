@@ -794,7 +794,16 @@ impl SvgDocument {
                         slot.push(t);
                     }
                 }
-                "image" | "a" | "script" | "feImage" => {}
+                // feImage renders a local element (an edge, so cycles are
+                // caught); like <image>, other targets are never fetched.
+                "feImage" => {
+                    if let Some(h) = self.href(id).map(str::trim).filter(|h| h.starts_with('#'))
+                        && let Some(t) = self.check_ref(h)?
+                    {
+                        slot.push(t);
+                    }
+                }
+                "image" | "a" | "script" => {}
                 _ => {
                     if let Some(h) = self.href(id) {
                         // Unsupported referencing elements (pattern, textPath, …):

@@ -16,6 +16,9 @@ use crate::transform::Transform;
 
 /// Maximum primitives per filter chain (longer chains disable the element).
 pub const MAX_PRIMITIVES: usize = 64;
+/// Maximum `feImage` primitives with content in one filter (later ones are
+/// transparent): each needs a full-size buffer rendered up front.
+pub const MAX_FE_IMAGES: usize = 4;
 /// Maximum filter working area in device pixels.
 pub const MAX_FILTER_PIXELS: usize = 4096 * 4096;
 /// Maximum `feConvolveMatrix` order per axis.
@@ -308,6 +311,13 @@ pub enum FilterKind {
         /// `lighting-color` (alpha ignored).
         color: Color,
     },
+    /// `feImage`: the referenced element or embedded image, as draw
+    /// commands in device space (like [`crate::Mask::commands`]), clipped
+    /// to the primitive subregion.
+    Image {
+        /// The image content.
+        commands: Vec<crate::SceneCommand>,
+    },
     /// A primitive svg-flat does not implement: transparent output.
     Unsupported,
 }
@@ -370,7 +380,10 @@ impl FilterKind {
             | FilterKind::DisplacementMap { input, input2, .. } => vec![*input, *input2],
             FilterKind::Merge { inputs } => inputs.clone(),
             FilterKind::DiffuseLighting { input, .. } | FilterKind::SpecularLighting { input, .. } => vec![*input],
-            FilterKind::Flood { .. } | FilterKind::Turbulence { .. } | FilterKind::Unsupported => Vec::new(),
+            FilterKind::Flood { .. }
+            | FilterKind::Turbulence { .. }
+            | FilterKind::Image { .. }
+            | FilterKind::Unsupported => Vec::new(),
         }
     }
 }
@@ -479,7 +492,15 @@ impl PxRect {
 /// Applies `filter` to a buffer whose pixel (0, 0) is at device position
 /// `origin`. Returns `None` if the filter cannot run within limits (the
 /// caller then hides the element).
-pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes: usize) -> Option<Buf> {
+/// Runs `filter` over `source`. `images[i]` holds the pre-rendered content
+/// of primitive `i` when it is an `feImage`.
+pub(crate) fn apply(
+    filter: &Filter,
+    source: &Buf,
+    images: &[Option<Buf>],
+    origin: (f32, f32),
+    max_bytes: usize,
+) -> Option<Buf> {
     let (w, h) = (source.w, source.h);
     if filter.primitives.is_empty() || filter.primitives.len() > MAX_PRIMITIVES || w * h > MAX_FILTER_PIXELS {
         return None;
@@ -759,6 +780,10 @@ pub(crate) fn apply(filter: &Filter, source: &Buf, origin: (f32, f32), max_bytes
                     lin,
                 )
             }
+            FilterKind::Image { .. } => match images.get(i).and_then(Option::as_ref) {
+                Some(b) if b.w == w && b.h == h => b.to_space(lin),
+                _ => Buf::new(w, h, lin),
+            },
             FilterKind::Unsupported => Buf::new(w, h, lin),
         };
         out.linear = lin;

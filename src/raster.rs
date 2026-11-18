@@ -1005,8 +1005,41 @@ impl Renderer<'_> {
             .map(|p| p.map(|c| c as f32 / U16_SCALE))
             .collect();
         let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
-        let budget = self.limits.max_layer_bytes.saturating_sub(self.live_bytes);
-        match crate::filter::apply(filter, &src, (r.x0 as f32, r.y0 as f32), budget) {
+        // feImage content is rendered up front, within the memory budget
+        // (one f32 buffer each); content that does not fit is transparent.
+        let image_bytes = r.area().saturating_mul(16);
+        let mut images = Vec::new();
+        let mut used = 0usize;
+        for p in &filter.primitives {
+            let mut img = None;
+            if let crate::filter::FilterKind::Image { commands } = &p.kind
+                && used < crate::filter::MAX_FE_IMAGES
+                && self
+                    .live_bytes
+                    .saturating_add(image_bytes.saturating_mul(used + 1))
+                    .saturating_add(image_bytes)
+                    <= self.limits.max_layer_bytes
+            {
+                used += 1;
+                if let Ok(Some(layer)) = self.render_isolated(commands, r) {
+                    let px = layer
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p.map(|c| c as f32 / U16_SCALE))
+                        .collect();
+                    img = Some(crate::filter::Buf::from_pixels(r.w(), r.h(), px));
+                }
+            }
+            images.push(img);
+        }
+        let budget = self
+            .limits
+            .max_layer_bytes
+            .saturating_sub(self.live_bytes)
+            .saturating_sub(image_bytes.saturating_mul(used));
+        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget) {
             Some(out) => {
                 for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
                     *d = s.map(to_u16);
@@ -1792,6 +1825,19 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
                 filter: l.filter.as_ref().map(|f| {
                     Box::new(crate::filter::Filter {
                         transform: *extra * f.transform,
+                        primitives: f
+                            .primitives
+                            .iter()
+                            .map(|p| match &p.kind {
+                                crate::filter::FilterKind::Image { commands } => crate::filter::FilterPrimitive {
+                                    kind: crate::filter::FilterKind::Image {
+                                        commands: prefix_transform(commands, extra),
+                                    },
+                                    ..p.clone()
+                                },
+                                _ => p.clone(),
+                            })
+                            .collect(),
                         ..(**f).clone()
                     })
                 }),

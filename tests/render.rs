@@ -1513,3 +1513,22 @@ fn flood_current_color_comes_from_the_filter() {
     let svg = r#"<svg width="4" height="4"><filter id="f" color="lime"><feFlood flood-color="currentColor"/></filter><rect width="4" height="4" color="red" filter="url(#f)"/></svg>"#;
     assert_eq!(px(&render(svg, 4, 4), 2, 2), [0, 255, 0, 255]);
 }
+
+#[test]
+fn fe_image_renders_elements_and_embedded_images() {
+    // An element, placed at the subregion origin.
+    let svg = r##"<svg width="20" height="20"><defs><rect id="r" width="5" height="5" fill="lime"/></defs><filter id="f" x="0" y="0" width="20" height="20" filterUnits="userSpaceOnUse"><feImage href="#r" x="10" y="10"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 12, 12), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 2, 2)[3], 0);
+    // An embedded SVG image fitted into the subregion.
+    let img = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='blue'/%3E%3C/svg%3E";
+    let svg = format!(
+        r#"<svg width="20" height="20"><filter id="f" x="0" y="0" width="20" height="20" filterUnits="userSpaceOnUse"><feImage href="{img}" preserveAspectRatio="none"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>"#
+    );
+    let pm = render(&svg, 20, 20);
+    assert_eq!(px(&pm, 3, 17), [0, 0, 255, 255]);
+    // A self-referencing feImage is a cycle.
+    let svg = r##"<svg><filter id="f"><feImage href="#r"/></filter><rect id="r" width="5" height="5" filter="url(#f)"/></svg>"##;
+    assert!(SvgDocument::parse(svg).is_err());
+}

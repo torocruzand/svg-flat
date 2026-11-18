@@ -62,10 +62,10 @@ for cmd in &scene.commands {
 | Paint | Solid colors, patterns (`patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform`, `href`), linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `color-interpolation` (sRGB / linearRGB), `href` inheritance, paint fallbacks |
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
-| Filters | `filter` with `url()` chains and CSS functions (`blur`, `drop-shadow`, `grayscale`, `sepia`, `saturate`, `hue-rotate`, `invert`, `opacity`, `brightness`, `contrast`); `feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite` (incl. `arithmetic`), `feMerge`, `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`, `feConvolveMatrix`, `feDisplacementMap`, `feDiffuseLighting`, `feSpecularLighting` (`feDistantLight`, `fePointLight`, `feSpotLight`); `filterUnits`, `primitiveUnits`, subregions, named results, `color-interpolation-filters` |
+| Filters | `filter` with `url()` chains and CSS functions (`blur`, `drop-shadow`, `grayscale`, `sepia`, `saturate`, `hue-rotate`, `invert`, `opacity`, `brightness`, `contrast`); `feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite` (incl. `arithmetic`), `feMerge`, `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`, `feConvolveMatrix`, `feDisplacementMap`, `feDiffuseLighting`, `feSpecularLighting` (`feDistantLight`, `fePointLight`, `feSpotLight`), `feImage` (local elements and `data:` images); `filterUnits`, `primitiveUnits`, subregions, named results, `color-interpolation-filters` |
 | Compositing | `mix-blend-mode` (all 16 modes), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 
-**Not supported (yet):** `feImage` (it produces transparent output), external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
+**Not supported (yet):** external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
 (`:hover`, `:focus`, …; rules using them are skipped).
 
 ## Requirements
