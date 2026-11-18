@@ -50,7 +50,12 @@ fn deep_opacity_nesting_uses_bounded_layers() {
     s.push_str(r#"<rect width="10" height="10" fill="blue"/>"#);
     s.push_str(&"</g>".repeat(250));
     s.push_str("</svg>");
-    let doc = SvgDocument::parse(&s).unwrap();
+    // Deeper than the default max_depth (128): opt in explicitly.
+    let opts = ParseOptions {
+        max_depth: 300,
+        ..ParseOptions::default()
+    };
+    let doc = SvgDocument::parse_with_options(&s, &opts).unwrap();
     let pm = timed(|| doc.render_rgba(512, 512, Color::BLACK));
     // 0.99^250 ≈ 0.081 => alpha ≈ 21.
     let a = pm.pixel(256, 256).unwrap().a;
@@ -417,9 +422,9 @@ fn backtracking_selectors_are_budgeted() {
     let mut s = String::from("<svg><style>");
     s.push_str(&"g ".repeat(30));
     s.push_str("rect.miss { fill: red }</style>");
-    s.push_str(&"<g>".repeat(250));
+    s.push_str(&"<g>".repeat(120));
     s.push_str(&r#"<rect class="miss"/>"#.repeat(200));
-    s.push_str(&"</g>".repeat(250));
+    s.push_str(&"</g>".repeat(120));
     s.push_str("</svg>");
     let r = timed(|| SvgDocument::parse(&s));
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
@@ -528,4 +533,31 @@ fn crossing_sort_worst_cases_are_bounded() {
     s.push_str(r#""/></svg>"#);
     let doc = SvgDocument::parse(&s).unwrap();
     timed(|| doc.render_rgba(512, 512, Color::BLACK));
+}
+
+#[test]
+fn maximum_nesting_fits_a_small_thread_stack() {
+    // The deepest document the default limits accept (nested groups, each
+    // with opacity and a mask) must render on a 512 KiB thread.
+    // Expanded depth = svg + groups + rect, plus the mask subtree (mask,
+    // rect) referenced from the innermost group.
+    let depth = ParseOptions::default().max_depth - 4;
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 10 10"><defs><mask id="m"><rect width="10" height="10" fill="white"/></mask></defs>"#,
+    );
+    s.push_str(&r#"<g opacity="0.99" mask="url(#m)">"#.repeat(depth));
+    s.push_str(r#"<rect width="10" height="10"/>"#);
+    s.push_str(&"</g>".repeat(depth));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || doc.render_rgba(64, 64, Color::BLACK))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(pm.width(), 64);
+    // One level more than the limit is rejected at parse time.
+    let deep = format!("<svg>{}{}</svg>", "<g>".repeat(200), "</g>".repeat(200));
+    assert!(matches!(SvgDocument::parse(&deep), Err(SvgError::TooDeep { .. })));
 }

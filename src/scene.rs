@@ -1009,6 +1009,9 @@ impl Builder<'_, '_> {
             .filter(|v| v.is_finite())
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
     /// the element is invisible (opacity 0), else whether a layer was pushed.
     fn begin_effects(
@@ -1070,6 +1073,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn cascade(&self, parent: &Style, id: NodeId, vp: Viewport) -> Style {
         let doc = self.doc;
         let mut s = parent.clone();
@@ -1464,6 +1470,9 @@ impl Builder<'_, '_> {
         self.emit_stroke(path, style, t, vp, paint_opacity, false);
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn emit_fill(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
             return;
@@ -1486,6 +1495,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Emits the stroke. With `non_scaling` (`vector-effect:
     /// non-scaling-stroke`) the geometry is pre-transformed to device space
     /// so stroke width and dashes are in device pixels.
@@ -1999,6 +2011,9 @@ impl Builder<'_, '_> {
         decoded
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn render_image(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport) {
         let Some(source) = self.image_source(id) else { return };
         let (iw, ih) = match &source {
@@ -2093,6 +2108,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.
     fn render_markers(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, depth: usize) {
         if style.markers.iter().all(Option::is_none) {
@@ -3104,6 +3122,9 @@ impl Builder<'_, '_> {
         }
     }
 
+    // Kept out of line so its locals don't enlarge the recursive
+    // `render_node` frame (bounds stack use per nesting level).
+    #[inline(never)]
     fn render_text(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         for (path, st) in self.text_paths(id, style, vp) {
             self.emit_path(&Arc::new(path), &st, t, vp, paint_opacity);

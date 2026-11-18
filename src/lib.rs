@@ -179,6 +179,11 @@ pub struct ParseOptions {
     /// Maximum number of XML nodes (elements + text nodes).
     pub max_nodes: usize,
     /// Maximum nesting depth, both in the XML tree and through references.
+    ///
+    /// Rendering recurses once per level: budget roughly 1 KiB of stack per
+    /// level in release builds and 2 KiB in debug builds (the default of
+    /// 128 needs about 100 KiB / 250 KiB). Lower it when rendering on
+    /// threads with small stacks.
     pub max_depth: usize,
     /// Maximum total weight after expanding all `<use>` and `clip-path`
     /// references. Every element weighs 1 plus 1 per 16 bytes of geometry
@@ -199,7 +204,7 @@ impl Default for ParseOptions {
         ParseOptions {
             max_input_bytes: 64 * 1024 * 1024,
             max_nodes: 1_000_000,
-            max_depth: 256,
+            max_depth: 128,
             max_expanded_nodes: 8_000_000,
             max_attributes: 1024,
             max_css_work: 50_000_000,

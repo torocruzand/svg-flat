@@ -29,7 +29,7 @@ otherwise.
 | Entity expansion ("billion laughs") | DOCTYPE skipped; only predefined and numeric entities decoded |
 | Reference fan-out via `<use>` / `clip-path` | Exact memoized expansion weight (geometry-weighted) ≤ `max_expanded_nodes` |
 | Reference cycles | Rejected at parse time (`CyclicReference`) |
-| Stack exhaustion | Iterative XML parser and validator; depth ≤ `max_depth` |
+| Stack exhaustion | Iterative XML parser and validator; rendering recursion bounded by `max_depth` (default 128: about 100 KiB of stack in release builds, 250 KiB in debug) |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes` |
 | Corrupt compressed data | Strict Huffman validation; CRC-32 / Adler-32 verified |
 | Attribute floods | `max_attributes` per element |
@@ -48,5 +48,8 @@ otherwise.
   example, icons rarely need more than 10k nodes).
 - Run rendering on a worker thread and set `RenderOptions::cancel` from a
   timer to enforce a deadline.
+- Give rendering threads at least 512 KiB of stack, or lower
+  `ParseOptions::max_depth` (about 1 KiB per level in release, 2 KiB in
+  debug).
 - Choose the output size yourself: never take it from the document
   unchecked (`try_render_rgba` rejects sizes above `MAX_PIXELS`).

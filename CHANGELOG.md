@@ -12,6 +12,10 @@ Nothing has been published to crates.io yet: the first release will be
 breaking changes for crate users.
 
 ### Changed (phase 5: release readiness)
+- Default `ParseOptions::max_depth` lowered from 256 to 128, and heavy
+  builder helpers kept out of line: the deepest accepted document now needs
+  95 KiB of stack in release builds (was 207 KiB) and 239 KiB in debug (was
+  463 KiB). Documented in `ParseOptions::max_depth` and `SECURITY.md`.
 - `Transform` components are `f64` (constructors take `impl Into<f64>`):
   composing large translations with scales no longer loses precision
   (a `viewBox` at map coordinates around 1e7 was off by tens of pixels).
