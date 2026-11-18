@@ -215,6 +215,9 @@ pub struct Mask {
     pub commands: Vec<SceneCommand>,
     /// A nested mask (from `mask` on the `<mask>` element itself).
     pub mask: Option<Box<Mask>>,
+    /// Compute luminance from linear-light colors
+    /// (`color-interpolation: linearRGB` on the `<mask>`).
+    pub linear_rgb: bool,
 }
 
 /// A clip region: the union of `shapes`, intersected with `clip` if present.
@@ -860,6 +863,7 @@ impl Mask {
             region: None,
             commands,
             mask: None,
+            linear_rgb: false,
         }
     }
 }
@@ -3112,6 +3116,7 @@ impl Builder<'_, '_> {
             region: Some(region),
             commands,
             mask: nested,
+            linear_rgb: doc.prop(mask_id, "color-interpolation").map(str::trim) == Some("linearRGB"),
         }
     }
 

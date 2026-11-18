@@ -1338,3 +1338,18 @@ fn singular_paint_server_transforms_are_ignored() {
     let svg = r##"<svg width="10" height="10"><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="scale(0)"><rect width="10" height="10" fill="#0f0"/></pattern><rect width="10" height="10" fill="url(#p)"/></svg>"##;
     assert!(near(px(&render(svg, 10, 10), 5, 5), [0, 255, 0, 255], 1));
 }
+
+#[test]
+fn mask_color_interpolation_linear_rgb() {
+    let draw = |ci: &str| {
+        let svg = format!(
+            r##"<svg width="10" height="10"><mask id="m" {ci}><rect width="10" height="10" fill="rgb(128,128,128)"/></mask><rect width="10" height="10" mask="url(#m)"/></svg>"##
+        );
+        px(&render(&svg, 10, 10), 5, 5)[3]
+    };
+    assert!((126..=130).contains(&draw("")), "{}", draw(""));
+    assert!((126..=130).contains(&draw(r#"color-interpolation="sRGB""#)));
+    // sRGB 128 is 21.6% linear light.
+    let lin = draw(r#"color-interpolation="linearRGB""#);
+    assert!((53..=57).contains(&lin), "{lin}");
+}

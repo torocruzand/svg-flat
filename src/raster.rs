@@ -1038,6 +1038,16 @@ impl Renderer<'_> {
             .iter()
             .map(|p| {
                 let v = match mask.kind {
+                    MaskKind::Luminance if mask.linear_rgb => {
+                        // Unpremultiply, linearize, weight, premultiply.
+                        let a = p[3] as f32;
+                        if a <= 0.0 {
+                            0.0
+                        } else {
+                            let lin = |c: u16| crate::filter::srgb_to_linear(c as f32 / a);
+                            (0.2125 * lin(p[0]) + 0.7154 * lin(p[1]) + 0.0721 * lin(p[2])) * a / U16_SCALE
+                        }
+                    }
                     MaskKind::Luminance => {
                         (0.2125 * p[0] as f32 + 0.7154 * p[1] as f32 + 0.0721 * p[2] as f32) / U16_SCALE
                     }
@@ -1727,6 +1737,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
             }),
             commands: prefix_transform(&m.commands, e),
             mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+            linear_rgb: m.linear_rgb,
         }
     }
     commands

@@ -501,6 +501,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "clip-path",
     "clip-rule",
     "color",
+    "color-interpolation",
     "color-interpolation-filters",
     "display",
     "fill",
