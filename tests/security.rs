@@ -239,3 +239,18 @@ fn clip_child_fan_out_is_bounded() {
     assert_eq!(pm.width(), 64);
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
+
+/// `:nth-*()` positions are precomputed: 50k siblings must not cost
+/// 50k × 50k sibling walks (or exhaust the CSS work budget).
+#[test]
+fn nth_child_on_wide_sibling_lists_is_linear() {
+    let mut svg = String::from(
+        r#"<svg><style>rect:nth-last-of-type(odd) { fill: red } :nth-child(3n+1):not(:nth-last-child(2)) { stroke: blue }</style>"#,
+    );
+    svg.push_str(&r#"<rect width="1" height="1"/>"#.repeat(50_000));
+    svg.push_str("</svg>");
+    let start = std::time::Instant::now();
+    let doc = SvgDocument::parse(&svg).unwrap();
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    let _ = doc.render_rgba(8, 8, Color::BLACK);
+}

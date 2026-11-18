@@ -585,11 +585,36 @@ impl SvgDocument {
                 last = c;
             }
         }
+        // Sibling positions for :nth-*() (1-based, among all element
+        // siblings and among same-named ones), computed in O(n).
+        let mut index = vec![0u32; n];
+        let mut count = vec![0u32; n];
+        let mut type_index = vec![0u32; n];
+        let mut type_count = vec![0u32; n];
+        if !rules.is_empty() {
+            let mut seen: HashMap<&str, u32> = HashMap::new();
+            for id in 0..n {
+                seen.clear();
+                let mut k = 0u32;
+                for c in self.element_children(id) {
+                    k = k.saturating_add(1);
+                    index[c] = k;
+                    let t = seen.entry(self.name(c)).or_insert(0);
+                    *t = t.saturating_add(1);
+                    type_index[c] = *t;
+                }
+                for c in self.element_children(id) {
+                    count[c] = k;
+                    type_count[c] = seen.get(self.name(c)).copied().unwrap_or(0);
+                }
+            }
+        }
         let tree = Tree {
             doc: self,
             parent: &parent,
             prev: &prev,
             next: &next,
+            positions: (!rules.is_empty()).then_some([&index[..], &count[..], &type_index[..], &type_count[..]]),
         };
 
         // Index: bare universal rules folded; others bucketed by subject.
@@ -862,6 +887,9 @@ struct Tree<'a> {
     parent: &'a [usize],
     prev: &'a [usize],
     next: &'a [usize],
+    /// Per element: sibling index, sibling count, same-name index and
+    /// same-name count (1-based; 0 for the root).
+    positions: Option<[&'a [u32]; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -900,6 +928,19 @@ impl CssElement for TreeEl<'_> {
     }
     fn has_children(&self) -> bool {
         !self.tree.doc.children(self.id).is_empty()
+    }
+    fn sibling_position(&self, from_end: bool, of_type: bool) -> Option<usize> {
+        let [index, count, type_index, type_count] = self.tree.positions?;
+        let (i, c) = if of_type {
+            (*type_index.get(self.id)?, *type_count.get(self.id)?)
+        } else {
+            (*index.get(self.id)?, *count.get(self.id)?)
+        };
+        if i == 0 {
+            return None; // the root has no siblings: walk (finds none)
+        }
+        let p = if from_end { c - i + 1 } else { i };
+        Some(p as usize)
     }
 }
 

@@ -1420,3 +1420,27 @@ fn untyped_data_uri_svg_image_is_sniffed() {
     let svg = r#"<svg width="10" height="10"><image width="10" height="10" href="data:,hello%20svg"/></svg>"#;
     assert_eq!(alpha_sum(&render(svg, 10, 10)), 0.0);
 }
+
+#[test]
+fn css_logical_and_nth_selectors() {
+    // Ten 1px columns; style odd ones, skip the third via :not, and mark
+    // the last <rect> of its type.
+    let mut svg = String::from(
+        r#"<svg width="10" height="1"><style>rect { fill: #000 } rect:nth-child(odd):not(:nth-child(3)) { fill: #f00 } rect:last-of-type { fill: #00f } :is(circle, rect)#r5 { fill: #0f0 }</style><circle r="0"/>"#,
+    );
+    for i in 0..10 {
+        svg.push_str(&format!(r#"<rect id="r{i}" x="{i}" width="1" height="1"/>"#));
+    }
+    svg.push_str("</svg>");
+    let pm = render(&svg, 10, 1);
+    // rect i is child i + 3 (<style> and <circle> come first).
+    let red = [255, 0, 0, 255];
+    let black = [0, 0, 0, 255];
+    assert_eq!(px(&pm, 0, 0), black); // child 3: excluded by :not
+    assert_eq!(px(&pm, 1, 0), black); // child 4
+    assert_eq!(px(&pm, 2, 0), red); // child 5
+    assert_eq!(px(&pm, 4, 0), red); // child 7
+    assert_eq!(px(&pm, 5, 0), [0, 255, 0, 255]); // #r5 (higher specificity)
+    assert_eq!(px(&pm, 8, 0), red); // child 11
+    assert_eq!(px(&pm, 9, 0), [0, 0, 255, 255]); // last rect
+}
