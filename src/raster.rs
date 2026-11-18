@@ -1148,8 +1148,9 @@ fn scan(
     let mut direct = vec![0f32; mw + 1];
     let mut delta = vec![0f32; mw + 2];
     let mut row = vec![0f32; mw];
-    let mut active: Vec<u32> = Vec::new();
+    crossings.clear();
     let mut next = 0usize;
+    let mut insertion_cooldown = 0usize;
     let w_sub = 1.0 / SUBSAMPLES as f32;
     let left = rect.x0 as f32;
     let right = mw as f32;
@@ -1161,27 +1162,40 @@ fn scan(
         let (mut lo, mut hi) = (mw, 0usize);
         for s in 0..SUBSAMPLES {
             let sy = py as f32 + (s as f32 + 0.5) * w_sub;
+            // `crossings` holds (x, edge) for the active edges, kept sorted
+            // by x across sub-scanlines: edge order changes little between
+            // them, so an insertion sort repairs it in ~O(n).
+            let before = crossings.len();
             while let Some(&e) = order.get(next)
                 && edges[e as usize].y0 <= sy
             {
-                active.push(e);
+                crossings.push((0.0, e as i32));
                 next += 1;
             }
-            active.retain(|&e| edges[e as usize].y1 > sy);
-            if active.is_empty() {
+            let added = crossings.len() - before;
+            crossings.retain(|&(_, e)| edges[e as usize].y1 > sy);
+            if crossings.is_empty() {
                 continue;
             }
-            crossings.clear();
-            for &e in &active {
-                let ed = &edges[e as usize];
-                if ed.y0 <= sy {
-                    crossings.push((ed.x0 + (sy - ed.y0) * ed.dxdy, ed.dir));
-                }
+            for c in crossings.iter_mut() {
+                let ed = &edges[c.1 as usize];
+                c.0 = ed.x0 + (sy - ed.y0) * ed.dxdy;
             }
-            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // Insertion sort only pays off when the order is mostly kept;
+            // after a fallback (heavily crossing edges) or a burst of new
+            // edges, use the general sort for a while.
+            if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
+                if !sort_crossings(crossings) {
+                    insertion_cooldown = 16;
+                }
+            } else {
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                insertion_cooldown = insertion_cooldown.saturating_sub(1);
+            }
             let mut winding = 0i32;
             let mut span_start = 0f32;
-            for &(x, dir) in crossings.iter() {
+            for &(x, e) in crossings.iter() {
+                let dir = edges[e as usize].dir;
                 let was_inside = inside(winding, rule);
                 winding = winding.saturating_add(dir);
                 let is_inside = inside(winding, rule);
@@ -1221,6 +1235,29 @@ fn scan(
         }
     }
     Ok(())
+}
+
+/// Sorts crossings by x: insertion sort (linear on the nearly sorted lists
+/// consecutive sub-scanlines produce), falling back to an O(n log n) sort
+/// once it has done more than a linear amount of work, so adversarial
+/// inputs (many edges starting together) stay bounded.
+/// Returns `false` if it had to fall back.
+fn sort_crossings(c: &mut [(f32, i32)]) -> bool {
+    let budget = c.len() * 2 + 32;
+    let mut moves = 0usize;
+    for i in 1..c.len() {
+        let mut j = i;
+        while j > 0 && c[j - 1].0 > c[j].0 {
+            c.swap(j - 1, j);
+            j -= 1;
+            moves += 1;
+            if moves > budget {
+                c.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline]
