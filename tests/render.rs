@@ -1532,3 +1532,16 @@ fn fe_image_renders_elements_and_embedded_images() {
     let svg = r##"<svg><filter id="f"><feImage href="#r"/></filter><rect id="r" width="5" height="5" filter="url(#f)"/></svg>"##;
     assert!(SvgDocument::parse(svg).is_err());
 }
+
+#[test]
+fn opacity_applies_after_filters_and_once_with_blending() {
+    // feFlood ignores its source: element opacity must still apply after it.
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="lime"/></filter><rect width="4" height="4" opacity="0.5" filter="url(#f)"/></svg>"#;
+    let a = px(&render(svg, 4, 4), 2, 2)[3];
+    assert!((126..=129).contains(&a), "{a}");
+    // A blended shape is one group: opacity is applied once, not twice.
+    let svg = r#"<svg width="4" height="4"><rect width="4" height="4" opacity="0.5" mix-blend-mode="multiply"/></svg>"#;
+    let svg = svg.replace(r#"mix-blend-mode="multiply""#, r#"style="mix-blend-mode: multiply""#);
+    let a = px(&render(&svg, 4, 4), 2, 2)[3];
+    assert!((126..=129).contains(&a), "{a}");
+}

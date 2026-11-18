@@ -1260,7 +1260,7 @@ impl Builder<'_, '_> {
             view_box_transform(&canvas, ar, w, h) * root_t * view_box_transform(&vb, ar, dw, dh)
         };
         let style = self.cascade(&Style::initial(color), root, vp);
-        let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
+        let Some((pushed, _)) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
         };
         for child in doc.element_children(root) {
@@ -1366,7 +1366,7 @@ impl Builder<'_, '_> {
         vp: Viewport,
         fold_opacity: bool,
         depth: usize,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let opacity = self.doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         if opacity <= 0.0 {
             return None;
@@ -1395,8 +1395,9 @@ impl Builder<'_, '_> {
             Some(v) => self.build_filter(id, v, t, vp, depth)?.map(Box::new),
             None => None,
         };
-        // Blending needs the element composited as one group.
-        let fold_opacity = fold_opacity && blend == BlendMode::Normal;
+        // Blending needs the element composited as one group, and opacity
+        // applies after a filter, so neither can fold it into the paint.
+        let fold_opacity = fold_opacity && blend == BlendMode::Normal && filter.is_none();
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
         if clip.is_some()
             || mask.is_some()
@@ -1412,9 +1413,9 @@ impl Builder<'_, '_> {
                 blend,
                 filter,
             }));
-            Some(true)
+            Some((true, fold_opacity))
         } else {
-            Some(false)
+            Some((false, fold_opacity))
         }
     }
 
@@ -1587,10 +1588,10 @@ impl Builder<'_, '_> {
         let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         // A shape with a single paint can fold its opacity into the paint.
         let fold = is_shape && !(has_fill && has_stroke);
-        let Some(pushed) = self.begin_effects(id, &local, vp, fold, depth) else {
+        let Some((pushed, folded)) = self.begin_effects(id, &local, vp, fold, depth) else {
             return;
         };
-        let paint_opacity = if fold { opacity } else { 1.0 };
+        let paint_opacity = if folded { opacity } else { 1.0 };
 
         match name {
             "g" | "a" => {
@@ -1724,7 +1725,7 @@ impl Builder<'_, '_> {
                     let tt = t2 * self.transform_attr(target);
                     // The instantiated symbol is a group: its own opacity,
                     // clip-path, mask and filter apply.
-                    if let Some(pushed) = self.begin_effects(target, &tt, vp, false, depth + 1) {
+                    if let Some((pushed, _)) = self.begin_effects(target, &tt, vp, false, depth + 1) {
                         self.render_viewport(target, &tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
                         if pushed {
                             self.commands.push(SceneCommand::PopLayer);
