@@ -1,6 +1,6 @@
 //! Malformed, malicious and edge-case input: must return errors, never panic.
 
-use svg_flat::{Color, ParseOptions, SvgDocument, SvgError};
+use svg_flat::{Color, ParseOptions, RenderLimits, RenderOptions, SvgDocument, SvgError};
 
 #[test]
 fn cyclic_use_is_rejected() {
@@ -86,6 +86,42 @@ fn deep_nesting_is_rejected_without_stack_overflow() {
     }
     chain.push_str(r##"</defs><use href="#u1999"/></svg>"##);
     assert!(matches!(SvgDocument::parse(&chain), Err(SvgError::TooDeep { .. })));
+}
+
+#[test]
+fn deep_reference_chains_render_on_a_small_stack() {
+    let ceiling = svg_flat::MAX_DEPTH_CEILING;
+    let opts = ParseOptions::default().max_depth(ceiling).max_expanded_nodes(1 << 25);
+    let small_stack = |doc: SvgDocument| {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || doc.render_rgba(8, 8, Color::BLACK))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    // A `<use>` chain as deep as the ceiling allows; the innermost group
+    // has a filter, so the bounding-box walk follows the whole chain too.
+    let n = ceiling - 8;
+    let mut chain = String::from(
+        r##"<svg viewBox="0 0 8 8"><defs><filter id="f"><feOffset dx="0"/></filter><rect id="u0" width="8" height="8"/>"##,
+    );
+    for i in 1..n {
+        chain.push_str(&format!(r##"<use id="u{i}" href="#u{}"/>"##, i - 1));
+    }
+    chain.push_str(&format!(
+        r##"</defs><g filter="url(#f)"><use href="#u{}"/></g></svg>"##,
+        n - 1
+    ));
+    let doc = SvgDocument::parse_with_options(&chain, &opts).unwrap();
+    assert_eq!(small_stack(doc).pixel(4, 4).unwrap().a, 255);
+
+    // Reference cycles accepted in lenient mode are cut by the builder,
+    // in the scene walk and in the bounding-box walk, at any depth.
+    let lenient = opts.reject_cyclic_references(false);
+    let cyclic = r##"<svg viewBox="0 0 8 8"><filter id="f"><feOffset dx="0"/></filter><g id="a" filter="url(#f)"><rect width="8" height="8"/><use href="#b"/><use href="#b"/></g><g id="b"><use href="#a"/><use href="#a"/></g></svg>"##;
+    let doc = SvgDocument::parse_with_options(cyclic, &lenient).unwrap();
+    assert_eq!(small_stack(doc).pixel(4, 4).unwrap().a, 255);
 }
 
 #[test]
@@ -307,4 +343,60 @@ fn lenient_cycles_render_bounded() {
         .unwrap()
         .render_rgba(16, 16, Color::BLACK);
     assert_eq!(pm.data()[(2 * 16 + 2) * 4 + 3], 255);
+}
+
+#[test]
+fn filter_edge_bleed_respects_memory_limits() {
+    // A filter region reaching 32 px past the left edge of a 32 px canvas;
+    // the rect starts 32 px off-canvas and is shifted right.
+    let doc = |dx: u32| {
+        let svg = format!(
+            r#"<svg width="32" height="32"><filter id="f" filterUnits="userSpaceOnUse" x="-64" y="0" width="128" height="32"><feOffset dx="{dx}"/></filter><rect x="-32" width="48" height="32" fill="blue" filter="url(#f)"/></svg>"#
+        );
+        SvgDocument::parse(&svg).unwrap()
+    };
+    let alpha = |doc: &SvgDocument, budget: usize, x: u32| {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_layer_bytes(budget));
+        let pm = doc.render_rgba_with_options(32, 32, Color::BLACK, &opts).unwrap();
+        pm.pixel(x, 16).unwrap().a
+    };
+    let default = RenderLimits::default().max_layer_bytes;
+    // Ample budget: the whole 20 px shift comes in from off-canvas.
+    let (d8, d20) = (doc(8), doc(20));
+    assert_eq!(alpha(&d20, default, 0), 255);
+    assert_eq!(alpha(&d20, default, 31), 255);
+    // A budget for twice the canvas area: the layer extends 16 px past the
+    // edge (enough for an 8 px shift, not for 20) instead of being hidden.
+    let partial = 32 * 32 * 128 * 2;
+    assert_eq!(alpha(&d8, partial, 0), 255);
+    assert_eq!(alpha(&d8, partial, 23), 255);
+    assert_eq!(alpha(&d8, partial, 24), 0);
+    assert_eq!(alpha(&d20, partial, 3), 0);
+    assert_eq!(alpha(&d20, partial, 4), 255);
+    // A budget with no room past the canvas: clipped to it, as without
+    // edge bleed (the shifted-in columns stay empty, the rest renders).
+    let tight = 32 * 32 * 128;
+    assert_eq!(alpha(&d8, tight, 7), 0);
+    assert_eq!(alpha(&d8, tight, 8), 255);
+    assert_eq!(alpha(&d8, tight, 23), 255);
+
+    // A filter whose buffers outgrow the budget estimate: the extended
+    // layer fails, and the filter is retried on the canvas-clipped part
+    // rather than the element disappearing.
+    let mut prims = String::from(r#"<feOffset dx="8" result="r0"/>"#);
+    for i in 1..8 {
+        prims.push_str(&format!(r#"<feOffset in="SourceGraphic" result="r{i}"/>"#));
+    }
+    prims.push_str("<feMerge>");
+    for i in 0..8 {
+        prims.push_str(&format!(r#"<feMergeNode in="r{i}"/>"#));
+    }
+    prims.push_str("</feMerge>");
+    let heavy = SvgDocument::parse(&format!(
+        r#"<svg width="32" height="32"><filter id="f" filterUnits="userSpaceOnUse" x="-64" y="0" width="128" height="32">{prims}</filter><rect x="-32" width="48" height="32" fill="blue" filter="url(#f)"/></svg>"#
+    ))
+    .unwrap();
+    let budget = 32 * 32 * 512;
+    assert_eq!(alpha(&heavy, budget, 20), 255);
+    assert_eq!(alpha(&heavy, budget, 24), 0);
 }

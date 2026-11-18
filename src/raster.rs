@@ -223,11 +223,29 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
     } else {
         0.1
     };
+    let (w, h) = (scene.width as usize, scene.height as usize);
+    // Filters near an edge must see content just outside the canvas: shift
+    // the scene so the canvas sits inside a larger "world" whose margins
+    // only filtered layers may use. The base layer stays canvas-sized.
+    let [left, top, right, bottom] = filter_bleed(&scene.commands, w, h);
+    let shifted;
+    let commands = if left > 0 || top > 0 {
+        shifted = prefix_transform(&scene.commands, &Transform::translate(left as f32, top as f32));
+        &shifted
+    } else {
+        &scene.commands
+    };
     let view = IRect {
+        x0: left,
+        y0: top,
+        x1: left + w,
+        y1: top + h,
+    };
+    let world = IRect {
         x0: 0,
         y0: 0,
-        x1: scene.width as usize,
-        y1: scene.height as usize,
+        x1: left + w + right,
+        y1: top + h + bottom,
     };
     let mut r = Renderer {
         tol,
@@ -243,7 +261,7 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         floor: 0,
         nesting: 0,
     };
-    let base = r.render_isolated(&scene.commands, view)?;
+    let base = r.render_isolated(commands, view, world)?;
     let Some(base) = base else {
         return Ok(pm);
     };
@@ -389,30 +407,165 @@ fn clip_bounds(clip: &ClipPath, depth: usize) -> Option<Rect> {
     }
 }
 
-/// A layer being measured: (index in the output, content bounds, clip
-/// bounds if the layer is clipped).
-/// Filtered layers use their filter region instead of their content bounds.
-type OpenLayer = (usize, Option<Rect>, Option<Option<Rect>>, Option<Rect>);
+/// Where a layer goes: its rectangle and, for a filtered layer extended
+/// past its parent (edge bleed), the clipped rectangle to retry the filter
+/// on if the larger one does not fit the filter's memory budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerRect {
+    rect: IRect,
+    fallback: Option<IRect>,
+}
+
+impl LayerRect {
+    fn new(rect: IRect) -> LayerRect {
+        LayerRect { rect, fallback: None }
+    }
+}
+
+/// The rows of `to` from a buffer covering `r` with `k` values per pixel.
+fn crop_rows<T: Copy>(src: &[T], r: IRect, to: IRect, k: usize) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(to.area() * k);
+    for y in to.y0..to.y1 {
+        let start = ((y - r.y0) * r.w() + (to.x0 - r.x0)) * k;
+        out.extend_from_slice(src.get(start..start + to.w() * k)?);
+    }
+    Some(out)
+}
+
+/// Crops a layer's pixels and coverage to `to` (which must lie inside its
+/// rectangle). Returns `false`, leaving the layer unchanged, otherwise.
+fn crop_layer(layer: &mut Layer, to: IRect) -> bool {
+    let r = layer.rect;
+    if to.x0 < r.x0 || to.y0 < r.y0 || to.x1 > r.x1 || to.y1 > r.y1 || to.area() == 0 {
+        return false;
+    }
+    let Some(data) = crop_rows(&layer.data, r, to, 4) else {
+        return false;
+    };
+    let clip = match &layer.clip {
+        Some(c) => match crop_rows(c, r, to, 1) {
+            Some(c) => Some(c),
+            None => return false,
+        },
+        None => None,
+    };
+    layer.rect = to;
+    layer.data = data;
+    layer.clip = clip;
+    true
+}
+
+/// A layer being measured by [`layer_bounds`].
+struct OpenLayer {
+    /// Index in the output.
+    index: usize,
+    /// Union of the content bounds.
+    content: Option<Rect>,
+    /// Clip (and mask region) bounds if the layer is clipped.
+    clip: Option<Option<Rect>>,
+    /// A filtered layer's rectangle, decided when it is pushed (filters
+    /// cover their region, not their content).
+    fixed: Option<Option<LayerRect>>,
+    /// The rectangle this layer and its children are limited to.
+    view: IRect,
+}
+
+/// Maximum distance in pixels a filtered layer may extend past the canvas
+/// (on each side) to see content just outside it.
+const MAX_FILTER_BLEED: usize = 4096;
+
+/// A filtered layer may extend past its parent while its area stays within
+/// this multiple of its canvas-clipped area (or [`BLEED_MIN_PIXELS`]), so
+/// edge bleed costs each layer at most a constant factor more memory than
+/// clipping to the canvas did, however filters nest.
+const BLEED_AREA_FACTOR: usize = 4;
+/// See [`BLEED_AREA_FACTOR`].
+const BLEED_MIN_PIXELS: usize = 1 << 18;
+/// Bytes per pixel an extended filtered layer is assumed to need: the
+/// layer (8) plus the filter's f32 RGBA buffers (at least 64), with slack.
+const BLEED_BYTES_PER_PIXEL: usize = 128;
+
+/// Rectangle of a filtered layer whose region (∩ clip) is `r`: the part of
+/// the region inside `parent`, grown past it (up to `world`) by the widest
+/// margin that keeps the layer within the bleed cap, `MAX_FILTER_PIXELS`
+/// and `max_layer_bytes` (at [`BLEED_BYTES_PER_PIXEL`]). If the filter
+/// still runs out of memory it is retried on the clipped part, so bleed
+/// never loses output. `None` when the region misses `parent` (the filter
+/// output is limited to its region, so nothing would show).
+fn filtered_rect(
+    r: Option<Rect>,
+    parent: IRect,
+    canvas: IRect,
+    world: IRect,
+    max_layer_bytes: usize,
+) -> Option<LayerRect> {
+    let r = r?;
+    let clipped = IRect::from_rect(&r, parent)?;
+    let Some(extended) = IRect::from_rect(&r, world) else {
+        return Some(LayerRect::new(clipped));
+    };
+    let bleed = |rect: IRect| LayerRect {
+        rect,
+        fallback: (rect != clipped).then_some(clipped),
+    };
+    let on_canvas = IRect::from_rect(&r, canvas).map_or(0, |c| c.area());
+    let max_area = on_canvas
+        .saturating_mul(BLEED_AREA_FACTOR)
+        .clamp(BLEED_MIN_PIXELS, crate::filter::MAX_FILTER_PIXELS)
+        .min(max_layer_bytes / BLEED_BYTES_PER_PIXEL);
+    // `clipped` grown by `m` on every side, within `extended`.
+    let grow = |m: usize| IRect {
+        x0: clipped.x0.saturating_sub(m).max(extended.x0),
+        y0: clipped.y0.saturating_sub(m).max(extended.y0),
+        x1: clipped.x1.saturating_add(m).min(extended.x1),
+        y1: clipped.y1.saturating_add(m).min(extended.y1),
+    };
+    if grow(MAX_FILTER_BLEED).area() <= max_area {
+        return Some(bleed(grow(MAX_FILTER_BLEED)));
+    }
+    // The area grows with the margin: binary-search the widest that fits.
+    let (mut lo, mut hi) = (0usize, MAX_FILTER_BLEED);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if grow(mid).area() <= max_area {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(bleed(grow(lo)))
+}
 
 /// Computes the device bounds of every layer (in `PushLayer` order): the
 /// union of its content, intersected with its clip and the viewport.
-fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
-    let mut out: Vec<Option<IRect>> = Vec::new();
-    // (index into `out`, content bounds, clip bounds if clipped)
+///
+/// Layers are limited to `view`, except that filtered layers (and what
+/// they contain) may extend up to `world` (see [`filtered_rect`]).
+fn layer_bounds(
+    commands: &[SceneCommand],
+    view: IRect,
+    world: IRect,
+    max_layer_bytes: usize,
+) -> Vec<Option<LayerRect>> {
+    let mut out: Vec<Option<LayerRect>> = Vec::new();
     let mut stack: Vec<OpenLayer> = Vec::new();
-    let close = |stack: &mut Vec<OpenLayer>, out: &mut Vec<Option<IRect>>| {
-        if let Some((i, content, clip, fixed)) = stack.pop() {
-            let content = if fixed.is_some() { fixed } else { content };
-            let r = match clip {
-                Some(c) => content.zip(c).and_then(|(a, b)| a.intersection(&b)),
-                None => content,
+    let close = |stack: &mut Vec<OpenLayer>, out: &mut Vec<Option<LayerRect>>| {
+        if let Some(l) = stack.pop() {
+            let ir = match l.fixed {
+                Some(fixed) => fixed,
+                None => {
+                    let r = match l.clip {
+                        Some(c) => l.content.zip(c).and_then(|(a, b)| a.intersection(&b)),
+                        None => l.content,
+                    };
+                    r.and_then(|r| IRect::from_rect(&r, l.view)).map(LayerRect::new)
+                }
             };
-            let ir = r.and_then(|r| IRect::from_rect(&r, view));
-            if let Some(slot) = out.get_mut(i) {
+            if let Some(slot) = out.get_mut(l.index) {
                 *slot = ir;
             }
             if let Some(top) = stack.last_mut() {
-                top.1 = union_opt(top.1, ir.map(IRect::to_rect));
+                top.content = union_opt(top.content, ir.map(|b| b.rect.to_rect()));
             }
         }
     };
@@ -434,8 +587,23 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
                     (a, None) => a,
                     (None, b) => b,
                 };
-                let fixed = l.filter.as_ref().map(|f| f.region.transform(&f.transform));
-                stack.push((out.len(), None, limit, fixed));
+                let parent_view = stack.last().map_or(view, |p| p.view);
+                let fixed = l.filter.as_ref().map(|f| {
+                    let r = f.region.transform(&f.transform);
+                    let r = match limit {
+                        Some(c) => c.and_then(|c| r.intersection(&c)),
+                        None => Some(r),
+                    };
+                    filtered_rect(r, parent_view, view, world, max_layer_bytes)
+                });
+                let own_view = fixed.flatten().map_or(parent_view, |b| b.rect);
+                stack.push(OpenLayer {
+                    index: out.len(),
+                    content: None,
+                    clip: limit,
+                    fixed,
+                    view: own_view,
+                });
                 out.push(None);
                 continue;
             }
@@ -445,13 +613,42 @@ fn layer_bounds(commands: &[SceneCommand], view: IRect) -> Vec<Option<IRect>> {
             }
         };
         if let Some(top) = stack.last_mut() {
-            top.1 = union_opt(top.1, b);
+            top.content = union_opt(top.content, b);
         }
     }
     while !stack.is_empty() {
         close(&mut stack, &mut out);
     }
     out
+}
+
+/// How far, in whole pixels, filter regions extend past each side of a
+/// `w`×`h` canvas (left, top, right, bottom), capped by [`MAX_FILTER_BLEED`].
+fn filter_bleed(commands: &[SceneCommand], w: usize, h: usize) -> [usize; 4] {
+    let canvas = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w as f32,
+        y1: h as f32,
+    };
+    let cap = MAX_FILTER_BLEED as f32;
+    let past = |v: f32| if v > 0.0 { v.ceil().min(cap) as usize } else { 0 };
+    let mut pad = [0usize; 4];
+    for cmd in commands {
+        if let SceneCommand::PushLayer(l) = cmd
+            && let Some(f) = &l.filter
+        {
+            let r = f.region.transform(&f.transform);
+            if r.intersection(&canvas).is_none() {
+                continue;
+            }
+            let p = [past(-r.x0), past(-r.y0), past(r.x1 - canvas.x1), past(r.y1 - canvas.y1)];
+            for (a, b) in pad.iter_mut().zip(p) {
+                *a = (*a).max(b);
+            }
+        }
+    }
+    pad
 }
 
 /// Maximum nesting of `clip-path` on `<clipPath>` elements honoured by the rasterizer.
@@ -481,6 +678,8 @@ struct Layer {
     clip: Option<Vec<u8>>,
     blend: BlendMode,
     filter: Option<Box<crate::filter::Filter>>,
+    /// Clipped rectangle to retry the filter on (see [`LayerRect`]).
+    fallback: Option<IRect>,
 }
 
 impl Layer {
@@ -492,6 +691,7 @@ impl Layer {
             clip,
             blend: BlendMode::Normal,
             filter: None,
+            fallback: None,
         }
     }
 }
@@ -677,7 +877,7 @@ impl Renderer<'_> {
                     x1: tw,
                     y1: th,
                 };
-                let Some(layer) = self.render_isolated(&commands, rect)? else {
+                let Some(layer) = self.render_isolated(&commands, rect, rect)? else {
                     return Ok(None);
                 };
                 let o = if p.opacity.is_finite() {
@@ -707,9 +907,15 @@ impl Renderer<'_> {
     }
 
     /// Renders `commands` into a fresh transparent layer covering `rect`
-    /// and returns it. The current layer stack is preserved. Returns
-    /// `Ok(None)` if the nesting or memory limits do not allow it.
-    fn render_isolated(&mut self, commands: &[SceneCommand], rect: IRect) -> Result<Option<Layer>, SvgError> {
+    /// and returns it (filtered layers may extend up to `world`). The
+    /// current layer stack is preserved. Returns `Ok(None)` if the nesting
+    /// or memory limits do not allow it.
+    fn render_isolated(
+        &mut self,
+        commands: &[SceneCommand],
+        rect: IRect,
+        world: IRect,
+    ) -> Result<Option<Layer>, SvgError> {
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let first = self.stack.is_empty();
         // The very first (base) canvas is always allowed; it is bounded by MAX_PIXELS.
@@ -726,7 +932,7 @@ impl Renderer<'_> {
         self.real_layers += 1;
         self.stack.push(Entry::Real(Layer::new(rect, 1.0, None)));
         self.floor = 1;
-        let result = self.run(commands, rect);
+        let result = self.run(commands, rect, world);
         while self.stack.len() > 1 {
             self.pop_layer();
         }
@@ -743,8 +949,8 @@ impl Renderer<'_> {
     }
 
     /// Executes a command list on top of the current stack.
-    fn run(&mut self, commands: &[SceneCommand], view: IRect) -> Result<(), SvgError> {
-        let bounds = layer_bounds(commands, view);
+    fn run(&mut self, commands: &[SceneCommand], view: IRect, world: IRect) -> Result<(), SvgError> {
+        let bounds = layer_bounds(commands, view, world, self.limits.max_layer_bytes);
         let mut push_index = 0usize;
         let mut skip_depth = 0usize;
         for cmd in commands {
@@ -770,7 +976,7 @@ impl Renderer<'_> {
                     let b = bounds.get(push_index).copied().flatten();
                     push_index += 1;
                     match b {
-                        Some(rect) => self.push_layer(l, rect)?,
+                        Some(b) => self.push_layer(l, b)?,
                         None => skip_depth = 1,
                     }
                 }
@@ -952,7 +1158,8 @@ impl Renderer<'_> {
         !self.edges.is_empty()
     }
 
-    fn push_layer(&mut self, l: &LayerCommand, rect: IRect) -> Result<(), SvgError> {
+    fn push_layer(&mut self, l: &LayerCommand, bounds: LayerRect) -> Result<(), SvgError> {
+        let rect = bounds.rect;
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let needs_coverage = l.clip.is_some() || l.mask.is_some();
         let clip_bytes = if needs_coverage { rect.area() } else { 0 };
@@ -969,6 +1176,7 @@ impl Renderer<'_> {
             let mut layer = Layer::new(rect, l.opacity, clip);
             layer.blend = l.blend;
             layer.filter = l.filter.clone();
+            layer.fallback = bounds.fallback;
             self.stack.push(Entry::Real(layer));
         } else {
             // Over budget: approximate by applying opacity and coverage to
@@ -1021,7 +1229,7 @@ impl Renderer<'_> {
                     <= self.limits.max_layer_bytes
             {
                 used += 1;
-                if let Ok(Some(layer)) = self.render_isolated(commands, r) {
+                if let Ok(Some(layer)) = self.render_isolated(commands, r, r) {
                     let px = layer
                         .data
                         .as_chunks::<4>()
@@ -1045,7 +1253,12 @@ impl Renderer<'_> {
                     *d = s.map(to_u16);
                 }
             }
-            None => layer.data.fill(0),
+            None => match layer.fallback.take() {
+                // Edge bleed made the layer too large for the filter's
+                // buffers: retry on the clipped part (as without bleed).
+                Some(clipped) if crop_layer(layer, clipped) => self.apply_filter(layer, filter),
+                _ => layer.data.fill(0),
+            },
         }
     }
 
@@ -1069,7 +1282,7 @@ impl Renderer<'_> {
         if depth >= MAX_SUBRENDER_NESTING {
             return Ok(vec![0; rect.area()]);
         }
-        let Some(layer) = self.render_isolated(&mask.commands, rect)? else {
+        let Some(layer) = self.render_isolated(&mask.commands, rect, rect)? else {
             // Could not be rendered within limits: fully masked.
             return Ok(vec![0; rect.area()]);
         };

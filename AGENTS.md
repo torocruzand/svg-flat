@@ -93,7 +93,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
 | Output size | `raster::MAX_PIXELS` |
 | Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` |
-| Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes` |
+| Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes`; edge bleed past the canvas capped by `raster::MAX_FILTER_BLEED` and an area factor |
 | Images | `image::MAX_IMAGE_PIXELS`, decode once per element, SVG images one level deep |
 | Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |
 | Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |

@@ -490,31 +490,84 @@ fn crossing_sort_worst_cases_are_bounded() {
     timed(|| doc.render_rgba(512, 512, Color::BLACK));
 }
 
+/// Runs `f` on a thread with a 256 KiB stack (a stack overflow aborts the
+/// test process, so this fails loudly if rendering recurses per level).
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 #[test]
 fn maximum_nesting_fits_a_small_thread_stack() {
-    // The deepest document the default limits accept (nested groups, each
-    // with opacity and a mask) must render on a 512 KiB thread.
-    // Expanded depth = svg + groups + rect, plus the mask subtree (mask,
-    // rect) referenced from the innermost group.
-    let depth = ParseOptions::default().max_depth - 4;
+    // The deepest document the ceiling allows (nested groups, each with
+    // opacity, a mask and a filter, so every level also starts a nested
+    // walk and a bounding-box walk) renders on a 256 KiB thread.
+    // Expanded depth = svg + groups + rect, plus the referenced subtrees.
+    let depth = svg_flat::MAX_DEPTH_CEILING - 4;
     let mut s = String::from(
-        r#"<svg viewBox="0 0 10 10"><defs><mask id="m"><rect width="10" height="10" fill="white"/></mask></defs>"#,
+        r#"<svg viewBox="0 0 10 10"><defs><mask id="m"><rect width="10" height="10" fill="white"/></mask><filter id="f"><feOffset dx="1"/></filter></defs>"#,
     );
-    s.push_str(&r#"<g opacity="0.99" mask="url(#m)">"#.repeat(depth));
+    s.push_str(&r#"<g opacity="0.99" mask="url(#m)" filter="url(#f)">"#.repeat(depth));
     s.push_str(r#"<rect width="10" height="10"/>"#);
     s.push_str(&"</g>".repeat(depth));
     s.push_str("</svg>");
-    let doc = SvgDocument::parse(&s).unwrap();
-    let pm = std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(move || doc.render_rgba(64, 64, Color::BLACK))
-        .unwrap()
-        .join()
-        .unwrap();
+    let opts = ParseOptions::default().max_depth(svg_flat::MAX_DEPTH_CEILING);
+    let doc = SvgDocument::parse_with_options(&s, &opts).unwrap();
+    let pm = timed(|| on_small_stack(move || doc.render_rgba(64, 64, Color::BLACK)));
     assert_eq!(pm.width(), 64);
-    // One level more than the limit is rejected at parse time.
-    let deep = format!("<svg>{}{}</svg>", "<g>".repeat(200), "</g>".repeat(200));
-    assert!(matches!(SvgDocument::parse(&deep), Err(SvgError::TooDeep { .. })));
+    // Without the opt-in, the default limit rejects it at parse time.
+    assert!(matches!(SvgDocument::parse(&s), Err(SvgError::TooDeep { .. })));
+}
+
+#[test]
+fn nested_subrenders_at_maximum_depth_fit_a_small_thread_stack() {
+    // Every kind of nested walk, chained until each nesting cap is hit
+    // (8 masks, 4 patterns, 4 markers, 2 `feImage`s): each level's content
+    // is a deep group around the element that references the next level,
+    // so the tree depth also approaches the ceiling.
+    let kinds = "MPKFMPKFMPKMPKMMMM";
+    let deep = 200;
+    let reference = |kind: u8, i: usize| match kind {
+        b'M' => format!(r#"<rect width="32" height="32" fill="white" mask="url(#n{i})"/>"#),
+        b'P' => format!(r#"<rect width="32" height="32" fill="url(#n{i})"/>"#),
+        b'K' => format!(r#"<path d="M1 1L4 7L7 1" stroke="white" marker-mid="url(#n{i})"/>"#),
+        _ => format!(r#"<rect width="4" height="4" filter="url(#n{i})"/>"#),
+    };
+    let mut defs = String::new();
+    for (i, kind) in kinds.bytes().enumerate() {
+        let inner = kinds.as_bytes().get(i + 1).map_or_else(
+            || r#"<rect width="2" height="2" fill="white"/>"#.to_owned(),
+            |&k| reference(k, i + 1),
+        );
+        let content = format!("{}{inner}{}", "<g>".repeat(deep), "</g>".repeat(deep));
+        let _ = match kind {
+            b'M' => write!(defs, r#"<mask id="n{i}">{content}</mask>"#),
+            b'P' => write!(
+                defs,
+                r#"<pattern id="n{i}" width="8" height="8" patternUnits="userSpaceOnUse">{content}</pattern>"#
+            ),
+            b'K' => write!(
+                defs,
+                r#"<marker id="n{i}" markerWidth="4" markerHeight="4">{content}</marker>"#
+            ),
+            _ => write!(
+                defs,
+                r##"<filter id="n{i}"><feImage href="#c{i}"/></filter><g id="c{i}">{content}</g>"##
+            ),
+        };
+    }
+    let s = format!(
+        r#"<svg viewBox="0 0 32 32"><defs>{defs}</defs>{}</svg>"#,
+        reference(kinds.as_bytes()[0], 0)
+    );
+    let opts = ParseOptions::default().max_depth(svg_flat::MAX_DEPTH_CEILING);
+    let doc = SvgDocument::parse_with_options(&s, &opts).unwrap();
+    let pm = timed(|| on_small_stack(move || doc.render_rgba(32, 32, Color::BLACK)));
+    assert_eq!(pm.width(), 32);
 }
 
 #[test]
@@ -580,19 +633,14 @@ fn depth_ceiling_cannot_be_lifted() {
     let lifted = ParseOptions::default().max_depth(1_000_000);
     // Beyond the ceiling: rejected even though the options allow it.
     assert_eq!(
-        SvgDocument::parse_with_options(&doc(600), &lifted).unwrap_err(),
+        SvgDocument::parse_with_options(&doc(svg_flat::MAX_DEPTH_CEILING + 100), &lifted).unwrap_err(),
         SvgError::TooDeep {
             limit: svg_flat::MAX_DEPTH_CEILING
         }
     );
-    // At the ceiling: renders on a standard 2 MiB thread.
+    // At the ceiling: renders on a small thread stack.
     let parsed = SvgDocument::parse_with_options(&doc(svg_flat::MAX_DEPTH_CEILING - 3), &lifted).unwrap();
-    let pm = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || parsed.render_rgba(8, 8, Color::BLACK))
-        .unwrap()
-        .join()
-        .unwrap();
+    let pm = on_small_stack(move || parsed.render_rgba(8, 8, Color::BLACK));
     assert_eq!(pm.pixel(4, 4).unwrap().a, 255);
 }
 
@@ -610,5 +658,69 @@ fn hostile_lighting_parameters() {
         let doc = SvgDocument::parse(&svg).unwrap();
         let pm = doc.render_rgba(16, 16, Color::BLACK);
         assert_eq!(pm.data().len(), 16 * 16 * 4);
+    }
+}
+
+#[test]
+fn hostile_filter_regions_near_the_canvas_edges() {
+    // Regions far larger than the canvas, non-finite or huge parameters and
+    // transforms, placed across every edge: edge bleed stays capped (by
+    // MAX_FILTER_BLEED, the area factor and MAX_FILTER_PIXELS) and fast.
+    let regions = [
+        r#"filterUnits="userSpaceOnUse" x="-1e30" y="-1e30" width="1e31" height="1e31""#,
+        r#"filterUnits="userSpaceOnUse" x="-1e6" y="-5" width="2e6" height="10""#,
+        r#"filterUnits="userSpaceOnUse" x="-inf" y="nan" width="inf" height="1e38""#,
+        r#"x="-1000" y="-1000" width="2000" height="2000""#,
+    ];
+    let prims = [
+        r#"<feOffset dx="1e9" dy="-1e9"/>"#,
+        r#"<feOffset dx="-30" dy="30"/>"#,
+        r#"<feGaussianBlur stdDeviation="1e6"/>"#,
+        r#"<feMorphology operator="dilate" radius="1e5"/>"#,
+        r#"<feTile/>"#,
+        r#"<feConvolveMatrix order="15" kernelMatrix="1"/>"#,
+        r#"<feTurbulence baseFrequency="0.5" numOctaves="10"/><feDisplacementMap in="SourceGraphic" scale="1e9"/>"#,
+    ];
+    let placements = [
+        r#"x="-50" y="-50" width="60" height="60""#,
+        r#"x="250" y="250" width="60" height="60""#,
+        r#"x="-1e7" y="100" width="2e7" height="5" transform="rotate(30 128 128)""#,
+        r#"x="0" y="0" width="1" height="1" transform="scale(1e6)""#,
+    ];
+    for region in regions {
+        for prim in prims {
+            for at in placements {
+                let svg = format!(
+                    r#"<svg width="256" height="256"><filter id="f" {region}>{prim}</filter><rect {at} fill="blue" filter="url(#f)"/></svg>"#
+                );
+                let doc = SvgDocument::parse(&svg).unwrap();
+                let pm = timed(|| doc.render_rgba(64, 64, Color::BLACK));
+                assert_eq!(pm.data().len(), 64 * 64 * 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_bleeding_filters_are_bounded() {
+    // Many nested filtered groups, each region reaching far past the canvas
+    // on every side: each layer grows at most by the bleed caps, and the
+    // layer depth and byte limits still apply.
+    let depth = 60;
+    let mut s = String::from(
+        r#"<svg width="64" height="64"><filter id="f" filterUnits="userSpaceOnUse" x="-5000" y="-5000" width="10064" height="10064"><feOffset dx="1" dy="1"/><feGaussianBlur stdDeviation="2"/></filter>"#,
+    );
+    s.push_str(&r#"<g filter="url(#f)">"#.repeat(depth));
+    s.push_str(r#"<rect x="-100" y="-100" width="300" height="300" fill="blue"/>"#);
+    s.push_str(&"</g>".repeat(depth));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = timed(|| doc.render_rgba(64, 64, Color::BLACK));
+    // Content covers the canvas and beyond, so blurring keeps it opaque.
+    assert_eq!(pm.pixel(32, 32).unwrap().a, 255);
+    for limit in [64 * 64 * 8, 1 << 20, 1 << 24] {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_layer_bytes(limit));
+        let pm = timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+        assert_eq!(pm.data().len(), 64 * 64 * 4);
     }
 }

@@ -16,7 +16,8 @@ use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
 use crate::{RenderOptions, SvgDocument};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// A resolved, renderer-agnostic draw list.
@@ -989,6 +990,55 @@ impl TextOutline {
 // Builder
 // ----------------------------------------------------------------------------
 
+/// An element whose bounding box waits for its children's boxes.
+struct BboxFrame {
+    id: NodeId,
+    depth: usize,
+    kind: BboxKind,
+}
+
+enum BboxKind {
+    /// Union of the element children from index `next` on; `pending` is
+    /// the child whose box is being computed.
+    Group {
+        next: usize,
+        pending: Option<NodeId>,
+        acc: Option<Rect>,
+    },
+    /// `<use>`: the target's box mapped by `xform`.
+    Use {
+        target: NodeId,
+        xform: Transform,
+        entered: bool,
+        result: Option<Rect>,
+    },
+}
+
+/// Pending work of the iterative scene walk ([`Builder::run`]).
+enum Task {
+    /// Render one element with its parent's computed style.
+    Node {
+        id: NodeId,
+        parent: Rc<Style>,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    },
+    /// Render the element children of `parent` from index `next` on.
+    Children {
+        parent: NodeId,
+        next: usize,
+        style: Rc<Style>,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    },
+    /// Close a layer opened by the element being rendered.
+    PopLayer,
+    /// Leave a `<use>` instance.
+    PopUse,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Viewport {
     w: f32,
@@ -1263,12 +1313,19 @@ impl Builder<'_, '_> {
         let Some((pushed, _)) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
         };
-        for child in doc.element_children(root) {
-            self.render_node(child, &style, t, vp, 1);
-        }
+        let mut stack = Vec::new();
         if pushed {
-            self.commands.push(SceneCommand::PopLayer);
+            stack.push(Task::PopLayer);
         }
+        stack.push(Task::Children {
+            parent: root,
+            next: 0,
+            style: Rc::new(style),
+            t,
+            vp,
+            depth: 1,
+        });
+        self.run(stack);
     }
 
     /// Evaluates conditional processing attributes (`requiredExtensions`,
@@ -1354,8 +1411,8 @@ impl Builder<'_, '_> {
             .filter(|v| v.is_finite())
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     /// Pushes a layer for opacity, clip, mask, filter or blending if needed.
     /// Returns `None` if the element is invisible (opacity 0), else whether a
@@ -1421,8 +1478,8 @@ impl Builder<'_, '_> {
         }
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     fn cascade(&self, parent: &Style, id: NodeId, vp: Viewport) -> Style {
         let doc = self.doc;
@@ -1570,7 +1627,85 @@ impl Builder<'_, '_> {
         s
     }
 
-    fn render_node(&mut self, id: NodeId, parent: &Style, t: Transform, vp: Viewport, depth: usize) {
+    /// Renders the element children of `parent` (see [`Builder::run`]).
+    fn render_children(&mut self, parent: NodeId, style: Style, t: Transform, vp: Viewport, depth: usize) {
+        self.run(vec![Task::Children {
+            parent,
+            next: 0,
+            style: Rc::new(style),
+            t,
+            vp,
+            depth,
+        }]);
+    }
+
+    /// Walks the tree iteratively: `stack` is a heap-allocated work list,
+    /// so document nesting never consumes thread stack. Only paint servers,
+    /// markers, masks and `feImage` start a nested walk, and each of those
+    /// is capped by a small constant (`MAX_*_NESTING`), independent of
+    /// `max_depth`. The stack holds at most three tasks per nesting level.
+    fn run(&mut self, mut stack: Vec<Task>) {
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::PopLayer => self.commands.push(SceneCommand::PopLayer),
+                Task::PopUse => {
+                    self.use_stack.pop();
+                }
+                // Budgets only decrease: once exhausted no element can render,
+                // so pending work is dropped and only the pops run.
+                Task::Children { .. } | Task::Node { .. } if self.budget.get() == 0 || self.draw_budget == 0 => {}
+                Task::Node {
+                    id,
+                    parent,
+                    t,
+                    vp,
+                    depth,
+                } => self.enter_node(&mut stack, id, &parent, t, vp, depth),
+                Task::Children {
+                    parent,
+                    next,
+                    style,
+                    t,
+                    vp,
+                    depth,
+                } => {
+                    let doc = self.doc;
+                    let children = doc.children(parent);
+                    let found = children
+                        .iter()
+                        .enumerate()
+                        .skip(next)
+                        .find(|&(_, &c)| doc.is_element(c))
+                        .map(|(i, &c)| (i, c));
+                    if let Some((i, child)) = found {
+                        let style2 = Rc::clone(&style);
+                        stack.push(Task::Children {
+                            parent,
+                            next: i + 1,
+                            style,
+                            t,
+                            vp,
+                            depth,
+                        });
+                        self.enter_node(&mut stack, child, &style2, t, vp, depth);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders one element: leaf content is emitted at once; containers
+    /// push their children and closing pops onto `stack` (LIFO, so the
+    /// pops pushed first run after the children).
+    fn enter_node(
+        &mut self,
+        stack: &mut Vec<Task>,
+        id: NodeId,
+        parent: &Style,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    ) {
         if depth > self.max_depth || self.draw_budget == 0 || !self.spend() {
             return;
         }
@@ -1593,20 +1728,32 @@ impl Builder<'_, '_> {
         let Some((pushed, folded)) = self.begin_effects(id, &local, vp, fold, depth) else {
             return;
         };
+        if pushed {
+            stack.push(Task::PopLayer);
+        }
         let paint_opacity = if folded { opacity } else { 1.0 };
 
         match name {
-            "g" | "a" => {
-                for child in doc.element_children(id) {
-                    self.render_node(child, &style, local, vp, depth + 1);
-                }
-            }
+            "g" | "a" => stack.push(Task::Children {
+                parent: id,
+                next: 0,
+                style: Rc::new(style),
+                t: local,
+                vp,
+                depth: depth + 1,
+            }),
             "switch" => {
                 // The first direct child whose conditions pass is rendered.
                 if let Some(child) = doc.element_children(id).find(|&c| {
                     is_renderable(doc.name(c)) && doc.prop(c, "display") != Some("none") && self.conditions_pass(c)
                 }) {
-                    self.render_node(child, &style, local, vp, depth + 1);
+                    stack.push(Task::Node {
+                        id: child,
+                        parent: Rc::new(style),
+                        t: local,
+                        vp,
+                        depth: depth + 1,
+                    });
                 }
             }
             "svg" => {
@@ -1614,9 +1761,9 @@ impl Builder<'_, '_> {
                 let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
                 let w = self.length_attr(id, "width", style.font_size, vp.w).unwrap_or(vp.w);
                 let h = self.length_attr(id, "height", style.font_size, vp.h).unwrap_or(vp.h);
-                self.render_viewport(id, &style, local, Rect::from_xywh(x, y, w, h), depth);
+                self.render_viewport(stack, id, style, local, Rect::from_xywh(x, y, w, h), depth);
             }
-            "use" => self.render_use(id, &style, local, vp, depth),
+            "use" => self.render_use(stack, id, style, local, vp, depth),
             "text" => self.render_text(id, &style, local, vp, paint_opacity),
             "image" if style.visible => self.render_image(id, &style, local, vp),
             "image" => {}
@@ -1635,13 +1782,18 @@ impl Builder<'_, '_> {
                 }
             }
         }
-        if pushed {
-            self.commands.push(SceneCommand::PopLayer);
-        }
     }
 
-    /// Renders the children of a nested `<svg>` or a `<symbol>` into a new viewport.
-    fn render_viewport(&mut self, id: NodeId, style: &Style, t: Transform, rect: Rect, depth: usize) {
+    /// Queues the children of a nested `<svg>` or a `<symbol>` in a new viewport.
+    fn render_viewport(
+        &mut self,
+        stack: &mut Vec<Task>,
+        id: NodeId,
+        style: Style,
+        t: Transform,
+        rect: Rect,
+        depth: usize,
+    ) {
         let (w, h) = (rect.width(), rect.height());
         if !(w > 0.0 && h > 0.0) {
             return;
@@ -1653,7 +1805,6 @@ impl Builder<'_, '_> {
             .map(AspectRatio::parse)
             .unwrap_or_default();
         let overflow_visible = matches!(doc.attr(id, "overflow").map(str::trim), Some("visible" | "auto"));
-        let mut pushed = false;
         if !overflow_visible {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,
@@ -1670,7 +1821,7 @@ impl Builder<'_, '_> {
                 blend: BlendMode::Normal,
                 filter: None,
             }));
-            pushed = true;
+            stack.push(Task::PopLayer);
         }
         let mut inner = t * Transform::translate(rect.x0, rect.y0);
         let new_vp = match vb {
@@ -1683,15 +1834,25 @@ impl Builder<'_, '_> {
             }
             None => Viewport { w, h },
         };
-        for child in doc.element_children(id) {
-            self.render_node(child, style, inner, new_vp, depth + 1);
-        }
-        if pushed {
-            self.commands.push(SceneCommand::PopLayer);
-        }
+        stack.push(Task::Children {
+            parent: id,
+            next: 0,
+            style: Rc::new(style),
+            t: inner,
+            vp: new_vp,
+            depth: depth + 1,
+        });
     }
 
-    fn render_use(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, depth: usize) {
+    fn render_use(
+        &mut self,
+        stack: &mut Vec<Task>,
+        id: NodeId,
+        style: Style,
+        t: Transform,
+        vp: Viewport,
+        depth: usize,
+    ) {
         let doc = self.doc;
         let Some(target) = doc.href(id).and_then(|h| doc.resolve_fragment(h)) else {
             return;
@@ -1703,10 +1864,11 @@ impl Builder<'_, '_> {
         let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
         let t2 = t * Transform::translate(x, y);
         self.use_stack.push(target);
+        stack.push(Task::PopUse);
         match doc.name(target) {
             "symbol" | "svg" => {
                 if doc.prop(target, "display") != Some("none") {
-                    let tstyle = self.cascade(style, target, vp);
+                    let tstyle = self.cascade(&style, target, vp);
                     let w = self
                         .length_attr(id, "width", style.font_size, vp.w)
                         .or_else(|| self.length_attr(target, "width", style.font_size, vp.w))
@@ -1728,16 +1890,21 @@ impl Builder<'_, '_> {
                     // The instantiated symbol is a group: its own opacity,
                     // clip-path, mask and filter apply.
                     if let Some((pushed, _)) = self.begin_effects(target, &tt, vp, false, depth + 1) {
-                        self.render_viewport(target, &tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
                         if pushed {
-                            self.commands.push(SceneCommand::PopLayer);
+                            stack.push(Task::PopLayer);
                         }
+                        self.render_viewport(stack, target, tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
                     }
                 }
             }
-            _ => self.render_node(target, style, t2, vp, depth + 1),
+            _ => stack.push(Task::Node {
+                id: target,
+                parent: Rc::new(style),
+                t: t2,
+                vp,
+                depth: depth + 1,
+            }),
         }
-        self.use_stack.pop();
     }
 
     fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Arc<Path>> {
@@ -1841,8 +2008,8 @@ impl Builder<'_, '_> {
         self.emit_stroke(path, style, t, vp, paint_opacity, false);
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     fn emit_fill(&mut self, path: &Arc<Path>, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         if !style.visible || path.is_empty() {
@@ -1866,8 +2033,8 @@ impl Builder<'_, '_> {
         }
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     /// Emits the stroke. With `non_scaling` (`vector-effect:
     /// non-scaling-stroke`) the geometry is pre-transformed to device space
@@ -2041,9 +2208,7 @@ impl Builder<'_, '_> {
                 let saved = core::mem::take(&mut self.commands);
                 let style = self.cascade(&Style::initial(self.current_color), owner, vp);
                 let depth = self.cur_depth + 1;
-                for child in doc.element_children(owner) {
-                    self.render_node(child, &style, content_t, vp, depth);
-                }
+                self.render_children(owner, style, content_t, vp, depth);
                 let content: Arc<[SceneCommand]> = core::mem::replace(&mut self.commands, saved).into();
                 self.pattern_stack.pop();
                 if self.pattern_cache.len() < MAX_CACHED_GRADIENTS {
@@ -2257,46 +2422,129 @@ impl Builder<'_, '_> {
     }
 
     /// Geometric bounding box of an element in its own user space.
+    ///
+    /// A post-order walk over an explicit stack (no recursion); each child
+    /// box is mapped into its parent's space before the union, as a
+    /// recursive definition would.
     fn node_bbox(&self, id: NodeId, vp: Viewport, depth: usize) -> Option<Rect> {
+        let mut stack: Vec<BboxFrame> = Vec::new();
+        // Elements on the current path: reaching one again means a reference
+        // cycle (kept in lenient mode), which contributes nothing. Without
+        // this, branching cycles would spend the whole budget.
+        let mut active: HashSet<NodeId> = HashSet::new();
+        let mut result: Option<Rect> = match self.bbox_enter(id, vp, depth) {
+            Ok(r) => return r,
+            Err(frame) => {
+                active.insert(frame.id);
+                stack.push(frame);
+                None
+            }
+        };
+        let mut delivered = false;
+        while let Some(top) = stack.last_mut() {
+            if delivered {
+                delivered = false;
+                match &mut top.kind {
+                    BboxKind::Group { pending, acc, .. } => {
+                        if let (Some(c), Some(cb)) = (pending.take(), result) {
+                            let cb = if self.doc.name(c) == "svg" {
+                                cb
+                            } else {
+                                cb.transform(&self.transform_attr(c))
+                            };
+                            *acc = Some(acc.map_or(cb, |r| r.union(&cb)));
+                        }
+                    }
+                    BboxKind::Use { xform, result: r, .. } => *r = result.map(|tb| tb.transform(xform)),
+                }
+            }
+            let child_depth = top.depth + 1;
+            let next = match &mut top.kind {
+                BboxKind::Group { next, pending, .. } => {
+                    let doc = self.doc;
+                    let found = doc.children(top.id).iter().enumerate().skip(*next).find(|&(_, &c)| {
+                        doc.is_element(c) && doc.prop(c, "display") != Some("none") && is_renderable(doc.name(c))
+                    });
+                    found.map(|(i, &c)| {
+                        *next = i + 1;
+                        *pending = Some(c);
+                        c
+                    })
+                }
+                BboxKind::Use { target, entered, .. } => (!core::mem::replace(entered, true)).then_some(*target),
+            };
+            match next {
+                Some(c) if active.contains(&c) => {
+                    result = None;
+                    delivered = true;
+                }
+                Some(c) => match self.bbox_enter(c, vp, child_depth) {
+                    Ok(r) => {
+                        result = r;
+                        delivered = true;
+                    }
+                    Err(frame) => {
+                        active.insert(frame.id);
+                        stack.push(frame);
+                    }
+                },
+                None => {
+                    let frame = stack.pop();
+                    if let Some(f) = &frame {
+                        active.remove(&f.id);
+                    }
+                    result = match frame.map(|f| f.kind) {
+                        Some(BboxKind::Group { acc, .. }) => acc,
+                        Some(BboxKind::Use { result, .. }) => result,
+                        None => None,
+                    };
+                    delivered = true;
+                }
+            }
+        }
+        result
+    }
+
+    /// Visits one element for [`Builder::node_bbox`]: `Ok` with its box
+    /// when it has no children to measure, `Err` with a frame otherwise.
+    fn bbox_enter(&self, id: NodeId, vp: Viewport, depth: usize) -> Result<Option<Rect>, BboxFrame> {
         if depth > self.max_depth || !self.spend() {
-            return None;
+            return Ok(None);
         }
         let doc = self.doc;
         let name = doc.name(id);
         if SHAPES.contains(&name) {
-            return self.shape_path(id, vp, 16.0).and_then(|p| p.bounds());
+            return Ok(self.shape_path(id, vp, 16.0).and_then(|p| p.bounds()));
         }
-        let union_children = |b: &Self| -> Option<Rect> {
-            let mut r: Option<Rect> = None;
-            for c in doc.element_children(id) {
-                if doc.prop(c, "display") == Some("none") || !is_renderable(doc.name(c)) {
-                    continue;
-                }
-                if let Some(cb) = b.node_bbox(c, vp, depth + 1) {
-                    let cb = if doc.name(c) == "svg" {
-                        cb
-                    } else {
-                        cb.transform(&b.transform_attr(c))
-                    };
-                    r = Some(match r {
-                        Some(r) => r.union(&cb),
-                        None => cb,
-                    });
-                }
-            }
-            r
-        };
         match name {
-            "g" | "a" | "switch" | "svg" => union_children(self),
+            "g" | "a" | "switch" | "svg" => Err(BboxFrame {
+                id,
+                depth,
+                kind: BboxKind::Group {
+                    next: 0,
+                    pending: None,
+                    acc: None,
+                },
+            }),
             "use" => {
-                let target = doc.href(id).and_then(|h| doc.resolve_fragment(h))?;
+                let Some(target) = doc.href(id).and_then(|h| doc.resolve_fragment(h)) else {
+                    return Ok(None);
+                };
                 if target == id {
-                    return None;
+                    return Ok(None);
                 }
                 let x = self.length_attr(id, "x", 16.0, vp.w).unwrap_or(0.0);
                 let y = self.length_attr(id, "y", 16.0, vp.h).unwrap_or(0.0);
-                let tb = self.node_bbox(target, vp, depth + 1)?;
-                Some(tb.transform(&(Transform::translate(x, y) * self.transform_attr(target))))
+                Err(BboxFrame {
+                    id,
+                    depth,
+                    kind: BboxKind::Use {
+                        target,
+                        xform: Transform::translate(x, y) * self.transform_attr(target),
+                        entered: false,
+                        result: None,
+                    },
+                })
             }
             "text" => {
                 let style = Style::initial(Color::BLACK);
@@ -2306,9 +2554,9 @@ impl Builder<'_, '_> {
                         r = Some(r.map_or(b, |r| r.union(&b)));
                     }
                 }
-                r
+                Ok(r)
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -2435,8 +2683,8 @@ impl Builder<'_, '_> {
         decoded
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     fn render_image(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport) {
         let Some(source) = self.image_source(id) else { return };
@@ -2546,8 +2794,8 @@ impl Builder<'_, '_> {
         }
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     /// Draws `marker-start` / `marker-mid` / `marker-end` on a path's vertices.
     fn render_markers(&mut self, path: &Path, style: &Style, t: Transform, vp: Viewport, depth: usize) {
@@ -2662,9 +2910,7 @@ impl Builder<'_, '_> {
             w: vb.width,
             h: vb.height,
         });
-        for child in doc.element_children(marker) {
-            self.render_node(child, &mstyle, inner, mvp, depth + 1);
-        }
+        self.render_children(marker, mstyle, inner, mvp, depth + 1);
         self.marker_stack.pop();
         if clip {
             self.commands.push(SceneCommand::PopLayer);
@@ -3168,7 +3414,13 @@ impl Builder<'_, '_> {
                     // Placed at the subregion origin (as resvg and browsers do).
                     let style = Style::initial(self.current_color);
                     let depth = self.cur_depth + 1;
-                    self.render_node(target, &style, *t * Transform::translate(sub.x0, sub.y0), vp, depth);
+                    self.run(vec![Task::Node {
+                        id: target,
+                        parent: Rc::new(style),
+                        t: *t * Transform::translate(sub.x0, sub.y0),
+                        vp,
+                        depth,
+                    }]);
                 }
             }
             Some(_) => {
@@ -3401,9 +3653,7 @@ impl Builder<'_, '_> {
         self.mask_stack.push(mask_id);
         let saved = core::mem::take(&mut self.commands);
         let style = self.cascade(&Style::initial(self.current_color), mask_id, vp);
-        for child in doc.element_children(mask_id) {
-            self.render_node(child, &style, content_t, vp, depth + 1);
-        }
+        self.render_children(mask_id, style, content_t, vp, depth + 1);
         let commands = core::mem::replace(&mut self.commands, saved);
         let nested = doc
             .prop(mask_id, "mask")
@@ -3721,8 +3971,8 @@ impl Builder<'_, '_> {
         }
     }
 
-    // Kept out of line so its locals don't enlarge the recursive
-    // `render_node` frame (bounds stack use per nesting level).
+    // Kept out of line so its locals don't enlarge the
+    // `enter_node` frame (nested walks for paint servers, markers and masks).
     #[inline(never)]
     fn render_text(&mut self, id: NodeId, style: &Style, t: Transform, vp: Viewport, paint_opacity: f32) {
         for (path, st) in self.text_paths(id, style, vp) {
