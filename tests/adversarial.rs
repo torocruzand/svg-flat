@@ -660,3 +660,67 @@ fn hostile_lighting_parameters() {
         assert_eq!(pm.data().len(), 16 * 16 * 4);
     }
 }
+
+#[test]
+fn hostile_filter_regions_near_the_canvas_edges() {
+    // Regions far larger than the canvas, non-finite or huge parameters and
+    // transforms, placed across every edge: edge bleed stays capped (by
+    // MAX_FILTER_BLEED, the area factor and MAX_FILTER_PIXELS) and fast.
+    let regions = [
+        r#"filterUnits="userSpaceOnUse" x="-1e30" y="-1e30" width="1e31" height="1e31""#,
+        r#"filterUnits="userSpaceOnUse" x="-1e6" y="-5" width="2e6" height="10""#,
+        r#"filterUnits="userSpaceOnUse" x="-inf" y="nan" width="inf" height="1e38""#,
+        r#"x="-1000" y="-1000" width="2000" height="2000""#,
+    ];
+    let prims = [
+        r#"<feOffset dx="1e9" dy="-1e9"/>"#,
+        r#"<feOffset dx="-30" dy="30"/>"#,
+        r#"<feGaussianBlur stdDeviation="1e6"/>"#,
+        r#"<feMorphology operator="dilate" radius="1e5"/>"#,
+        r#"<feTile/>"#,
+        r#"<feConvolveMatrix order="15" kernelMatrix="1"/>"#,
+        r#"<feTurbulence baseFrequency="0.5" numOctaves="10"/><feDisplacementMap in="SourceGraphic" scale="1e9"/>"#,
+    ];
+    let placements = [
+        r#"x="-50" y="-50" width="60" height="60""#,
+        r#"x="250" y="250" width="60" height="60""#,
+        r#"x="-1e7" y="100" width="2e7" height="5" transform="rotate(30 128 128)""#,
+        r#"x="0" y="0" width="1" height="1" transform="scale(1e6)""#,
+    ];
+    for region in regions {
+        for prim in prims {
+            for at in placements {
+                let svg = format!(
+                    r#"<svg width="256" height="256"><filter id="f" {region}>{prim}</filter><rect {at} fill="blue" filter="url(#f)"/></svg>"#
+                );
+                let doc = SvgDocument::parse(&svg).unwrap();
+                let pm = timed(|| doc.render_rgba(64, 64, Color::BLACK));
+                assert_eq!(pm.data().len(), 64 * 64 * 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_bleeding_filters_are_bounded() {
+    // Many nested filtered groups, each region reaching far past the canvas
+    // on every side: each layer grows at most by the bleed caps, and the
+    // layer depth and byte limits still apply.
+    let depth = 60;
+    let mut s = String::from(
+        r#"<svg width="64" height="64"><filter id="f" filterUnits="userSpaceOnUse" x="-5000" y="-5000" width="10064" height="10064"><feOffset dx="1" dy="1"/><feGaussianBlur stdDeviation="2"/></filter>"#,
+    );
+    s.push_str(&r#"<g filter="url(#f)">"#.repeat(depth));
+    s.push_str(r#"<rect x="-100" y="-100" width="300" height="300" fill="blue"/>"#);
+    s.push_str(&"</g>".repeat(depth));
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    let pm = timed(|| doc.render_rgba(64, 64, Color::BLACK));
+    // Content covers the canvas and beyond, so blurring keeps it opaque.
+    assert_eq!(pm.pixel(32, 32).unwrap().a, 255);
+    for limit in [64 * 64 * 8, 1 << 20, 1 << 24] {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_layer_bytes(limit));
+        let pm = timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+        assert_eq!(pm.data().len(), 64 * 64 * 4);
+    }
+}

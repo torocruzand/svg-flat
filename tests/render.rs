@@ -1594,3 +1594,74 @@ fn zero_morphology_radius_passes_the_input_through() {
         assert_eq!(px(&render(&svg, 4, 4), 2, 2), [255, 0, 0, 255], "{r:?}");
     }
 }
+
+#[test]
+fn filters_see_content_beyond_the_canvas() {
+    // A rect entirely left of the canvas, shifted in by `feOffset`: the
+    // first 5 columns are covered exactly.
+    let filter = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-20" y="-20" width="50" height="50">"#;
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="10" height="10">{filter}<feOffset dx="5"/></filter><rect x="-10" width="10" height="10" fill="blue" filter="url(#f)"/></svg>"#
+        ),
+        10,
+        10,
+    );
+    for y in [0, 5, 9] {
+        assert_eq!(px(&pm, 0, y), [0, 0, 255, 255]);
+        assert_eq!(px(&pm, 4, y), [0, 0, 255, 255]);
+        assert_eq!(px(&pm, 5, y), [0, 0, 0, 0]);
+    }
+    assert!((alpha_sum(&pm) - 50.0).abs() < 1e-3);
+
+    // The same past the bottom-right corner, shifted up and left.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="10" height="10">{filter}<feOffset dx="-4" dy="-3"/></filter><rect x="10" y="10" width="10" height="10" fill="blue" filter="url(#f)"/></svg>"#
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 6, 7), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 9, 9), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 9), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 9, 6), [0, 0, 0, 0]);
+    assert!((alpha_sum(&pm) - 12.0).abs() < 1e-3);
+
+    // The filtered element's clip still applies to the result.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="10" height="10">{filter}<feOffset dx="5"/></filter><clipPath id="c"><rect x="3" width="10" height="10"/></clipPath><g clip-path="url(#c)"><rect x="-10" width="10" height="10" fill="blue" filter="url(#f)"/></g></svg>"#
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 3, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 5, 5), [0, 0, 0, 0]);
+    assert!((alpha_sum(&pm) - 20.0).abs() < 1e-3);
+}
+
+#[test]
+fn blur_at_the_canvas_edge_includes_offscreen_content() {
+    // A half-plane x < 10 that extends far past the left edge, blurred
+    // with σ = 2: at the canvas edge (9.5 px inside the content) a Gaussian
+    // gives Φ(4.75) ≈ 1, and the edge column itself gives 1/2. Clipping the
+    // content at the canvas would have made the left edge fade instead.
+    let pm = render(
+        &format!(
+            r#"<svg {SVG} width="20" height="20"><filter id="f" filterUnits="userSpaceOnUse" x="-40" y="-40" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter><rect x="-40" y="-40" width="50" height="100" fill="blue" filter="url(#f)"/></svg>"#
+        ),
+        20,
+        20,
+    );
+    for y in [0, 10, 19] {
+        assert!(px(&pm, 0, y)[3] >= 253, "{:?}", px(&pm, 0, y));
+        assert!(px(&pm, 2, y)[3] >= 250, "{:?}", px(&pm, 2, y));
+        // Symmetry about the edge at x = 10: α(9 − k) + α(10 + k) ≈ 1.
+        for k in 0..6 {
+            let s = u32::from(px(&pm, 9 - k, y)[3]) + u32::from(px(&pm, 10 + k, y)[3]);
+            assert!(s.abs_diff(255) <= 3, "k={k}: {s}");
+        }
+    }
+}
