@@ -3,20 +3,11 @@
 //! is rejected or completes within generous bounds.
 
 use std::fmt::Write;
+mod common;
+
+use common::timed;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
 use svg4rust::{Color, Paint, ParseOptions, RenderLimits, RenderOptions, SceneCommand, SvgDocument, SvgError};
-
-/// Generous wall-clock bound: these cases took seconds to minutes (or
-/// exhausted memory) before hardening and take milliseconds after.
-const BOUND: Duration = Duration::from_secs(10);
-
-fn timed<T>(f: impl FnOnce() -> T) -> T {
-    let t = Instant::now();
-    let out = f();
-    assert!(t.elapsed() < BOUND, "took {:?}", t.elapsed());
-    out
-}
 
 #[test]
 fn offscreen_curve_excursions_are_culled() {

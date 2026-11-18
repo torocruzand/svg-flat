@@ -2,7 +2,9 @@
 //! filter type, palette + tRNS and Adam7 interlacing) and `<image>` rendering.
 
 use std::fmt::Write;
-use std::time::{Duration, Instant};
+mod common;
+
+use std::time::Instant;
 use svg4rust::image::decode_png;
 use svg4rust::{Color, SvgDocument};
 
@@ -138,7 +140,7 @@ fn image_bombs_and_recursion_are_bounded() {
     }
     let t = Instant::now();
     let _ = SvgDocument::parse(&doc).unwrap().render_rgba(64, 64, Color::BLACK);
-    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(t.elapsed() < common::time_bound());
 
     // The same image referenced thousands of times is decoded once.
     let big = svg4rust::Pixmap::from_rgba(256, 256, vec![200; 256 * 256 * 4])
@@ -154,5 +156,5 @@ fn image_bombs_and_recursion_are_bounded() {
     s.push_str("</svg>");
     let t = Instant::now();
     let _ = SvgDocument::parse(&s).unwrap().render_rgba(256, 256, Color::BLACK);
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(t.elapsed() < common::time_bound(), "{:?}", t.elapsed());
 }

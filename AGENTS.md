@@ -115,7 +115,10 @@ Also:
 
 - **Attack your change.** For each new loop, allocation or recursion, write a
   hostile input (huge counts, deep nesting, NaN/∞, enormous coordinates,
-  self-references) and add it to `tests/adversarial.rs` with a time bound.
+  self-references) and add it to `tests/adversarial.rs` using
+  `common::timed` (30 s bound, scalable with `SVG4RUST_TEST_TIME_SCALE`).
+  Size inputs so they run in well under a second locally: CI runners are
+  several times slower.
 - **New rendering behaviour** needs an analytic test in `tests/render.rs`
   (compute the expected pixels from geometry). Golden images are only for
   regression; regenerate them with `UPDATE_GOLDEN=1 cargo test --test golden`
