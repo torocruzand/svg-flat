@@ -240,6 +240,9 @@ pub struct ClipShape {
     pub transform: Transform,
     /// `clip-rule`.
     pub rule: FillRule,
+    /// The shape's own clip (from `clip-path` on a `<clipPath>` child):
+    /// only the part of the shape inside it contributes.
+    pub clip: Option<Arc<ClipPath>>,
 }
 
 /// A resolved paint.
@@ -728,6 +731,21 @@ const MAX_PATTERN_NESTING: usize = 4;
 /// Budget spends between polls of `RenderOptions::cancel` while building.
 const CANCEL_CHECK_VISITS: u32 = 256;
 
+/// Maximum number of clip shapes, copies of per-child clips included, in one
+/// resolved `clip-path`. Clipped children of a `<clipPath>` that reference
+/// further clipped clip paths would otherwise multiply without bound.
+const MAX_CLIP_SHAPES: usize = 1 << 16;
+
+/// Number of shapes in a clip tree.
+fn clip_size(c: &ClipPath) -> usize {
+    let own = c
+        .shapes
+        .iter()
+        .map(|s| 1usize.saturating_add(s.clip.as_deref().map_or(0, clip_size)))
+        .fold(0usize, usize::saturating_add);
+    own.saturating_add(c.clip.as_deref().map_or(0, clip_size))
+}
+
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
 
@@ -851,6 +869,7 @@ impl ClipShape {
             path: path.into(),
             transform,
             rule,
+            clip: None,
         }
     }
 }
@@ -1069,6 +1088,9 @@ struct Builder<'d, 'o> {
     commands: Vec<SceneCommand>,
     use_stack: Vec<NodeId>,
     clip_stack: Vec<NodeId>,
+    /// Clip shapes (clones included) emitted for the clip being built;
+    /// capped by `MAX_CLIP_SHAPES`.
+    clip_shapes: usize,
     mask_stack: Vec<NodeId>,
     marker_stack: Vec<NodeId>,
     pattern_stack: Vec<NodeId>,
@@ -1125,6 +1147,7 @@ fn build_scene_at(
         commands: Vec::new(),
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
+        clip_shapes: 0,
         mask_stack: Vec::new(),
         marker_stack: Vec::new(),
         pattern_stack: Vec::new(),
@@ -1596,6 +1619,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(rect.x0, rect.y0, w, h, 0.0, 0.0)),
                         transform: t,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -2246,6 +2270,10 @@ impl Builder<'_, '_> {
         if self.clip_stack.contains(&clip_id) || self.clip_stack.len() > 32 {
             return ClipPath::default(); // cyclic: clip everything
         }
+        let top = self.clip_stack.is_empty();
+        if top {
+            self.clip_shapes = 0;
+        }
         self.clip_stack.push(clip_id);
         let doc = self.doc;
         let mut base = *t * self.transform_attr(clip_id);
@@ -2269,6 +2297,7 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 let ct = base * self.transform_attr(child);
+                let start = shapes.len();
                 match doc.name(child) {
                     "use" => {
                         let Some(target) = doc.href(child).and_then(|h| doc.resolve_fragment(h)) else {
@@ -2285,6 +2314,28 @@ impl Builder<'_, '_> {
                     }
                     _ => self.push_clip_geometry(child, &cstyle, ct, vp, &mut shapes),
                 }
+                let added = shapes.len() - start;
+                self.clip_shapes = self.clip_shapes.saturating_add(added);
+                // A child's own clip-path, in the child's user space.
+                if added > 0
+                    && let Some(own) = doc
+                        .prop(child, "clip-path")
+                        .and_then(parse_url)
+                        .and_then(|(target, _)| doc.resolve_fragment(target))
+                        .filter(|&c| doc.name(c) == "clipPath")
+                {
+                    let own = Arc::new(self.build_clip(own, child, &ct, vp));
+                    let copies = clip_size(&own).saturating_mul(added);
+                    self.clip_shapes = self.clip_shapes.saturating_add(copies);
+                    if self.clip_shapes <= MAX_CLIP_SHAPES {
+                        for s in &mut shapes[start..] {
+                            s.clip = Some(Arc::clone(&own));
+                        }
+                    }
+                }
+                if self.clip_shapes > MAX_CLIP_SHAPES || !self.spend() {
+                    break;
+                }
             }
         }
         let nested = doc
@@ -2294,6 +2345,10 @@ impl Builder<'_, '_> {
             .filter(|&c| doc.name(c) == "clipPath")
             .map(|c| Box::new(self.build_clip(c, referencing, t, vp)));
         self.clip_stack.pop();
+        if self.clip_shapes > MAX_CLIP_SHAPES {
+            // Over budget: clip everything rather than reveal.
+            return ClipPath::default();
+        }
         ClipPath { shapes, clip: nested }
     }
 
@@ -2382,6 +2437,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
                         transform: t,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -2531,6 +2587,7 @@ impl Builder<'_, '_> {
                         path: Arc::new(Path::rect(0.0, 0.0, mw, mh, 0.0, 0.0)),
                         transform: viewport,
                         rule: FillRule::NonZero,
+                        clip: None,
                     }],
                     clip: None,
                 }),
@@ -3121,6 +3178,7 @@ impl Builder<'_, '_> {
             path: Arc::new(Path::rect(x, y, w, h, 0.0, 0.0)),
             transform: *t,
             rule: FillRule::NonZero,
+            clip: None,
         };
         let kind = match doc.prop(mask_id, "mask-type").map(str::trim) {
             Some("alpha") => MaskKind::Alpha,
@@ -3162,6 +3220,7 @@ impl Builder<'_, '_> {
                     path,
                     transform: t,
                     rule: style.clip_rule,
+                    clip: None,
                 });
             }
         } else if name == "text" {
@@ -3170,6 +3229,7 @@ impl Builder<'_, '_> {
                     path: Arc::new(path),
                     transform: t,
                     rule: FillRule::NonZero,
+                    clip: None,
                 });
             }
         }

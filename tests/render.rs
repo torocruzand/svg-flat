@@ -1387,3 +1387,18 @@ fn use_of_svg_keeps_its_position() {
     assert_eq!(px(&pm, 17, 17)[3], 255); // use width/height override the svg's
     assert_eq!(px(&pm, 19, 19)[3], 0);
 }
+
+#[test]
+fn clip_path_on_clip_path_children() {
+    // Each child is clipped to the top half of its own bounding box.
+    let svg = r##"<svg width="20" height="20"><clipPath id="half" clipPathUnits="objectBoundingBox"><rect width="1" height="0.5"/></clipPath><clipPath id="c"><rect width="8" height="20" clip-path="url(#half)"/><rect x="12" width="8" height="20" clip-path="url(#half)"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 4, 5)[3], 255);
+    assert_eq!(px(&pm, 16, 5)[3], 255);
+    assert_eq!(px(&pm, 10, 5)[3], 0);
+    assert_eq!(px(&pm, 4, 15)[3], 0);
+    assert_eq!(px(&pm, 16, 15)[3], 0);
+    // A child clipped by an empty clip path contributes nothing.
+    let svg = r##"<svg width="20" height="20"><clipPath id="e"/><clipPath id="c"><rect width="20" height="20" clip-path="url(#e)"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
+    assert_eq!(alpha_sum(&render(svg, 20, 20)), 0.0);
+}

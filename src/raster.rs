@@ -1102,6 +1102,7 @@ impl Renderer<'_> {
     /// intersected with a nested clip if any.
     fn clip_mask(&mut self, clip: &ClipPath, rect: IRect, depth: usize) -> Vec<u8> {
         let mut acc = vec![0f32; rect.area()];
+        let mut own_cache: Option<(Arc<ClipPath>, Vec<u8>)> = None;
         let cull = rect.to_rect().outset(1.0);
         for shape in &clip.shapes {
             if self.cancelled() {
@@ -1116,10 +1117,32 @@ impl Renderer<'_> {
             }
             let edges = core::mem::take(&mut self.edges);
             let mut crossings = core::mem::take(&mut self.crossings);
+            // A shape with its own clip contributes only inside it. Children
+            // usually share one clip, so the last mask is reused.
+            let own: Option<&[u8]> = match &shape.clip {
+                None => None,
+                Some(_) if depth >= MAX_CLIP_NESTING => {
+                    self.edges = edges;
+                    self.crossings = crossings;
+                    continue;
+                }
+                Some(c) => {
+                    if !own_cache.as_ref().is_some_and(|(k, _)| Arc::ptr_eq(k, c)) {
+                        let m = self.clip_mask(c, rect, depth + 1);
+                        own_cache = Some((Arc::clone(c), m));
+                    }
+                    own_cache.as_ref().map(|(_, m)| m.as_slice())
+                }
+            };
             let _ = scan(&edges, &mut crossings, shape.rule, rect, self.cancel, |y, x0, row| {
                 let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
-                for (m, &c) in acc[base..base + row.len()].iter_mut().zip(row) {
-                    *m = *m + c - *m * c;
+                let cells = acc[base..base + row.len()].iter_mut().zip(row);
+                match own {
+                    None => cells.for_each(|(m, &c)| *m = *m + c - *m * c),
+                    Some(k) => cells.zip(&k[base..base + row.len()]).for_each(|((m, &c), &k)| {
+                        let c = c * k as f32 / 255.0;
+                        *m = *m + c - *m * c;
+                    }),
                 }
             });
             self.edges = edges;
@@ -1722,6 +1745,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
                 .iter()
                 .map(|s| ClipShape {
                     transform: *e * s.transform,
+                    clip: s.clip.as_ref().map(|n| Arc::new(clip(n, e))),
                     ..s.clone()
                 })
                 .collect(),

@@ -210,3 +210,32 @@ fn mutation_fuzz_never_panics() {
         }
     }
 }
+
+/// Clipped children of clip paths that reference further clipped clip paths
+/// multiply: 50 children per level over 8 levels is 50^8 shapes unbounded.
+#[test]
+fn clip_child_fan_out_is_bounded() {
+    let mut svg = String::from(r#"<svg width="64" height="64">"#);
+    for level in 0..8 {
+        svg.push_str(&format!(r#"<clipPath id="c{level}">"#));
+        for i in 0..50 {
+            let clip = if level < 7 {
+                format!(r#" clip-path="url(#c{})""#, level + 1)
+            } else {
+                String::new()
+            };
+            svg.push_str(&format!(r#"<rect x="{i}" width="1" height="64"{clip}/>"#));
+        }
+        svg.push_str("</clipPath>");
+    }
+    svg.push_str(r#"<rect width="64" height="64" clip-path="url(#c0)"/></svg>"#);
+    // The parse-time expansion analysis rejects it…
+    assert!(matches!(SvgDocument::parse(&svg), Err(SvgError::ExpansionLimit { .. })));
+    // …and with that limit lifted, the builder's clip budget still bounds it.
+    let opts = ParseOptions::default().max_expanded_nodes(usize::MAX);
+    let doc = SvgDocument::parse_with_options(&svg, &opts).unwrap();
+    let start = std::time::Instant::now();
+    let pm = doc.render_rgba(64, 64, Color::BLACK);
+    assert_eq!(pm.width(), 64);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
