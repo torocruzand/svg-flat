@@ -517,6 +517,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "image-rendering",
     "isolation",
     "letter-spacing",
+    "lighting-color",
     "marker",
     "marker-end",
     "marker-mid",

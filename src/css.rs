@@ -2,10 +2,13 @@
 //!
 //! Supported selectors: type, universal, `.class`, `#id`, attribute
 //! selectors (`[a]`, `[a=v]`, `~=`, `|=`, `^=`, `$=`, `*=`), the structural
-//! pseudo-classes `:first-child`, `:last-child`, `:only-child`, `:root` and
-//! `:empty`, and the combinators descendant, `>`, `+` and `~`. Rules using
-//! anything else (other pseudo-classes, pseudo-elements, `:not()`, …) are
-//! skipped rather than guessed.
+//! pseudo-classes `:first-child`, `:last-child`, `:only-child`,
+//! `:first-of-type`, `:last-of-type`, `:only-of-type`, `:nth-child()`,
+//! `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()`, `:root` and
+//! `:empty`, the logical pseudo-classes `:not()`, `:is()` and `:where()`
+//! (with lists of compound selectors), and the combinators descendant, `>`,
+//! `+` and `~`. Rules using anything else (other pseudo-classes,
+//! pseudo-elements, …) are skipped rather than guessed.
 //!
 //! Matching backtracks through descendant / sibling combinators; every
 //! compound test is charged to a caller-provided work counter so hostile
@@ -18,6 +21,10 @@ use std::sync::Arc;
 const MAX_COMPOUNDS: usize = 32;
 /// Maximum attribute selectors / pseudo-classes in one compound.
 const MAX_SIMPLE: usize = 16;
+/// Maximum nesting of `:not()` / `:is()` / `:where()`.
+const MAX_PSEUDO_NESTING: usize = 4;
+/// Maximum compound selectors in the argument list of a logical pseudo-class.
+const MAX_PSEUDO_ARGS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttrOp {
@@ -37,13 +44,78 @@ pub(crate) struct AttrSel {
     value: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Pseudo {
     FirstChild,
     LastChild,
     OnlyChild,
     Root,
     Empty,
+    /// `:nth-child(an+b)` and relatives: `from_end` counts from the last
+    /// sibling, `of_type` only counts siblings with the same name.
+    Nth {
+        a: i64,
+        b: i64,
+        from_end: bool,
+        of_type: bool,
+    },
+    /// `:not(list)`: matches when no compound of the list matches.
+    Not(Vec<Compound>),
+    /// `:is(list)` / `:where(list)`; `where` adds no specificity.
+    Is {
+        list: Vec<Compound>,
+        specific: bool,
+    },
+}
+
+impl Pseudo {
+    /// Specificity contribution as (ids, classes, types).
+    fn specificity(&self) -> (u32, u32, u32) {
+        match self {
+            Pseudo::Not(list) | Pseudo::Is { list, specific: true } => {
+                list.iter().map(Compound::specificity).max().unwrap_or((0, 0, 0))
+            }
+            Pseudo::Is { specific: false, .. } => (0, 0, 0),
+            _ => (0, 1, 0),
+        }
+    }
+}
+
+/// Parses `an+b`, `odd` or `even`.
+fn parse_nth(s: &str) -> Option<(i64, i64)> {
+    let t: String = s
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let int = |v: &str| -> Option<i64> {
+        let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+        if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse().ok()
+    };
+    match t.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = t.split_once('n') else {
+        return Some((0, int(&t)?));
+    };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => int(a)?,
+    };
+    let b = if b.is_empty() {
+        0
+    } else if b.starts_with(['+', '-']) {
+        int(b)?
+    } else {
+        return None;
+    };
+    Some((a, b))
 }
 
 /// A compound selector (`rect.a#b[x]:first-child`).
@@ -57,6 +129,19 @@ pub(crate) struct Compound {
 }
 
 impl Compound {
+    fn specificity(&self) -> (u32, u32, u32) {
+        let mut s = (
+            u32::from(self.id.is_some()),
+            (self.classes.len() + self.attrs.len()) as u32,
+            u32::from(self.tag.is_some()),
+        );
+        for p in &self.pseudos {
+            let (a, b, c) = p.specificity();
+            s = (s.0 + a, s.1 + b, s.2 + c);
+        }
+        s
+    }
+
     fn is_bare_universal(&self) -> bool {
         self.tag.is_none()
             && self.id.is_none()
@@ -92,6 +177,12 @@ pub(crate) trait Element: Copy {
     fn prev_sibling(&self) -> Option<Self>;
     fn next_sibling(&self) -> Option<Self>;
     fn has_children(&self) -> bool;
+    /// 1-based position among the element's siblings (counting from the
+    /// end, and only same-named siblings, as requested), when precomputed.
+    /// `None` makes matching walk the siblings instead.
+    fn sibling_position(&self, _from_end: bool, _of_type: bool) -> Option<usize> {
+        None
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -101,6 +192,8 @@ fn is_ident_byte(b: u8) -> bool {
 struct SelParser<'a> {
     s: &'a str,
     pos: usize,
+    /// Nesting of logical pseudo-classes around this parser.
+    depth: usize,
 }
 
 impl<'a> SelParser<'a> {
@@ -202,15 +295,60 @@ impl<'a> SelParser<'a> {
                 }
                 Some(b':') => {
                     self.pos += 1;
-                    let name = self.ident()?;
-                    c.pseudos.push(match name.to_ascii_lowercase().as_str() {
-                        "first-child" => Pseudo::FirstChild,
-                        "last-child" => Pseudo::LastChild,
-                        "only-child" => Pseudo::OnlyChild,
-                        "root" => Pseudo::Root,
-                        "empty" => Pseudo::Empty,
+                    let name = self.ident()?.to_ascii_lowercase();
+                    let args = if self.peek() == Some(b'(') {
+                        Some(self.parens()?)
+                    } else {
+                        None
+                    };
+                    let nth = |from_end, of_type| -> Option<Pseudo> {
+                        let (a, b) = parse_nth(args?)?;
+                        Some(Pseudo::Nth {
+                            a,
+                            b,
+                            from_end,
+                            of_type,
+                        })
+                    };
+                    let first = Pseudo::Nth {
+                        a: 0,
+                        b: 1,
+                        from_end: false,
+                        of_type: true,
+                    };
+                    let last = Pseudo::Nth {
+                        a: 0,
+                        b: 1,
+                        from_end: true,
+                        of_type: true,
+                    };
+                    match (name.as_str(), args) {
+                        ("first-child", None) => c.pseudos.push(Pseudo::FirstChild),
+                        ("last-child", None) => c.pseudos.push(Pseudo::LastChild),
+                        ("only-child", None) => c.pseudos.push(Pseudo::OnlyChild),
+                        ("first-of-type", None) => c.pseudos.push(first),
+                        ("last-of-type", None) => c.pseudos.push(last),
+                        ("only-of-type", None) => {
+                            c.pseudos.push(first);
+                            c.pseudos.push(last);
+                        }
+                        ("root", None) => c.pseudos.push(Pseudo::Root),
+                        ("empty", None) => c.pseudos.push(Pseudo::Empty),
+                        ("nth-child", Some(_)) => c.pseudos.push(nth(false, false)?),
+                        ("nth-last-child", Some(_)) => c.pseudos.push(nth(true, false)?),
+                        ("nth-of-type", Some(_)) => c.pseudos.push(nth(false, true)?),
+                        ("nth-last-of-type", Some(_)) => c.pseudos.push(nth(true, true)?),
+                        ("not", Some(a)) => c.pseudos.push(Pseudo::Not(self.compound_list(a)?)),
+                        ("is" | "matches", Some(a)) => c.pseudos.push(Pseudo::Is {
+                            list: self.compound_list(a)?,
+                            specific: true,
+                        }),
+                        ("where", Some(a)) => c.pseudos.push(Pseudo::Is {
+                            list: self.compound_list(a)?,
+                            specific: false,
+                        }),
                         _ => return None, // unsupported pseudo (incl. ::elements)
-                    });
+                    }
                 }
                 _ => break,
             }
@@ -220,6 +358,53 @@ impl<'a> SelParser<'a> {
             }
         }
         any.then_some(c)
+    }
+
+    /// After a pseudo-class name: consumes `( … )` (balanced, outside
+    /// quotes) and returns its content.
+    fn parens(&mut self) -> Option<&'a str> {
+        let start = self.pos + 1;
+        let (mut depth, mut quote) = (0usize, None);
+        for (i, ch) in self.s[self.pos..].char_indices() {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, '(') => depth += 1,
+                (None, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = self.pos + i;
+                        self.pos = end + 1;
+                        return Some(&self.s[start..end]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Parses the comma-separated compound selectors of `:not()` / `:is()`.
+    fn compound_list(&self, args: &str) -> Option<Vec<Compound>> {
+        if self.depth >= MAX_PSEUDO_NESTING {
+            return None;
+        }
+        let mut out = Vec::new();
+        for part in split_selector_list(args) {
+            let part = part.trim();
+            let mut p = SelParser {
+                s: part,
+                pos: 0,
+                depth: self.depth + 1,
+            };
+            let c = p.compound()?;
+            if p.pos != part.len() || out.len() >= MAX_PSEUDO_ARGS {
+                return None; // combinators inside are not supported
+            }
+            out.push(c);
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn selector(&mut self) -> Option<Selector> {
@@ -257,7 +442,7 @@ impl Selector {
         if s.is_empty() {
             return None;
         }
-        SelParser { s, pos: 0 }.selector()
+        SelParser { s, pos: 0, depth: 0 }.selector()
     }
 
     /// The subject (rightmost) compound, used for rule indexing.
@@ -275,9 +460,8 @@ impl Selector {
     pub(crate) fn specificity(&self) -> (u32, u32, u32) {
         let mut s = (0, 0, 0);
         for c in &self.compounds {
-            s.0 += c.id.is_some() as u32;
-            s.1 += (c.classes.len() + c.attrs.len() + c.pseudos.len()) as u32;
-            s.2 += c.tag.is_some() as u32;
+            let (a, b, d) = c.specificity();
+            s = (s.0 + a, s.1 + b, s.2 + d);
         }
         s
     }
@@ -290,7 +474,7 @@ impl Selector {
 
     fn match_from<E: Element>(&self, i: usize, el: E, work: &mut usize, budget: usize) -> bool {
         *work = work.saturating_add(1);
-        if *work > budget || !compound_matches(&self.compounds[i], el, work) {
+        if *work > budget || !compound_matches(&self.compounds[i], el, work, budget) {
             return false;
         }
         if i == 0 {
@@ -331,7 +515,7 @@ impl Selector {
     }
 }
 
-fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize) -> bool {
+fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: usize) -> bool {
     if c.tag.as_deref().is_some_and(|t| t != el.local_name()) {
         return false;
     }
@@ -371,6 +555,36 @@ fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize) -> bool {
         Pseudo::OnlyChild => el.prev_sibling().is_none() && el.next_sibling().is_none(),
         Pseudo::Root => el.parent().is_none(),
         Pseudo::Empty => !el.has_children(),
+        &Pseudo::Nth {
+            a,
+            b,
+            from_end,
+            of_type,
+        } => {
+            // 1-based position among the counted siblings: precomputed, or
+            // counted with every visited sibling charged to the budget.
+            let mut pos = 1i64;
+            let mut cur = if from_end { el.next_sibling() } else { el.prev_sibling() };
+            if let Some(p) = el.sibling_position(from_end, of_type) {
+                pos = i64::try_from(p).unwrap_or(i64::MAX);
+                cur = None;
+            }
+            while let Some(s) = cur {
+                *work = work.saturating_add(1);
+                if *work > budget {
+                    return false;
+                }
+                if !of_type || s.local_name() == el.local_name() {
+                    pos += 1;
+                }
+                cur = if from_end { s.next_sibling() } else { s.prev_sibling() };
+            }
+            let d = pos - b;
+            if a == 0 { d == 0 } else { d % a == 0 && d / a >= 0 }
+        }
+        // Over budget, `:not()` fails too: the caller reports the budget.
+        Pseudo::Not(list) => !list.iter().any(|c| compound_matches(c, el, work, budget)) && *work <= budget,
+        Pseudo::Is { list, .. } => list.iter().any(|c| compound_matches(c, el, work, budget)),
     })
 }
 
@@ -407,22 +621,30 @@ fn split_selector_list(prelude: &str) -> Vec<&str> {
     out
 }
 
-/// Parses a stylesheet into rules. At-rules (`@media`, `@import`, …) are
-/// skipped: nothing is ever fetched.
-pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
+/// Maximum nesting of `@media` blocks.
+const MAX_MEDIA_NESTING: usize = 8;
+
+/// Parses a stylesheet into rules. `@media` blocks are applied when their
+/// query matches `scheme` (a screen with that color scheme); other at-rules
+/// (`@import`, `@font-face`, …) are skipped: nothing is ever fetched.
+pub(crate) fn parse_stylesheet(css: &str, scheme: crate::ColorScheme, out: &mut Vec<CssRule>) {
     let css = strip_css_comments(css);
-    let mut rest = css.as_str();
+    parse_rules(&css, scheme, out, 0);
+}
+
+fn parse_rules(css: &str, scheme: crate::ColorScheme, out: &mut Vec<CssRule>, depth: usize) {
+    let mut rest = css;
     while let Some(open) = rest.find('{') {
         let prelude = rest[..open].trim();
         // Find the matching close brace (nested blocks for at-rules).
-        let mut depth = 0usize;
+        let mut level = 0usize;
         let mut close = None;
         for (i, ch) in rest[open..].char_indices() {
             match ch {
-                '{' => depth += 1,
+                '{' => level += 1,
                 '}' => {
-                    depth -= 1;
-                    if depth == 0 {
+                    level -= 1;
+                    if level == 0 {
                         close = Some(open + i);
                         break;
                     }
@@ -437,7 +659,11 @@ pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
         // `@import url(...);` style statements before a block are dropped
         // with the prelude.
         let prelude = prelude.rsplit(';').next().unwrap_or(prelude).trim();
-        if !prelude.starts_with('@') {
+        if let Some(query) = strip_prefix_ci(prelude, "@media") {
+            if depth < MAX_MEDIA_NESTING && media_matches(query, scheme) {
+                parse_rules(body, scheme, out, depth + 1);
+            }
+        } else if !prelude.starts_with('@') {
             let (normal, important) = filter_declarations(parse_declarations(body));
             if !normal.is_empty() || !important.is_empty() {
                 let normal: Arc<[Decl]> = normal.into();
@@ -456,6 +682,89 @@ pub(crate) fn parse_stylesheet(css: &str, out: &mut Vec<CssRule>) {
             }
         }
         rest = &rest[close + 1..];
+    }
+}
+
+/// Strips an ASCII prefix, ignoring case.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// Evaluates a media query list for a screen with color scheme `scheme`.
+/// Unknown media types or features make their query false.
+fn media_matches(list: &str, scheme: crate::ColorScheme) -> bool {
+    let list = list.trim();
+    list.is_empty()
+        || split_selector_list(list)
+            .into_iter()
+            .any(|q| media_query(q, scheme) == Some(true))
+}
+
+/// One media query: `[not | only] [type] [and (feature)]*` or
+/// `(feature) [and (feature)]*`. `None`: unknown or malformed.
+fn media_query(q: &str, scheme: crate::ColorScheme) -> Option<bool> {
+    let q = q.trim().to_ascii_lowercase();
+    let mut rest = q.as_str();
+    let mut negate = false;
+    if let Some(r) = rest.strip_prefix("not ") {
+        negate = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("only ") {
+        rest = r;
+    }
+    let mut result = true;
+    let mut first = true;
+    loop {
+        rest = rest.trim_start();
+        if !first {
+            if rest.is_empty() {
+                break;
+            }
+            rest = rest.strip_prefix("and")?;
+            if !rest.starts_with([' ', '(']) {
+                return None;
+            }
+            rest = rest.trim_start();
+        }
+        let term = if let Some(r) = rest.strip_prefix('(') {
+            let end = r.find(')')?;
+            rest = &r[end + 1..];
+            media_feature(&r[..end], scheme)?
+        } else {
+            if !first {
+                return None; // a media type only comes first
+            }
+            let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+            let ty = &rest[..end];
+            rest = &rest[end..];
+            match ty {
+                "all" | "screen" => true,
+                "print" | "speech" | "tty" | "tv" | "projection" | "handheld" | "braille" | "embossed" | "aural" => {
+                    false
+                }
+                _ => return None,
+            }
+        };
+        result &= term;
+        first = false;
+    }
+    Some(result != negate)
+}
+
+fn media_feature(f: &str, scheme: crate::ColorScheme) -> Option<bool> {
+    let (name, value) = match f.split_once(':') {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (f.trim(), None),
+    };
+    match (name, value) {
+        ("prefers-color-scheme", None) => Some(true),
+        ("prefers-color-scheme", Some("light")) => Some(scheme == crate::ColorScheme::Light),
+        ("prefers-color-scheme", Some("dark")) => Some(scheme == crate::ColorScheme::Dark),
+        ("color", None) => Some(true),
+        ("monochrome", None) | ("prefers-reduced-motion", Some("reduce")) => Some(false),
+        ("prefers-reduced-motion", Some("no-preference")) => Some(true),
+        _ => None,
     }
 }
 
@@ -595,7 +904,13 @@ mod tests {
         for s in [
             "a:hover",
             "a::before",
-            ":not(a)",
+            ":not(a b)",
+            ":not()",
+            ":nth-child()",
+            ":nth-child(2x)",
+            ":nth-child(n-)",
+            ":first-of-type(1)",
+            ":not(:not(:not(:not(:not(a)))))",
             "a >",
             "> a",
             "a[",
@@ -618,11 +933,88 @@ mod tests {
         let mut rules = Vec::new();
         parse_stylesheet(
             "@import url(x.css); a, b { fill: red !important; stroke: blue }",
+            crate::ColorScheme::Light,
             &mut rules,
         );
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].important.len(), 1);
         assert_eq!(rules[0].declarations.len(), 1);
+    }
+
+    #[test]
+    fn logical_and_nth_pseudo_classes() {
+        // rect is child 1 and circle child 2 of g.
+        assert!(m("rect:not(.b)", 2));
+        assert!(!m("circle:not(.b, #x)", 3));
+        assert!(m(":is(rect, circle).b", 3));
+        assert!(m("g > :where(#r)", 2));
+        assert!(m(":nth-child(2)", 3) && !m(":nth-child(2)", 2));
+        assert!(m(":nth-child(odd)", 2) && m(":nth-child(even)", 3));
+        assert!(m(":nth-child(2n+1)", 2) && m(":nth-child(-n+1)", 2) && !m(":nth-child(-n+1)", 3));
+        assert!(m(":nth-last-child(1)", 3) && m(":nth-last-child(2)", 2));
+        assert!(m("circle:first-of-type", 3) && m("rect:only-of-type", 2));
+        assert!(m(":nth-of-type(1)", 3) && !m(":nth-child(n+3)", 3));
+        assert!(m(":not(:not(rect))", 2));
+    }
+
+    #[test]
+    fn logical_pseudo_specificity() {
+        let sp = |s: &str| Selector::parse(s).unwrap().specificity();
+        assert_eq!(sp(":not(#a, .b)"), (1, 0, 0));
+        assert_eq!(sp(":is(rect, .b)"), (0, 1, 0));
+        assert_eq!(sp("rect:where(#a)"), (0, 0, 1));
+        assert_eq!(sp(":nth-child(2n)"), (0, 1, 0));
+    }
+
+    #[test]
+    fn nth_syntax() {
+        for (s, v) in [
+            ("odd", (2, 1)),
+            ("EVEN", (2, 0)),
+            ("5", (0, 5)),
+            ("n", (1, 0)),
+            ("-n + 3", (-1, 3)),
+            ("+3n-2", (3, -2)),
+        ] {
+            assert_eq!(parse_nth(s), Some(v), "{s}");
+        }
+        for s in ["", "n+", "3n 2", "1n+1n", "9999999999n", "--n"] {
+            assert_eq!(parse_nth(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn media_queries() {
+        use crate::ColorScheme::{Dark, Light};
+        for (q, light, dark) in [
+            ("", true, true),
+            ("screen", true, true),
+            ("all and (prefers-color-scheme: dark)", false, true),
+            ("(prefers-color-scheme: light)", true, false),
+            ("not all and (prefers-color-scheme: dark)", true, false),
+            ("ONLY screen AND (prefers-color-scheme:dark)", false, true),
+            ("print", false, false),
+            ("print, (prefers-color-scheme: dark)", false, true),
+            ("(min-width: 100px)", false, false),
+            ("not (min-width: 100px)", false, false),
+            ("screen and", false, false),
+            ("(prefers-color-scheme: dark", false, false),
+            ("(color) and screen", false, false),
+        ] {
+            assert_eq!(media_matches(q, Light), light, "{q} light");
+            assert_eq!(media_matches(q, Dark), dark, "{q} dark");
+        }
+        let mut rules = Vec::new();
+        parse_stylesheet(
+            "a { fill: red } @media (prefers-color-scheme: dark) { a { fill: white } @media screen { b { fill: blue } } } @media print { c { fill: red } }",
+            Dark,
+            &mut rules,
+        );
+        assert_eq!(rules.len(), 3);
+        let mut rules = Vec::new();
+        let deep = format!("{}a {{ fill: red }}{}", "@media all { ".repeat(20), " }".repeat(20));
+        parse_stylesheet(&deep, Light, &mut rules);
+        assert!(rules.is_empty()); // nesting beyond the cap is dropped
     }
 
     #[test]

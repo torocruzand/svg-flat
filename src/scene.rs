@@ -5,7 +5,7 @@
 //! units are resolved; each path carries the full user-space → device-pixel
 //! transform, so GPU renderers can consume it directly.
 
-use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, TransferFn};
+use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
@@ -321,6 +321,9 @@ pub struct LinearGradient {
     pub transform: Transform,
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
+    /// Interpolate stops in linear light (`color-interpolation: linearRGB`)
+    /// instead of sRGB.
+    pub linear_rgb: bool,
 }
 
 /// A (two-point conical) radial gradient; see [`LinearGradient`] for the
@@ -349,6 +352,9 @@ pub struct RadialGradient {
     pub transform: Transform,
     /// Opacity multiplied into every stop (`fill-opacity` × element opacity).
     pub opacity: f32,
+    /// Interpolate stops in linear light (`color-interpolation: linearRGB`)
+    /// instead of sRGB.
+    pub linear_rgb: bool,
 }
 
 /// Maximum nesting of markers (a marker whose content has markers …).
@@ -770,6 +776,11 @@ fn looks_like_svg(data: &[u8]) -> bool {
     text.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && text.windows(4).any(|w| w == b"<svg")
 }
 
+/// Maximum nesting of `feImage` content (an `feImage` showing an element
+/// whose own filter uses `feImage` …). Each filter renders at most
+/// `filter::MAX_FE_IMAGES` images, so this bounds the sub-renders at 16.
+const MAX_FE_IMAGE_NESTING: usize = 2;
+
 /// Maximum nesting of masks (a mask whose content is itself masked …).
 const MAX_MASK_NESTING: usize = 8;
 
@@ -942,6 +953,7 @@ impl LinearGradient {
             spread: SpreadMethod::Pad,
             transform: Transform::IDENTITY,
             opacity: 1.0,
+            linear_rgb: false,
         }
     }
 }
@@ -961,6 +973,7 @@ impl RadialGradient {
             spread: SpreadMethod::Pad,
             transform: Transform::IDENTITY,
             opacity: 1.0,
+            linear_rgb: false,
         }
     }
 }
@@ -1106,6 +1119,8 @@ struct Builder<'d, 'o> {
     options: RenderOptions<'o>,
     /// Nesting of SVG documents rendered as images (only one level allowed).
     image_depth: usize,
+    /// Nesting of `feImage` content (capped at `MAX_FE_IMAGE_NESTING`).
+    fe_image_depth: usize,
     image_cache: HashMap<NodeId, Option<ImageSource>>,
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
@@ -1165,6 +1180,7 @@ fn build_scene_at(
     let mut b = Builder {
         options: *options,
         image_depth,
+        fe_image_depth: 0,
         image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
@@ -1244,7 +1260,7 @@ impl Builder<'_, '_> {
             view_box_transform(&canvas, ar, w, h) * root_t * view_box_transform(&vb, ar, dw, dh)
         };
         let style = self.cascade(&Style::initial(color), root, vp);
-        let Some(pushed) = self.begin_effects(root, &t, vp, false, 0) else {
+        let Some((pushed, _)) = self.begin_effects(root, &t, vp, false, 0) else {
             return;
         };
         for child in doc.element_children(root) {
@@ -1341,8 +1357,10 @@ impl Builder<'_, '_> {
     // Kept out of line so its locals don't enlarge the recursive
     // `render_node` frame (bounds stack use per nesting level).
     #[inline(never)]
-    /// Pushes a layer for opacity / clip-path if needed. Returns `None` if
-    /// the element is invisible (opacity 0), else whether a layer was pushed.
+    /// Pushes a layer for opacity, clip, mask, filter or blending if needed.
+    /// Returns `None` if the element is invisible (opacity 0), else whether a
+    /// layer was pushed and whether opacity was folded into the paint (the
+    /// caller then applies it per paint).
     fn begin_effects(
         &mut self,
         id: NodeId,
@@ -1350,7 +1368,7 @@ impl Builder<'_, '_> {
         vp: Viewport,
         fold_opacity: bool,
         depth: usize,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let opacity = self.doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         if opacity <= 0.0 {
             return None;
@@ -1379,8 +1397,9 @@ impl Builder<'_, '_> {
             Some(v) => self.build_filter(id, v, t, vp, depth)?.map(Box::new),
             None => None,
         };
-        // Blending needs the element composited as one group.
-        let fold_opacity = fold_opacity && blend == BlendMode::Normal;
+        // Blending needs the element composited as one group, and opacity
+        // applies after a filter, so neither can fold it into the paint.
+        let fold_opacity = fold_opacity && blend == BlendMode::Normal && filter.is_none();
         let layer_opacity = if fold_opacity { 1.0 } else { opacity };
         if clip.is_some()
             || mask.is_some()
@@ -1396,9 +1415,9 @@ impl Builder<'_, '_> {
                 blend,
                 filter,
             }));
-            Some(true)
+            Some((true, fold_opacity))
         } else {
-            Some(false)
+            Some((false, fold_opacity))
         }
     }
 
@@ -1571,10 +1590,10 @@ impl Builder<'_, '_> {
         let opacity = doc.prop(id, "opacity").and_then(parse_opacity).unwrap_or(1.0);
         // A shape with a single paint can fold its opacity into the paint.
         let fold = is_shape && !(has_fill && has_stroke);
-        let Some(pushed) = self.begin_effects(id, &local, vp, fold, depth) else {
+        let Some((pushed, folded)) = self.begin_effects(id, &local, vp, fold, depth) else {
             return;
         };
-        let paint_opacity = if fold { opacity } else { 1.0 };
+        let paint_opacity = if folded { opacity } else { 1.0 };
 
         match name {
             "g" | "a" => {
@@ -1708,7 +1727,7 @@ impl Builder<'_, '_> {
                     let tt = t2 * self.transform_attr(target);
                     // The instantiated symbol is a group: its own opacity,
                     // clip-path, mask and filter apply.
-                    if let Some(pushed) = self.begin_effects(target, &tt, vp, false, depth + 1) {
+                    if let Some((pushed, _)) = self.begin_effects(target, &tt, vp, false, depth + 1) {
                         self.render_viewport(target, &tstyle, tt, Rect::from_xywh(sx, sy, w, h), depth + 1);
                         if pushed {
                             self.commands.push(SceneCommand::PopLayer);
@@ -2137,6 +2156,7 @@ impl Builder<'_, '_> {
         // objectBoundingBox gradients, the viewport otherwise.
         let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
         let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
+        let linear_rgb = doc.prop(id, "color-interpolation").map(str::trim) == Some("linearRGB");
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
@@ -2171,6 +2191,7 @@ impl Builder<'_, '_> {
                 spread,
                 transform,
                 opacity,
+                linear_rgb,
             }))
         } else {
             let cx = coord("cx", pct(50.0), vp.w);
@@ -2201,6 +2222,7 @@ impl Builder<'_, '_> {
                 spread,
                 transform,
                 opacity,
+                linear_rgb,
             }))
         }
     }
@@ -2445,6 +2467,19 @@ impl Builder<'_, '_> {
             .attr(id, "preserveAspectRatio")
             .map(AspectRatio::parse)
             .unwrap_or_default();
+        self.place_image(source, Rect::from_xywh(x, y, w, h), ar, t, style.smooth_images);
+    }
+
+    /// Emits an image fitted into `rect` (user space) by `ar`.
+    fn place_image(&mut self, source: ImageSource, rect: Rect, ar: AspectRatio, t: Transform, smooth: bool) {
+        let (iw, ih) = match &source {
+            ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
+            ImageSource::Svg(d) => d.size(),
+        };
+        let (x, y, w, h) = (rect.x0, rect.y0, rect.width(), rect.height());
+        if !(iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return;
+        }
         let vb = ViewBox {
             x: 0.0,
             y: 0.0,
@@ -2477,7 +2512,7 @@ impl Builder<'_, '_> {
                     self.commands.push(SceneCommand::Image(ImageCommand {
                         image,
                         transform: placement,
-                        smooth: style.smooth_images,
+                        smooth,
                     }));
                 }
             }
@@ -2671,7 +2706,7 @@ impl Builder<'_, '_> {
                     .doc
                     .resolve_fragment(target)
                     .filter(|&f| self.doc.name(f) == "filter")?;
-                self.filter_element(fid, bbox, vp, &mut chain)?;
+                self.filter_element(fid, bbox, t, vp, &mut chain)?;
             } else {
                 self.css_filter_function(name, args, bbox, &mut chain)?;
             }
@@ -2687,7 +2722,14 @@ impl Builder<'_, '_> {
     }
 
     /// Appends the primitives of a `<filter>` element to the chain.
-    fn filter_element(&mut self, fid: NodeId, bbox: Option<Rect>, vp: Viewport, chain: &mut FilterChain) -> Option<()> {
+    fn filter_element(
+        &mut self,
+        fid: NodeId,
+        bbox: Option<Rect>,
+        t: &Transform,
+        vp: Viewport,
+        chain: &mut FilterChain,
+    ) -> Option<()> {
         if !self.spend() {
             return None;
         }
@@ -2752,16 +2794,25 @@ impl Builder<'_, '_> {
                     None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
                     Some("SourceGraphic") => chain.source(start_source),
                     Some("SourceAlpha") => chain.source_alpha(start_source),
+                    // An unknown result name falls back to the default input,
+                    // as resvg and browsers do.
                     Some(name) => names
                         .get(name)
                         .map(|&i| FilterInput::Result(i))
-                        .unwrap_or(FilterInput::Result(usize::MAX)), // unknown: transparent
+                        .unwrap_or_else(|| prev.map_or(chain.source(start_source), FilterInput::Result)),
                 }
             };
+            // `currentColor` in a primitive: the `color` the primitive
+            // inherits within the filter (the document has no parent links,
+            // so the primitive and the filter element are consulted).
+            let primitive_color = [fe, owner, fid]
+                .into_iter()
+                .find_map(|n| doc.prop(n, "color").and_then(parse_color))
+                .unwrap_or(self.current_color);
             let flood = |chain: &FilterChain| -> Color {
                 let _ = chain;
                 let c = match doc.prop(fe, "flood-color").map(str::trim) {
-                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => self.current_color,
+                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
                     Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                     None => Color::BLACK,
                 };
@@ -2782,10 +2833,79 @@ impl Builder<'_, '_> {
                     dy: num("dy", 0.0) * scale_y,
                 },
                 "feFlood" => FilterKind::Flood { color: flood(chain) },
+                "feDiffuseLighting" | "feSpecularLighting" => {
+                    let color = match doc.prop(fe, "lighting-color").map(str::trim) {
+                        Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
+                        Some(v) => parse_color(v).unwrap_or(Color::WHITE),
+                        None => Color::WHITE,
+                    };
+                    // Light positions in primitive units → user space.
+                    let diag = ((b.width().powi(2) + b.height().powi(2)) / 2.0).sqrt();
+                    let px = |v: f32| if prim_bbox { b.x0 + v * b.width() } else { v };
+                    let py = |v: f32| if prim_bbox { b.y0 + v * b.height() } else { v };
+                    let pz = |v: f32| if prim_bbox { v * diag } else { v };
+                    let light = doc.element_children(fe).find_map(|l| {
+                        let ln = |n: &str, d: f32| doc.attr(l, n).and_then(parse_single_number).unwrap_or(d);
+                        match doc.name(l) {
+                            "feDistantLight" => Some(LightSource::Distant {
+                                azimuth: ln("azimuth", 0.0),
+                                elevation: ln("elevation", 0.0),
+                            }),
+                            "fePointLight" => Some(LightSource::Point {
+                                x: px(ln("x", 0.0)),
+                                y: py(ln("y", 0.0)),
+                                z: pz(ln("z", 0.0)),
+                            }),
+                            "feSpotLight" => Some(LightSource::Spot {
+                                x: px(ln("x", 0.0)),
+                                y: py(ln("y", 0.0)),
+                                z: pz(ln("z", 0.0)),
+                                points_at_x: px(ln("pointsAtX", 0.0)),
+                                points_at_y: py(ln("pointsAtY", 0.0)),
+                                points_at_z: pz(ln("pointsAtZ", 0.0)),
+                                specular_exponent: ln("specularExponent", 1.0),
+                                limiting_cone_angle: doc.attr(l, "limitingConeAngle").and_then(parse_single_number),
+                            }),
+                            _ => None,
+                        }
+                    });
+                    let input = input("in", chain);
+                    let surface_scale = num("surfaceScale", 1.0);
+                    match (doc.name(fe), light) {
+                        (_, None) => FilterKind::Unsupported, // no light: transparent
+                        ("feDiffuseLighting", Some(light)) => {
+                            // A negative constant lights nothing: opaque black.
+                            FilterKind::DiffuseLighting {
+                                input,
+                                surface_scale,
+                                diffuse_constant: num("diffuseConstant", 1.0),
+                                light,
+                                color,
+                            }
+                        }
+                        (_, Some(light)) => {
+                            let ks = num("specularConstant", 1.0);
+                            let exponent = num("specularExponent", 1.0);
+                            if ks < 0.0 || !(1.0..=128.0).contains(&exponent) {
+                                FilterKind::Unsupported
+                            } else {
+                                FilterKind::SpecularLighting {
+                                    input,
+                                    surface_scale,
+                                    specular_constant: ks,
+                                    specular_exponent: exponent,
+                                    light,
+                                    color,
+                                }
+                            }
+                        }
+                    }
+                }
                 "feColorMatrix" => {
                     let values = fa("values").map(parse_number_list).unwrap_or_default();
                     let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
-                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0)),
+                        // The SVG range is 0 to 1 (as resvg and browsers clamp).
+                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0).clamp(0.0, 1.0)),
                         "hueRotate" => hue_rotate_matrix(values.first().copied().unwrap_or(0.0)),
                         "luminanceToAlpha" => {
                             let mut m = [0.0; 20];
@@ -2852,6 +2972,13 @@ impl Builder<'_, '_> {
                             k2: num("k2", 0.0),
                             k3: num("k3", 0.0),
                             k4: num("k4", 0.0),
+                        },
+                        // Filter Effects 2: `lighter` adds the inputs.
+                        Some("lighter") => CompositeOp::Arithmetic {
+                            k1: 0.0,
+                            k2: 1.0,
+                            k3: 1.0,
+                            k4: 0.0,
                         },
                         _ => CompositeOp::Over,
                     };
@@ -2937,21 +3064,35 @@ impl Builder<'_, '_> {
                         .into_iter()
                         .take(crate::filter::MAX_KERNEL * crate::filter::MAX_KERNEL + 1)
                         .collect();
-                    FilterKind::ConvolveMatrix {
-                        input: input("in", chain),
-                        order_x: ox,
-                        order_y: oy,
-                        kernel,
-                        divisor: num("divisor", 0.0),
-                        bias: num("bias", 0.0),
-                        target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
-                        target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
-                        edge: match fa("edgeMode").map(str::trim) {
-                            Some("wrap") => EdgeMode::Wrap,
-                            Some("none") => EdgeMode::None,
-                            _ => EdgeMode::Duplicate,
-                        },
-                        preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                    // An explicit zero divisor or a target outside the kernel
+                    // is an error: transparent output.
+                    let target_ok = |n: &str, order: usize| {
+                        fa(n)
+                            .and_then(parse_single_number)
+                            .is_none_or(|v| v >= 0.0 && v < order as f32 && v.fract() == 0.0)
+                    };
+                    if fa("divisor").and_then(parse_single_number) == Some(0.0)
+                        || !target_ok("targetX", ox)
+                        || !target_ok("targetY", oy)
+                    {
+                        FilterKind::Unsupported
+                    } else {
+                        FilterKind::ConvolveMatrix {
+                            input: input("in", chain),
+                            order_x: ox,
+                            order_y: oy,
+                            kernel,
+                            divisor: num("divisor", 0.0),
+                            bias: num("bias", 0.0),
+                            target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
+                            target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
+                            edge: match fa("edgeMode").map(str::trim) {
+                                Some("wrap") => EdgeMode::Wrap,
+                                Some("none") => EdgeMode::None,
+                                _ => EdgeMode::Duplicate,
+                            },
+                            preserve_alpha: fa("preserveAlpha").map(str::trim) == Some("true"),
+                        }
                     }
                 }
                 "feDisplacementMap" => {
@@ -2969,6 +3110,8 @@ impl Builder<'_, '_> {
                         y_channel: channel("yChannelSelector"),
                     }
                 }
+                // Built below, once the subregion is known.
+                "feImage" => FilterKind::Unsupported,
                 n if n.starts_with("fe") => FilterKind::Unsupported,
                 _ => continue,
             };
@@ -2986,6 +3129,11 @@ impl Builder<'_, '_> {
                 sub("width", region.width(), vp.w, 0.0, b.width()),
                 sub("height", region.height(), vp.h, 0.0, b.height()),
             );
+            let kind = if doc.name(fe) == "feImage" {
+                self.fe_image(fe, subregion, t, vp)
+            } else {
+                kind
+            };
             let linear = match doc.prop(fe, "color-interpolation-filters").map(str::trim) {
                 Some("sRGB") => false,
                 Some("linearRGB") => true,
@@ -3001,6 +3149,43 @@ impl Builder<'_, '_> {
             }
         }
         Some(())
+    }
+
+    /// The content of an `feImage`: a referenced element, rendered like
+    /// `<use>` in the filtered element's user space, or an embedded image
+    /// fitted into the subregion. Nesting is capped at
+    /// `MAX_FE_IMAGE_NESTING` (deeper `feImage`s are transparent).
+    fn fe_image(&mut self, fe: NodeId, sub: Rect, t: &Transform, vp: Viewport) -> FilterKind {
+        if self.fe_image_depth >= MAX_FE_IMAGE_NESTING || !self.spend() {
+            return FilterKind::Unsupported;
+        }
+        let doc = self.doc;
+        let saved = core::mem::take(&mut self.commands);
+        self.fe_image_depth += 1;
+        match doc.href(fe).map(str::trim) {
+            Some(h) if h.starts_with('#') => {
+                if let Some(target) = doc.resolve_fragment(h) {
+                    // Placed at the subregion origin (as resvg and browsers do).
+                    let style = Style::initial(self.current_color);
+                    let depth = self.cur_depth + 1;
+                    self.render_node(target, &style, *t * Transform::translate(sub.x0, sub.y0), vp, depth);
+                }
+            }
+            Some(_) => {
+                if let Some(source) = self.image_source(fe) {
+                    let ar = doc
+                        .attr(fe, "preserveAspectRatio")
+                        .map(AspectRatio::parse)
+                        .unwrap_or_default();
+                    let smooth = doc.prop(fe, "image-rendering").map(str::trim) != Some("optimizeSpeed");
+                    self.place_image(source, sub, ar, *t, smooth);
+                }
+            }
+            None => {}
+        }
+        self.fe_image_depth -= 1;
+        let commands = core::mem::replace(&mut self.commands, saved);
+        FilterKind::Image { commands }
     }
 
     /// Appends a CSS filter function (`blur()`, `drop-shadow()`, …).

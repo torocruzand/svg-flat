@@ -1420,3 +1420,177 @@ fn untyped_data_uri_svg_image_is_sniffed() {
     let svg = r#"<svg width="10" height="10"><image width="10" height="10" href="data:,hello%20svg"/></svg>"#;
     assert_eq!(alpha_sum(&render(svg, 10, 10)), 0.0);
 }
+
+#[test]
+fn css_logical_and_nth_selectors() {
+    // Ten 1px columns; style odd ones, skip the third via :not, and mark
+    // the last <rect> of its type.
+    let mut svg = String::from(
+        r#"<svg width="10" height="1"><style>rect { fill: #000 } rect:nth-child(odd):not(:nth-child(3)) { fill: #f00 } rect:last-of-type { fill: #00f } :is(circle, rect)#r5 { fill: #0f0 }</style><circle r="0"/>"#,
+    );
+    for i in 0..10 {
+        svg.push_str(&format!(r#"<rect id="r{i}" x="{i}" width="1" height="1"/>"#));
+    }
+    svg.push_str("</svg>");
+    let pm = render(&svg, 10, 1);
+    // rect i is child i + 3 (<style> and <circle> come first).
+    let red = [255, 0, 0, 255];
+    let black = [0, 0, 0, 255];
+    assert_eq!(px(&pm, 0, 0), black); // child 3: excluded by :not
+    assert_eq!(px(&pm, 1, 0), black); // child 4
+    assert_eq!(px(&pm, 2, 0), red); // child 5
+    assert_eq!(px(&pm, 4, 0), red); // child 7
+    assert_eq!(px(&pm, 5, 0), [0, 255, 0, 255]); // #r5 (higher specificity)
+    assert_eq!(px(&pm, 8, 0), red); // child 11
+    assert_eq!(px(&pm, 9, 0), [0, 0, 255, 255]); // last rect
+}
+
+#[test]
+fn media_prefers_color_scheme() {
+    use svg_flat::{ColorScheme, ParseOptions, SvgDocument};
+    let svg = r#"<svg width="4" height="4"><style>rect { fill: #000 } @media (prefers-color-scheme: dark) { rect { fill: #fff } }</style><rect width="4" height="4"/></svg>"#;
+    let light = SvgDocument::parse(svg).unwrap().render_rgba(4, 4, Color::BLACK);
+    assert_eq!(px(&light, 2, 2), [0, 0, 0, 255]);
+    let opts = ParseOptions::default().color_scheme(ColorScheme::Dark);
+    let dark = SvgDocument::parse_with_options(svg, &opts)
+        .unwrap()
+        .render_rgba(4, 4, Color::BLACK);
+    assert_eq!(px(&dark, 2, 2), [255, 255, 255, 255]);
+}
+
+#[test]
+fn gradient_color_interpolation_linear_rgb() {
+    let draw = |ci: &str| {
+        let svg = format!(
+            r##"<svg width="101" height="1"><linearGradient id="g" gradientUnits="userSpaceOnUse" x2="101" {ci}><stop stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient><rect width="101" height="1" fill="url(#g)"/></svg>"##
+        );
+        px(&render(&svg, 101, 1), 50, 0)[0]
+    };
+    let srgb = draw("");
+    assert!((125..=130).contains(&srgb), "{srgb}");
+    // Halfway in linear light is sRGB 188.
+    let lin = draw(r#"color-interpolation="linearRGB""#);
+    assert!((185..=191).contains(&lin), "{lin}");
+}
+
+#[test]
+fn lighting_filters() {
+    let lit = |prim: &str| {
+        let svg = format!(
+            r#"<svg width="20" height="20"><filter id="f" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">{prim}</filter><rect width="20" height="20" filter="url(#f)"/></svg>"#
+        );
+        px(&render(&svg, 20, 20), 10, 10)
+    };
+    // A flat surface lit from straight above: full diffuse light.
+    assert_eq!(
+        lit(r#"<feDiffuseLighting><feDistantLight elevation="90"/></feDiffuseLighting>"#),
+        [255, 255, 255, 255]
+    );
+    // Grazing light on a flat surface: black, but opaque.
+    assert_eq!(
+        lit(r#"<feDiffuseLighting><feDistantLight elevation="0"/></feDiffuseLighting>"#),
+        [0, 0, 0, 255]
+    );
+    // lighting-color and diffuseConstant scale the result.
+    let c = lit(
+        r#"<feDiffuseLighting lighting-color="red" diffuseConstant="0.5"><feDistantLight elevation="90"/></feDiffuseLighting>"#,
+    );
+    assert!(near(c, [128, 0, 0, 255], 1), "{c:?}");
+    // Specular: alpha is the brightest channel.
+    let s = lit(r#"<feSpecularLighting lighting-color="lime"><feDistantLight elevation="90"/></feSpecularLighting>"#);
+    assert_eq!(s, [0, 255, 0, 255]);
+    // A spot light pointing away lights nothing.
+    let s = lit(
+        r#"<feDiffuseLighting><feSpotLight x="10" y="10" z="10" pointsAtX="10" pointsAtY="10" pointsAtZ="20"/></feDiffuseLighting>"#,
+    );
+    assert_eq!(s, [0, 0, 0, 255]);
+    // No light source: transparent.
+    assert_eq!(lit(r#"<feDiffuseLighting/>"#)[3], 0);
+}
+
+#[test]
+fn flood_current_color_comes_from_the_filter() {
+    let svg = r#"<svg width="4" height="4"><filter id="f" color="lime"><feFlood flood-color="currentColor"/></filter><rect width="4" height="4" color="red" filter="url(#f)"/></svg>"#;
+    assert_eq!(px(&render(svg, 4, 4), 2, 2), [0, 255, 0, 255]);
+}
+
+#[test]
+fn fe_image_renders_elements_and_embedded_images() {
+    // An element, placed at the subregion origin.
+    let svg = r##"<svg width="20" height="20"><defs><rect id="r" width="5" height="5" fill="lime"/></defs><filter id="f" x="0" y="0" width="20" height="20" filterUnits="userSpaceOnUse"><feImage href="#r" x="10" y="10"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    assert_eq!(px(&pm, 12, 12), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 2, 2)[3], 0);
+    // An embedded SVG image fitted into the subregion.
+    let img = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='blue'/%3E%3C/svg%3E";
+    let svg = format!(
+        r#"<svg width="20" height="20"><filter id="f" x="0" y="0" width="20" height="20" filterUnits="userSpaceOnUse"><feImage href="{img}" preserveAspectRatio="none"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>"#
+    );
+    let pm = render(&svg, 20, 20);
+    assert_eq!(px(&pm, 3, 17), [0, 0, 255, 255]);
+    // A self-referencing feImage is a cycle.
+    let svg = r##"<svg><filter id="f"><feImage href="#r"/></filter><rect id="r" width="5" height="5" filter="url(#f)"/></svg>"##;
+    assert!(SvgDocument::parse(svg).is_err());
+}
+
+#[test]
+fn opacity_applies_after_filters_and_once_with_blending() {
+    // feFlood ignores its source: element opacity must still apply after it.
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="lime"/></filter><rect width="4" height="4" opacity="0.5" filter="url(#f)"/></svg>"#;
+    let a = px(&render(svg, 4, 4), 2, 2)[3];
+    assert!((126..=129).contains(&a), "{a}");
+    // A blended shape is one group: opacity is applied once, not twice.
+    let svg = r#"<svg width="4" height="4"><rect width="4" height="4" opacity="0.5" mix-blend-mode="multiply"/></svg>"#;
+    let svg = svg.replace(r#"mix-blend-mode="multiply""#, r#"style="mix-blend-mode: multiply""#);
+    let a = px(&render(&svg, 4, 4), 2, 2)[3];
+    assert!((126..=129).contains(&a), "{a}");
+}
+
+#[test]
+fn unknown_filter_input_falls_back_to_the_default() {
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feOffset in="nope"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
+    assert_eq!(px(&render(svg, 4, 4), 2, 2), [255, 0, 0, 255]);
+}
+
+#[test]
+fn color_matrix_saturate_is_clamped() {
+    let draw = |v: &str| {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="{v}"/></filter><rect width="4" height="4" fill="rgb(200,100,50)" filter="url(#f)"/></svg>"#
+        );
+        px(&render(&svg, 4, 4), 2, 2)
+    };
+    assert!(near(draw("99999"), [200, 100, 50, 255], 1), "{:?}", draw("99999"));
+    assert_eq!(draw("-5"), draw("0"));
+}
+
+#[test]
+fn composite_lighter_adds() {
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="rgb(0,128,0)"/><feComposite operator="lighter" in2="SourceGraphic"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
+    assert!(near(px(&render(svg, 4, 4), 2, 2), [255, 128, 0, 255], 1));
+}
+
+#[test]
+fn convolve_matrix_errors_are_transparent() {
+    for attrs in [
+        r#"divisor="0""#,
+        r#"targetX="-1""#,
+        r#"targetY="3""#,
+        r#"targetX="1.5""#,
+    ] {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feConvolveMatrix kernelMatrix="0 0 0 0 1 0 0 0 0" {attrs}/></filter><rect width="4" height="4" filter="url(#f)"/></svg>"#
+        );
+        assert_eq!(px(&render(&svg, 4, 4), 2, 2)[3], 0, "{attrs}");
+    }
+}
+
+#[test]
+fn zero_morphology_radius_passes_the_input_through() {
+    for r in ["0", "-1", ""] {
+        let svg = format!(
+            r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feMorphology radius="{r}"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#
+        );
+        assert_eq!(px(&render(&svg, 4, 4), 2, 2), [255, 0, 0, 255], "{r:?}");
+    }
+}

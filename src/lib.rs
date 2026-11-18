@@ -198,6 +198,27 @@ pub struct ParseOptions {
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
     /// When `false`, they are silently ignored instead.
     pub reject_external_references: bool,
+    /// Reject documents whose references form a cycle (`<use>`,
+    /// `clip-path`, `mask`, markers, patterns, filters, gradient `href`)
+    /// with [`SvgError::CyclicReference`]. When `false`, the cycle is cut
+    /// where it closes: the reference that would re-enter an element being
+    /// rendered draws nothing, as browsers do. Rendering stays bounded
+    /// either way.
+    pub reject_cyclic_references: bool,
+    /// The color scheme `@media (prefers-color-scheme: …)` rules in
+    /// `<style>` sheets are evaluated against. Defaults to light.
+    pub color_scheme: ColorScheme,
+}
+
+/// A user color-scheme preference (`prefers-color-scheme`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorScheme {
+    /// A light background with dark content (the default).
+    #[default]
+    Light,
+    /// A dark background with light content.
+    Dark,
 }
 
 impl Default for ParseOptions {
@@ -210,6 +231,8 @@ impl Default for ParseOptions {
             max_attributes: 1024,
             max_css_work: 50_000_000,
             reject_external_references: true,
+            reject_cyclic_references: true,
+            color_scheme: ColorScheme::Light,
         }
     }
 }
@@ -222,6 +245,8 @@ setters!(ParseOptions {
     max_attributes: usize,
     max_css_work: usize,
     reject_external_references: bool,
+    reject_cyclic_references: bool,
+    color_scheme: ColorScheme,
 });
 
 setters!(RenderOptions<'a> {
@@ -304,8 +329,9 @@ impl SvgDocument {
     }
 
     /// Parses an SVG document from raw bytes: plain or gzip-compressed
-    /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or ISO-8859-1 /
-    /// Windows-1252 when the XML declaration says so.
+    /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or a single-byte
+    /// encoding (ISO-8859-1/2/15, Windows-1250/1251/1252, KOI8-R) when the
+    /// XML declaration says so.
     pub fn from_bytes(data: &[u8]) -> Result<SvgDocument, SvgError> {
         Self::from_bytes_with_options(data, &ParseOptions::default())
     }
@@ -557,7 +583,7 @@ impl SvgDocument {
                 let ty = self.attr(id, "type").unwrap_or("text/css").trim();
                 if ty.is_empty() || ty == "text/css" {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
-                    css::parse_stylesheet(&css, &mut rules);
+                    css::parse_stylesheet(&css, self.options.color_scheme, &mut rules);
                 }
             }
         }
@@ -584,11 +610,36 @@ impl SvgDocument {
                 last = c;
             }
         }
+        // Sibling positions for :nth-*() (1-based, among all element
+        // siblings and among same-named ones), computed in O(n).
+        let mut index = vec![0u32; n];
+        let mut count = vec![0u32; n];
+        let mut type_index = vec![0u32; n];
+        let mut type_count = vec![0u32; n];
+        if !rules.is_empty() {
+            let mut seen: HashMap<&str, u32> = HashMap::new();
+            for id in 0..n {
+                seen.clear();
+                let mut k = 0u32;
+                for c in self.element_children(id) {
+                    k = k.saturating_add(1);
+                    index[c] = k;
+                    let t = seen.entry(self.name(c)).or_insert(0);
+                    *t = t.saturating_add(1);
+                    type_index[c] = *t;
+                }
+                for c in self.element_children(id) {
+                    count[c] = k;
+                    type_count[c] = seen.get(self.name(c)).copied().unwrap_or(0);
+                }
+            }
+        }
         let tree = Tree {
             doc: self,
             parent: &parent,
             prev: &prev,
             next: &next,
+            positions: (!rules.is_empty()).then_some([&index[..], &count[..], &type_index[..], &type_count[..]]),
         };
 
         // Index: bare universal rules folded; others bucketed by subject.
@@ -752,7 +803,16 @@ impl SvgDocument {
                         slot.push(t);
                     }
                 }
-                "image" | "a" | "script" | "feImage" => {}
+                // feImage renders a local element (an edge, so cycles are
+                // caught); like <image>, other targets are never fetched.
+                "feImage" => {
+                    if let Some(h) = self.href(id).map(str::trim).filter(|h| h.starts_with('#'))
+                        && let Some(t) = self.check_ref(h)?
+                    {
+                        slot.push(t);
+                    }
+                }
+                "image" | "a" | "script" => {}
                 _ => {
                     if let Some(h) = self.href(id) {
                         // Unsupported referencing elements (pattern, textPath, …):
@@ -822,7 +882,9 @@ impl SvgDocument {
                         state[child] = 1;
                         stack.push((child, 0));
                     }
-                    1 => {
+                    // A back edge: a cycle. Lenient mode drops the edge (the
+                    // builder's reference stacks cut it at render time).
+                    1 if self.options.reject_cyclic_references => {
                         let id = self.attr(child, "id").unwrap_or("").to_string();
                         return Err(SvgError::CyclicReference { id });
                     }
@@ -861,6 +923,9 @@ struct Tree<'a> {
     parent: &'a [usize],
     prev: &'a [usize],
     next: &'a [usize],
+    /// Per element: sibling index, sibling count, same-name index and
+    /// same-name count (1-based; 0 for the root).
+    positions: Option<[&'a [u32]; 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -899,6 +964,19 @@ impl CssElement for TreeEl<'_> {
     }
     fn has_children(&self) -> bool {
         !self.tree.doc.children(self.id).is_empty()
+    }
+    fn sibling_position(&self, from_end: bool, of_type: bool) -> Option<usize> {
+        let [index, count, type_index, type_count] = self.tree.positions?;
+        let (i, c) = if of_type {
+            (*type_index.get(self.id)?, *type_count.get(self.id)?)
+        } else {
+            (*index.get(self.id)?, *count.get(self.id)?)
+        };
+        if i == 0 {
+            return None; // the root has no siblings: walk (finds none)
+        }
+        let p = if from_end { c - i + 1 } else { i };
+        Some(p as usize)
     }
 }
 

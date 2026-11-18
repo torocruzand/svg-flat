@@ -2,8 +2,12 @@
 //! the resvg test suite) and compares each result with its reference image.
 //!
 //! ```sh
-//! cargo run --release --example reference_suite -- <tests-dir> [results.tsv]
+//! cargo run --release --example reference_suite -- [--lenient-cycles] <tests-dir> [results.tsv]
 //! ```
+//!
+//! `--lenient-cycles` renders documents with reference cycles
+//! (`ParseOptions::reject_cyclic_references(false)`) instead of rejecting
+//! them.
 //!
 //! Every test is a line in the optional TSV file: status (`OK`, `ERROR` or
 //! `PANIC`), path, milliseconds and a score: the fraction of pixels whose
@@ -21,7 +25,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use svg_flat::image::decode_png;
-use svg_flat::{Color, SvgDocument};
+use svg_flat::{Color, ParseOptions, SvgDocument};
 
 /// Score at or below which a test counts as matching.
 const MATCH_THRESHOLD: f64 = 0.01;
@@ -64,8 +68,13 @@ fn score(a: &[u8], b: &[u8]) -> f64 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().ok_or("usage: reference_suite <tests-dir> [results.tsv]")?);
+    let mut args = std::env::args().skip(1).peekable();
+    let lenient = args.next_if(|a| a == "--lenient-cycles").is_some();
+    let options = ParseOptions::default().reject_cyclic_references(!lenient);
+    let dir = PathBuf::from(
+        args.next()
+            .ok_or("usage: reference_suite [--lenient-cycles] <tests-dir> [results.tsv]")?,
+    );
     let mut tsv = args.next().map(std::fs::File::create).transpose()?;
     let mut list = Vec::new();
     collect(&dir, &mut list)?;
@@ -81,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (w, h) = reference.as_ref().map_or((200, 200), |r| (r.width(), r.height()));
         let start = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            SvgDocument::from_bytes(&svg).map(|doc| doc.render_rgba(w, h, Color::BLACK))
+            SvgDocument::from_bytes_with_options(&svg, &options).map(|doc| doc.render_rgba(w, h, Color::BLACK))
         }));
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         let rel = path.strip_prefix(&dir).unwrap_or(path).display().to_string();

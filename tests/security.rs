@@ -239,3 +239,72 @@ fn clip_child_fan_out_is_bounded() {
     assert_eq!(pm.width(), 64);
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
+
+/// `:nth-*()` positions are precomputed: 50k siblings must not cost
+/// 50k × 50k sibling walks (or exhaust the CSS work budget).
+#[test]
+fn nth_child_on_wide_sibling_lists_is_linear() {
+    let mut svg = String::from(
+        r#"<svg><style>rect:nth-last-of-type(odd) { fill: red } :nth-child(3n+1):not(:nth-last-child(2)) { stroke: blue }</style>"#,
+    );
+    svg.push_str(&r#"<rect width="1" height="1"/>"#.repeat(50_000));
+    svg.push_str("</svg>");
+    let start = std::time::Instant::now();
+    let doc = SvgDocument::parse(&svg).unwrap();
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    let _ = doc.render_rgba(8, 8, Color::BLACK);
+}
+
+/// feImage fan-out: 64 feImages per filter, each showing a group whose own
+/// filter has 64 more, over a heavy group. Draw budgets, the per-filter
+/// image cap and the nesting cap keep it bounded.
+#[test]
+fn fe_image_fan_out_is_bounded() {
+    let mut svg = String::from(r#"<svg width="64" height="64"><defs><g id="heavy">"#);
+    svg.push_str(&r#"<rect width="64" height="64" fill="green"/>"#.repeat(2000));
+    svg.push_str(r#"</g><filter id="inner">"#);
+    svg.push_str(&r##"<feImage href="#heavy"/>"##.repeat(64));
+    svg.push_str(r##"</filter><g id="mid" filter="url(#inner)"><use href="#heavy"/></g><filter id="outer">"##);
+    svg.push_str(&r##"<feImage href="#mid"/>"##.repeat(64));
+    svg.push_str(r#"</filter></defs><rect width="64" height="64" filter="url(#outer)"/></svg>"#);
+    let opts = ParseOptions::default().max_expanded_nodes(usize::MAX);
+    let doc = SvgDocument::parse_with_options(&svg, &opts).unwrap();
+    let start = std::time::Instant::now();
+    let pm = doc.render_rgba(64, 64, Color::BLACK);
+    assert_eq!(pm.width(), 64);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// Lenient cycle policy: cyclic documents parse, render bounded, and the
+/// reference that closes a cycle draws nothing.
+#[test]
+fn lenient_cycles_render_bounded() {
+    let opts = ParseOptions::default().reject_cyclic_references(false);
+    let fan = format!(
+        r##"<svg width="16" height="16"><g id="a">{}</g><g id="b">{}</g></svg>"##,
+        r##"<use href="#b"/><rect width="1" height="1"/>"##.repeat(200),
+        r##"<use href="#a"/><rect width="1" height="1"/>"##.repeat(200)
+    );
+    for svg in [
+        r##"<svg width="16" height="16"><use id="u" href="#u"/><rect width="4" height="4"/></svg>"##.to_string(),
+        r##"<svg width="16" height="16"><clipPath id="c" clip-path="url(#c)"><rect width="8" height="8"/></clipPath><rect width="16" height="16" clip-path="url(#c)"/></svg>"##.to_string(),
+        r##"<svg width="16" height="16"><mask id="m"><rect width="16" height="16" fill="white" mask="url(#m)"/></mask><rect width="16" height="16" mask="url(#m)"/></svg>"##.to_string(),
+        r##"<svg width="16" height="16"><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="4" height="4" fill="url(#p)"/></pattern><rect width="16" height="16" fill="url(#p)"/></svg>"##.to_string(),
+        r##"<svg width="16" height="16"><linearGradient id="a" href="#b"/><linearGradient id="b" href="#a"/><rect width="16" height="16" fill="url(#a)"/></svg>"##.to_string(),
+        r##"<svg width="16" height="16"><filter id="f"><feImage href="#r"/></filter><rect id="r" width="8" height="8" filter="url(#f)"/></svg>"##.to_string(),
+        fan,
+    ] {
+        assert!(SvgDocument::parse(&svg).is_err(), "strict mode rejects: {svg}");
+        let doc = SvgDocument::parse_with_options(&svg, &opts).unwrap();
+        let start = std::time::Instant::now();
+        let pm = doc.render_rgba(16, 16, Color::BLACK);
+        assert_eq!(pm.width(), 16);
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+    // The non-cyclic part still renders.
+    let svg = r##"<svg width="16" height="16"><use id="u" href="#u"/><rect width="4" height="4"/></svg>"##;
+    let pm = SvgDocument::parse_with_options(svg, &opts)
+        .unwrap()
+        .render_rgba(16, 16, Color::BLACK);
+    assert_eq!(pm.data()[(2 * 16 + 2) * 4 + 3], 255);
+}

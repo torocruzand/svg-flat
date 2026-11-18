@@ -12,6 +12,7 @@
 //! rendering can be cancelled cooperatively.
 
 use crate::SvgError;
+use crate::filter::{linear_to_srgb, srgb_to_linear};
 use crate::geometry::{Point, Polyline, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
@@ -533,18 +534,22 @@ struct Renderer<'a> {
 /// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
 const MAX_SUBRENDER_NESTING: usize = 8;
 
+/// Cache key of a gradient lookup table: stop-list identity, opacity bits
+/// and linear-light interpolation.
+type LutKey = (usize, u32, bool);
+
 /// Gradient lookup tables shared between draws of the same gradient,
-/// keyed by stop-list identity and opacity.
+/// keyed by stop-list identity, opacity and interpolation space.
 #[derive(Default)]
 struct LutCache {
-    map: HashMap<(usize, u32), Arc<[[f32; 4]]>>,
+    map: HashMap<LutKey, Arc<[[f32; 4]]>>,
 }
 
 /// Maximum number of cached gradient lookup tables.
 const MAX_CACHED_LUTS: usize = 1024;
 
 impl LutCache {
-    fn get(&mut self, stops: &Arc<[GradientStop]>, opacity: f32) -> Arc<[[f32; 4]]> {
+    fn get(&mut self, stops: &Arc<[GradientStop]>, opacity: f32, linear_rgb: bool) -> Arc<[[f32; 4]]> {
         let o = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
         } else {
@@ -554,11 +559,15 @@ impl LutCache {
         // a stale key can only cause a (correct) miss, never a wrong hit,
         // as long as the stops are alive during rendering (they are: the
         // scene owns them).
-        let key = (Arc::as_ptr(stops) as *const GradientStop as usize, o.to_bits());
+        let key = (
+            Arc::as_ptr(stops) as *const GradientStop as usize,
+            o.to_bits(),
+            linear_rgb,
+        );
         if let Some(l) = self.map.get(&key) {
             return Arc::clone(l);
         }
-        let lut: Arc<[[f32; 4]]> = build_lut(stops).into_iter().map(|c| scale4(c, o)).collect();
+        let lut: Arc<[[f32; 4]]> = build_lut(stops, linear_rgb).into_iter().map(|c| scale4(c, o)).collect();
         if self.map.len() < MAX_CACHED_LUTS {
             self.map.insert(key, Arc::clone(&lut));
         }
@@ -996,8 +1005,41 @@ impl Renderer<'_> {
             .map(|p| p.map(|c| c as f32 / U16_SCALE))
             .collect();
         let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
-        let budget = self.limits.max_layer_bytes.saturating_sub(self.live_bytes);
-        match crate::filter::apply(filter, &src, (r.x0 as f32, r.y0 as f32), budget) {
+        // feImage content is rendered up front, within the memory budget
+        // (one f32 buffer each); content that does not fit is transparent.
+        let image_bytes = r.area().saturating_mul(16);
+        let mut images = Vec::new();
+        let mut used = 0usize;
+        for p in &filter.primitives {
+            let mut img = None;
+            if let crate::filter::FilterKind::Image { commands } = &p.kind
+                && used < crate::filter::MAX_FE_IMAGES
+                && self
+                    .live_bytes
+                    .saturating_add(image_bytes.saturating_mul(used + 1))
+                    .saturating_add(image_bytes)
+                    <= self.limits.max_layer_bytes
+            {
+                used += 1;
+                if let Ok(Some(layer)) = self.render_isolated(commands, r) {
+                    let px = layer
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p.map(|c| c as f32 / U16_SCALE))
+                        .collect();
+                    img = Some(crate::filter::Buf::from_pixels(r.w(), r.h(), px));
+                }
+            }
+            images.push(img);
+        }
+        let budget = self
+            .limits
+            .max_layer_bytes
+            .saturating_sub(self.live_bytes)
+            .saturating_sub(image_bytes.saturating_mul(used));
+        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget) {
             Some(out) => {
                 for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
                     *d = s.map(to_u16);
@@ -1044,7 +1086,7 @@ impl Renderer<'_> {
                         if a <= 0.0 {
                             0.0
                         } else {
-                            let lin = |c: u16| crate::filter::srgb_to_linear(c as f32 / a);
+                            let lin = |c: u16| srgb_to_linear(c as f32 / a);
                             (0.2125 * lin(p[0]) + 0.7154 * lin(p[1]) + 0.0721 * lin(p[2])) * a / U16_SCALE
                         }
                     }
@@ -1783,6 +1825,19 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
                 filter: l.filter.as_ref().map(|f| {
                     Box::new(crate::filter::Filter {
                         transform: *extra * f.transform,
+                        primitives: f
+                            .primitives
+                            .iter()
+                            .map(|p| match &p.kind {
+                                crate::filter::FilterKind::Image { commands } => crate::filter::FilterPrimitive {
+                                    kind: crate::filter::FilterKind::Image {
+                                        commands: prefix_transform(commands, extra),
+                                    },
+                                    ..p.clone()
+                                },
+                                _ => p.clone(),
+                            })
+                            .collect(),
                         ..(**f).clone()
                     })
                 }),
@@ -1797,7 +1852,7 @@ pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> 
 
 /// Builds the gradient lookup table in a single merge walk over the stops
 /// (O(stops + LUT_SIZE)).
-fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
+fn build_lut(stops: &[GradientStop], linear_rgb: bool) -> Vec<[f32; 4]> {
     let Some((first, last)) = stops.first().zip(stops.last()) else {
         return vec![[0.0; 4]; LUT_SIZE];
     };
@@ -1823,13 +1878,22 @@ fn build_lut(stops: &[GradientStop]) -> Vec<[f32; 4]> {
         // SVG gradients interpolate unpremultiplied color (as resvg and
         // the major browsers do), then premultiply: a transparent white
         // stop fading into blue tints the middle of the ramp.
+        // With linearRGB the color channels are mixed in linear light.
         let (a, b) = (s0.color, s1.color);
         let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k) / 255.0;
         let alpha = mix(a.a, b.a);
+        let channel = |x: u8, y: u8| {
+            if linear_rgb {
+                let (x, y) = (srgb_to_linear(x as f32 / 255.0), srgb_to_linear(y as f32 / 255.0));
+                linear_to_srgb(x + (y - x) * k)
+            } else {
+                mix(x, y)
+            }
+        };
         [
-            mix(a.r, b.r) * alpha,
-            mix(a.g, b.g) * alpha,
-            mix(a.b, b.b) * alpha,
+            channel(a.r, b.r) * alpha,
+            channel(a.g, b.g) * alpha,
+            channel(a.b, b.b) * alpha,
             alpha,
         ]
     })
@@ -1873,7 +1937,7 @@ impl Shader {
                     p0,
                     d,
                     inv_len2: 1.0 / len2,
-                    lut: cache.get(&g.stops, g.opacity),
+                    lut: cache.get(&g.stops, g.opacity, g.linear_rgb),
                     spread: g.spread,
                 })
             }
@@ -1902,7 +1966,7 @@ impl Shader {
                     r: g.r,
                     f,
                     fr,
-                    lut: cache.get(&g.stops, g.opacity),
+                    lut: cache.get(&g.stops, g.opacity, g.linear_rgb),
                     spread: g.spread,
                 })
             }

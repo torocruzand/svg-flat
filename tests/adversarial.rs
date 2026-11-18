@@ -595,3 +595,20 @@ fn depth_ceiling_cannot_be_lifted() {
         .unwrap();
     assert_eq!(pm.pixel(4, 4).unwrap().a, 255);
 }
+
+#[test]
+fn hostile_lighting_parameters() {
+    for prim in [
+        r#"<feDiffuseLighting surfaceScale="1e38" diffuseConstant="1e38"><fePointLight x="nan" y="inf" z="-1e38"/></feDiffuseLighting>"#,
+        r#"<feSpecularLighting specularExponent="128" specularConstant="1e30"><feSpotLight z="1e-38" specularExponent="1e30" limitingConeAngle="nan"/></feSpecularLighting>"#,
+        r#"<feSpecularLighting specularExponent="1000"><feDistantLight azimuth="1e30" elevation="-1e30"/></feSpecularLighting>"#,
+        r#"<feDiffuseLighting surfaceScale="inf"><feSpotLight pointsAtX="1e38" specularExponent="-1e38"/></feDiffuseLighting>"#,
+    ] {
+        let svg = format!(
+            r#"<svg width="16" height="16"><filter id="f">{prim}</filter><circle cx="8" cy="8" r="6" filter="url(#f)"/></svg>"#
+        );
+        let doc = SvgDocument::parse(&svg).unwrap();
+        let pm = doc.render_rgba(16, 16, Color::BLACK);
+        assert_eq!(pm.data().len(), 16 * 16 * 4);
+    }
+}

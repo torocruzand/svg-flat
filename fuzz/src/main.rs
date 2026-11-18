@@ -12,7 +12,7 @@
 use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
-use svg_flat::{Color, RenderOptions, SvgDocument};
+use svg_flat::{Color, ParseOptions, RenderOptions, SvgDocument};
 
 struct Rng(u64);
 impl Rng {
@@ -24,7 +24,7 @@ impl Rng {
 
 const NUMS: &[&str] = &["0", "1", "-1", "0.5", ".5", "1e38", "-1e38", "3.4e39", "1e-40", "NaN", "inf", "-0", "1e", "+.e1", "99999999999999999999", "50%", "10px", "2em", "1in", "-5mm", "", " ", "1,2", "1 2 3"];
 const COLORS: &[&str] = &["red", "#f00", "#ff000080", "rgb(1,2,3)", "rgba(1,2,3,.5)", "hsl(120 100% 50% / 50%)", "currentColor", "none", "url(#g)", "url(#c) red", "url(#missing)", "url(#p)", "transparent", "#ggg", "rgb(", "url(", "inherit"];
-const TAGS: &[&str] = &["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "svg", "symbol", "defs", "clipPath", "linearGradient", "radialGradient", "stop", "text", "tspan", "textPath", "a", "switch", "style", "mask", "pattern", "marker", "image", "filter", "feGaussianBlur", "feOffset", "feFlood", "feColorMatrix", "feComponentTransfer", "feFuncR", "feFuncA", "feComposite", "feMerge", "feMergeNode", "feBlend", "feMorphology", "feTile", "feDropShadow", "feTurbulence", "feConvolveMatrix", "feDisplacementMap", "feDiffuseLighting", "foo"];
+const TAGS: &[&str] = &["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "svg", "symbol", "defs", "clipPath", "linearGradient", "radialGradient", "stop", "text", "tspan", "textPath", "a", "switch", "style", "mask", "pattern", "marker", "image", "filter", "feGaussianBlur", "feOffset", "feFlood", "feColorMatrix", "feComponentTransfer", "feFuncR", "feFuncA", "feComposite", "feMerge", "feMergeNode", "feBlend", "feMorphology", "feTile", "feDropShadow", "feTurbulence", "feConvolveMatrix", "feDisplacementMap", "feDiffuseLighting", "feSpecularLighting", "feDistantLight", "fePointLight", "feSpotLight", "feImage", "foo"];
 const IDS: &[&str] = &["g", "c", "p", "s", "u", "x"];
 
 fn num(r: &mut Rng) -> String {
@@ -44,7 +44,7 @@ fn path_data(r: &mut Rng) -> String {
 
 fn attrs(r: &mut Rng, tag: &str) -> String {
     let mut a = String::new();
-    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow"];
+    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "targetX"];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
         let val = match name {
@@ -78,6 +78,7 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
         "use" | "textPath" => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
         "image" => { let _ = write!(a, " href=\"{}\"", r.pick(&["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'/%3E%3C/svg%3E", "data:image/png;base64,iVBOR", "data:,x", "http://x/y.png"])); }
         "linearGradient" | "radialGradient" if r.chance(30) => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
+        "feImage" => { let _ = write!(a, " href=\"{}\"", r.pick(&["#g", "#u", "#x", "data:,x", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'%20filter='url(%23f)'/%3E%3C/svg%3E", "x.png"])); }
         _ => {}
     }
     if r.chance(30) { let _ = write!(a, " id=\"{}\"", r.pick(IDS)); }
@@ -87,7 +88,7 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
 fn element(r: &mut Rng, out: &mut String, depth: usize) {
     let tag = r.pick(TAGS);
     if tag == "style" {
-        let _ = write!(out, "<style>.a{{fill:{}}} #{} {{stroke:{} !important}} g > rect.b + circle, * ~ [x^='1'], :first-child:empty {{ opacity: {}; transform: rotate({}deg) }} g g g g g g * {{ filter: blur(1px) }} @media x {{ g {{ }} }}</style>", r.pick(COLORS), r.pick(IDS), r.pick(COLORS), num(r), num(r));
+        let _ = write!(out, "<style>.a{{fill:{}}} #{} {{stroke:{} !important}} g > rect.b + circle, * ~ [x^='1'], :first-child:empty {{ opacity: {}; transform: rotate({}deg) }} g g g g g g * {{ filter: blur(1px) }} @media x {{ g {{ }} }} :not(.a, :nth-child(2n+1)):is(rect, g):nth-last-of-type(-n+3) {{ fill: blue }} @media (prefers-color-scheme: dark) {{ @media screen {{ * {{ opacity: .5 }} }} }}</style>", r.pick(COLORS), r.pick(IDS), r.pick(COLORS), num(r), num(r));
         return;
     }
     let a = attrs(r, tag);
@@ -144,9 +145,11 @@ fn main() {
         let base = generate(&mut r);
         let input: Vec<u8> = if r.chance(50) { base.into_bytes() } else { mutate(&mut r, &base) };
         let size = [1u32, 7, 32, 64][r.below(4)];
+        // Half the cases render cyclic documents instead of rejecting them.
+        let opts = ParseOptions::default().reject_cyclic_references(r.chance(50));
         let t = Instant::now();
         let res = catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(doc) = SvgDocument::from_bytes(&input) {
+            if let Ok(doc) = SvgDocument::from_bytes_with_options(&input, &opts) {
                 let _ = doc.flatten(size, size, Color::BLACK);
                 let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default());
                 true
