@@ -511,3 +511,21 @@ fn hostile_filters_are_bounded() {
     let s = r#"<svg><rect filter="blur(2px) url(http://evil/f.svg#x)"/></svg>"#;
     assert!(matches!(SvgDocument::parse(s), Err(SvgError::ExternalReference { .. })));
 }
+
+#[test]
+fn crossing_sort_worst_cases_are_bounded() {
+    // 20k thin slivers all starting on the same scanline (a burst of new
+    // edges), then an "X" fan whose edge order fully inverts every row.
+    // Sized to stay well inside the time bound on slow CI runners.
+    let mut s = String::from(r#"<svg viewBox="0 0 1000 1000"><path d=""#);
+    for i in 0..20_000 {
+        let x = (i % 1000) as f32 + (i / 1000) as f32 * 0.001;
+        let _ = write!(s, "M{x} 0 L{} 1000 L{} 1000 Z ", x + 0.0005, x + 0.0002);
+    }
+    for i in 0..1_000 {
+        let _ = write!(s, "M{} 0 L{} 1000 L{} 1000 Z ", i, 1000 - i, 999 - i);
+    }
+    s.push_str(r#""/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    timed(|| doc.render_rgba(512, 512, Color::BLACK));
+}

@@ -239,15 +239,19 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         .zip(base.data.as_chunks::<4>().0)
     {
         let a = src[3] as u32;
+        if a == 65535 {
+            // Opaque: a constant divisor the compiler turns into a multiply.
+            let c8 = |c: u16| ((c as u32 * 255 + 32767) / 65535) as u8;
+            *dst = [c8(src[0]), c8(src[1]), c8(src[2]), 255];
+            continue;
+        }
         let a8 = ((a * 255 + 32767) / 65535) as u8;
         if a8 == 0 {
             continue;
         }
-        let un = |c: u16| ((c as u32 * 255 + a / 2) / a).min(255) as u8;
-        dst[0] = un(src[0]);
-        dst[1] = un(src[1]);
-        dst[2] = un(src[2]);
-        dst[3] = a8;
+        let k = 255.0 / a as f32;
+        let un = |c: u16| (c as f32 * k + 0.5).min(255.0) as u8;
+        *dst = [un(src[0]), un(src[1]), un(src[2]), a8];
     }
     Ok(pm)
 }
@@ -559,6 +563,11 @@ struct Modifiers<'m> {
 }
 
 impl Modifiers<'_> {
+    /// No virtual-layer opacity or clip is active.
+    fn is_trivial(&self) -> bool {
+        self.alpha >= 1.0 && self.clips.is_empty()
+    }
+
     #[inline]
     fn at(&self, x: usize, y: usize) -> f32 {
         let mut a = self.alpha;
@@ -888,15 +897,17 @@ impl Renderer<'_> {
                     continue;
                 }
                 let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-                // Edges entirely above, below or right of the rect never
-                // affect coverage inside it.
-                if q.y <= top || p.y >= bottom || p.x.min(q.x) >= right {
+                // Edges entirely above or below the rect never affect it.
+                if q.y <= top || p.y >= bottom {
                     continue;
                 }
-                // Edges entirely left only contribute winding: flatten them
-                // onto a vertical line just left of the rect.
+                // Edges entirely left or right only contribute winding (or
+                // close spans): flatten them onto a vertical line just
+                // outside the rect so the scan can stay narrow.
                 let (x0, dxdy) = if p.x.max(q.x) < left {
                     (left - 1.0, 0.0)
+                } else if p.x.min(q.x) >= right {
+                    (right + 1.0, 0.0)
                 } else {
                     let d = (q.x - p.x) / (q.y - p.y);
                     (p.x, if d.is_finite() { d } else { 0.0 })
@@ -1124,12 +1135,31 @@ fn scan(
     }
     let y_start = (miny.floor().max(rect.y0 as f32) as usize).min(rect.y1);
     let y_end = (maxy.ceil().max(0.0) as usize).min(rect.y1);
+    // Narrow the scan to the edges' horizontal extent: work per row is then
+    // proportional to the shape's width, not the target's.
+    let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
+    for e in edges {
+        let x1 = e.x0 + (e.y1 - e.y0) * e.dxdy;
+        minx = minx.min(e.x0.min(x1));
+        maxx = maxx.max(e.x0.max(x1));
+    }
+    let x_lo = (minx.floor().max(rect.x0 as f32) as usize).min(rect.x1);
+    let x_hi = ((maxx.ceil() + 1.0).max(0.0) as usize).clamp(x_lo, rect.x1);
+    if x_lo >= x_hi {
+        return Ok(());
+    }
+    let rect = IRect {
+        x0: x_lo,
+        x1: x_hi,
+        ..rect
+    };
     let mw = rect.w();
     let mut direct = vec![0f32; mw + 1];
     let mut delta = vec![0f32; mw + 2];
     let mut row = vec![0f32; mw];
-    let mut active: Vec<u32> = Vec::new();
+    crossings.clear();
     let mut next = 0usize;
+    let mut insertion_cooldown = 0usize;
     let w_sub = 1.0 / SUBSAMPLES as f32;
     let left = rect.x0 as f32;
     let right = mw as f32;
@@ -1138,32 +1168,43 @@ fn scan(
         if (py - y_start).is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(SvgError::Cancelled);
         }
-        direct.fill(0.0);
-        delta.fill(0.0);
         let (mut lo, mut hi) = (mw, 0usize);
         for s in 0..SUBSAMPLES {
             let sy = py as f32 + (s as f32 + 0.5) * w_sub;
+            // `crossings` holds (x, edge) for the active edges, kept sorted
+            // by x across sub-scanlines: edge order changes little between
+            // them, so an insertion sort repairs it in ~O(n).
+            let before = crossings.len();
             while let Some(&e) = order.get(next)
                 && edges[e as usize].y0 <= sy
             {
-                active.push(e);
+                crossings.push((0.0, e as i32));
                 next += 1;
             }
-            active.retain(|&e| edges[e as usize].y1 > sy);
-            if active.is_empty() {
+            let added = crossings.len() - before;
+            crossings.retain(|&(_, e)| edges[e as usize].y1 > sy);
+            if crossings.is_empty() {
                 continue;
             }
-            crossings.clear();
-            for &e in &active {
-                let ed = &edges[e as usize];
-                if ed.y0 <= sy {
-                    crossings.push((ed.x0 + (sy - ed.y0) * ed.dxdy, ed.dir));
-                }
+            for c in crossings.iter_mut() {
+                let ed = &edges[c.1 as usize];
+                c.0 = ed.x0 + (sy - ed.y0) * ed.dxdy;
             }
-            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            // Insertion sort only pays off when the order is mostly kept;
+            // after a fallback (heavily crossing edges) or a burst of new
+            // edges, use the general sort for a while.
+            if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
+                if !sort_crossings(crossings) {
+                    insertion_cooldown = 16;
+                }
+            } else {
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                insertion_cooldown = insertion_cooldown.saturating_sub(1);
+            }
             let mut winding = 0i32;
             let mut span_start = 0f32;
-            for &(x, dir) in crossings.iter() {
+            for &(x, e) in crossings.iter() {
+                let dir = edges[e as usize].dir;
                 let was_inside = inside(winding, rule);
                 winding = winding.saturating_add(dir);
                 let is_inside = inside(winding, rule);
@@ -1191,15 +1232,41 @@ fn scan(
             }
         }
         if lo < hi {
-            let mut acc: f32 = delta[..lo].iter().sum();
+            // Accumulators are zero outside [lo, hi + 1] (cleared below).
+            let mut acc = 0.0f32;
             for x in lo..hi {
                 acc += delta[x];
                 row[x] = (direct[x] + acc).clamp(0.0, 1.0);
             }
             emit(py, rect.x0 + lo, &row[lo..hi]);
+            direct[lo..=hi.min(mw)].fill(0.0);
+            delta[lo..=(hi + 1).min(mw + 1)].fill(0.0);
         }
     }
     Ok(())
+}
+
+/// Sorts crossings by x: insertion sort (linear on the nearly sorted lists
+/// consecutive sub-scanlines produce), falling back to an O(n log n) sort
+/// once it has done more than a linear amount of work, so adversarial
+/// inputs (many edges starting together) stay bounded.
+/// Returns `false` if it had to fall back.
+fn sort_crossings(c: &mut [(f32, i32)]) -> bool {
+    let budget = c.len() * 2 + 32;
+    let mut moves = 0usize;
+    for i in 1..c.len() {
+        let mut j = i;
+        while j > 0 && c[j - 1].0 > c[j].0 {
+            c.swap(j - 1, j);
+            j -= 1;
+            moves += 1;
+            if moves > budget {
+                c.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -1253,6 +1320,47 @@ fn blend_row(
         return;
     }
     let line = (y - r.y0) * r.w();
+    if let Shader::Solid(src) = shader
+        && mods.is_trivial()
+        && x0 >= r.x0
+        && x0 + row.len() <= r.x1
+    {
+        // Fast path: solid paint, no virtual-layer modifiers, row inside.
+        let base = (line + x0 - r.x0) * 4;
+        for (i, &cov) in row.iter().enumerate() {
+            let cov = if anti_alias || cov <= 0.0 {
+                cov
+            } else {
+                (cov >= 0.5) as u8 as f32
+            };
+            let sa = src[3] * cov;
+            if sa <= 0.0 {
+                continue;
+            }
+            let d = &mut layer.data[base + i * 4..base + i * 4 + 4];
+            if sa >= 1.0 {
+                d.copy_from_slice(&[to_u16(src[0]), to_u16(src[1]), to_u16(src[2]), u16::MAX]);
+                continue;
+            }
+            let inv = 1.0 - sa;
+            for k in 0..3 {
+                d[k] = to_u16(src[k] * cov + d[k] as f32 / U16_SCALE * inv);
+            }
+            d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+        }
+        return;
+    }
+    // Linear gradients: `t` is affine in x, so step it along the row
+    // instead of transforming every pixel.
+    let linear_step = match shader {
+        Shader::Linear {
+            inv, p0, d, inv_len2, ..
+        } => {
+            let p = inv.apply(Point::new(x0 as f32 + 0.5, y as f32 + 0.5));
+            Some(((p - *p0).dot(*d) * inv_len2, (inv.a * d.x + inv.b * d.y) * inv_len2))
+        }
+        _ => None,
+    };
     for (i, &cov) in row.iter().enumerate() {
         let x = x0 + i;
         // Without anti-aliasing a pixel is in or out by its coverage.
@@ -1268,13 +1376,23 @@ fn blend_row(
         if c <= 0.0 {
             continue;
         }
-        let src = shader.shade(x as f32 + 0.5, y as f32 + 0.5);
+        let src = match (linear_step, shader) {
+            (Some((t0, dt)), Shader::Linear { lut, spread, .. }) => {
+                lut_lookup(lut, apply_spread(t0 + dt * i as f32, *spread))
+            }
+            _ => shader.shade(x as f32 + 0.5, y as f32 + 0.5),
+        };
         let sa = src[3] * c;
         if sa <= 0.0 {
             continue;
         }
         let o = (line + x - r.x0) * 4;
         let d = &mut layer.data[o..o + 4];
+        if sa >= 1.0 {
+            // Opaque: no need to read the destination.
+            d.copy_from_slice(&[to_u16(src[0] * c), to_u16(src[1] * c), to_u16(src[2] * c), u16::MAX]);
+            continue;
+        }
         let inv = 1.0 - sa;
         for k in 0..3 {
             d[k] = to_u16(src[k] * c + d[k] as f32 / U16_SCALE * inv);
@@ -1286,6 +1404,34 @@ fn blend_row(
 /// Composites `layer` into `dst` with the layer's opacity and clip.
 fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
     let r = layer.rect;
+    // Fast path: plain source-over of an unclipped layer inside `dst`.
+    if layer.blend == BlendMode::Normal
+        && layer.clip.is_none()
+        && mods.is_trivial()
+        && r.x0 >= dst.rect.x0
+        && r.x1 <= dst.rect.x1
+        && r.y0 >= dst.rect.y0
+        && r.y1 <= dst.rect.y1
+    {
+        let f = layer.opacity;
+        for y in r.y0..r.y1 {
+            let src = &layer.data[(y - r.y0) * r.w() * 4..(y - r.y0 + 1) * r.w() * 4];
+            let o = ((y - dst.rect.y0) * dst.rect.w() + (r.x0 - dst.rect.x0)) * 4;
+            let dline = &mut dst.data[o..o + r.w() * 4];
+            for (d, s) in dline.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                if s[3] == 0 {
+                    continue;
+                }
+                let sa = s[3] as f32 / U16_SCALE * f;
+                let inv = 1.0 - sa;
+                for k in 0..3 {
+                    d[k] = to_u16(s[k] as f32 / U16_SCALE * f + d[k] as f32 / U16_SCALE * inv);
+                }
+                d[3] = to_u16(sa + d[3] as f32 / U16_SCALE * inv);
+            }
+        }
+        return;
+    }
     for y in r.y0..r.y1 {
         if y < dst.rect.y0 || y >= dst.rect.y1 {
             continue;
