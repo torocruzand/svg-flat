@@ -1545,3 +1545,9 @@ fn opacity_applies_after_filters_and_once_with_blending() {
     let a = px(&render(&svg, 4, 4), 2, 2)[3];
     assert!((126..=129).contains(&a), "{a}");
 }
+
+#[test]
+fn unknown_filter_input_falls_back_to_the_default() {
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1"><feOffset in="nope"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
+    assert_eq!(px(&render(svg, 4, 4), 2, 2), [255, 0, 0, 255]);
+}

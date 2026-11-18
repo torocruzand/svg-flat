@@ -2792,10 +2792,12 @@ impl Builder<'_, '_> {
                     None | Some("") => prev.map_or(chain.source(start_source), FilterInput::Result),
                     Some("SourceGraphic") => chain.source(start_source),
                     Some("SourceAlpha") => chain.source_alpha(start_source),
+                    // An unknown result name falls back to the default input,
+                    // as resvg and browsers do.
                     Some(name) => names
                         .get(name)
                         .map(|&i| FilterInput::Result(i))
-                        .unwrap_or(FilterInput::Result(usize::MAX)), // unknown: transparent
+                        .unwrap_or_else(|| prev.map_or(chain.source(start_source), FilterInput::Result)),
                 }
             };
             // `currentColor` in a primitive: the `color` the primitive
