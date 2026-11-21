@@ -254,12 +254,36 @@ pub struct ClipShape {
 pub enum Paint {
     /// A solid color (opacity already folded into alpha).
     Solid(Color),
-    /// A linear gradient.
-    LinearGradient(LinearGradient),
-    /// A radial gradient.
-    RadialGradient(RadialGradient),
-    /// A repeating pattern tile.
-    Pattern(PatternPaint),
+    /// A linear gradient (boxed to keep [`SceneCommand`] small).
+    LinearGradient(Box<LinearGradient>),
+    /// A radial gradient (boxed to keep [`SceneCommand`] small).
+    RadialGradient(Box<RadialGradient>),
+    /// A repeating pattern tile (boxed to keep [`SceneCommand`] small).
+    Pattern(Box<PatternPaint>),
+}
+
+impl From<Color> for Paint {
+    fn from(c: Color) -> Self {
+        Paint::Solid(c)
+    }
+}
+
+impl From<LinearGradient> for Paint {
+    fn from(g: LinearGradient) -> Self {
+        Paint::LinearGradient(Box::new(g))
+    }
+}
+
+impl From<RadialGradient> for Paint {
+    fn from(g: RadialGradient) -> Self {
+        Paint::RadialGradient(Box::new(g))
+    }
+}
+
+impl From<PatternPaint> for Paint {
+    fn from(p: PatternPaint) -> Self {
+        Paint::Pattern(Box::new(p))
+    }
 }
 
 /// A pattern paint: `commands` drawn into a `tile.width() × tile.height()`
@@ -2428,7 +2452,7 @@ impl Builder<'_, '_> {
             _ => ((vp.w, vp.h), (0.0, 0.0)),
         };
         let transform = with_origin(transform, doc.prop(id, "transform-origin"), reference, offset);
-        Some(Paint::Pattern(PatternPaint {
+        Some(Paint::from(PatternPaint {
             tile: Rect::from_xywh(x, y, w, h),
             transform,
             commands,
@@ -2546,7 +2570,7 @@ impl Builder<'_, '_> {
         use crate::style::Unit::Percent;
         let pct = |v: f32| Length::new(v, Percent);
         if doc.name(id) == "linearGradient" {
-            Some(Paint::LinearGradient(LinearGradient {
+            Some(Paint::from(LinearGradient {
                 x1: coord("x1", pct(0.0), vp.w),
                 y1: coord("y1", pct(0.0), vp.h),
                 x2: coord("x2", pct(100.0), vp.w),
@@ -2575,7 +2599,7 @@ impl Builder<'_, '_> {
             if r < 0.0 || fr < 0.0 {
                 return None;
             }
-            Some(Paint::RadialGradient(RadialGradient {
+            Some(Paint::from(RadialGradient {
                 cx,
                 cy,
                 r,

@@ -61,7 +61,7 @@ fn scenes_can_be_built_by_hand() {
             SceneCommand::Fill(FillCommand::new(
                 Path::rect(0.0, 0.0, 10.0, 10.0, 0.0, 0.0),
                 Transform::IDENTITY,
-                Paint::LinearGradient(gradient),
+                Paint::from(gradient),
                 FillRule::NonZero,
             )),
             SceneCommand::PopLayer,
@@ -104,4 +104,12 @@ fn glyph_outliner_unicode_defaults() {
     // Every char is a cluster; everything is left-to-right.
     assert_eq!(NoUnicode.grapheme_boundaries("ae\u{301}👍"), vec![0, 1, 2, 4]);
     assert_eq!(NoUnicode.bidi_levels("ab\u{5d0}", true), vec![0, 0, 0]);
+}
+
+#[test]
+fn scene_command_stays_small() {
+    // Large paints are boxed so a draw list stays cache-friendly; a
+    // regression here doubles the memory traffic of every scene walk.
+    assert!(size_of::<SceneCommand>() <= 112, "{}", size_of::<SceneCommand>());
+    assert!(size_of::<Paint>() <= 16, "{}", size_of::<Paint>());
 }
