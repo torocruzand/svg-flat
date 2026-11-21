@@ -11,6 +11,64 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 11: speed)
+- Opt-in multithreaded rasterization: `RasterOptions::threads` and
+  `RenderOptions::threads` (default 1, clamped to `MAX_THREADS` = 64).
+  Large fills, layer compositing and the final 8-bit conversion split
+  into bands of rows on `std::thread::scope`; no `unsafe`, no
+  dependencies. Output is identical for every thread count, byte for
+  byte (tested on the golden cases, the regression corpus, hostile
+  documents under tight limits, and the resvg suite with
+  `reference_suite --threads N`). Layer decisions never depend on the
+  thread count, and extra threads' scratch memory must fit the remaining
+  `max_layer_bytes`. Cancellation stops every band. Threads that cannot
+  be created leave their work to the calling thread, and on
+  `wasm32-unknown-unknown` threads are not tried.
+- `examples/bench.rs`: filter, mask, pattern and clip cases, and
+  `BENCH_THREADS`.
+
+### Changed (phase 11)
+- Clip masks cost each shape's own area, not the clip's: shapes are
+  scanned over their device bounds, a child's own `clip-path` is rendered
+  over those bounds only, and shapes whose rows are already fully covered
+  are skipped. Clip coverage within 1/4096 of full snaps to 1, so shapes
+  with fractional edges saturate. A `<clipPath>` of 6,000 canvas-sized
+  rects at 1024 px: 5.35 s → 12.7 ms. Shapes whose bounds include pixels
+  that never become fully covered (for example under a sparse own clip)
+  still cost their bounds' area each, within `MAX_CLIP_SHAPES` and
+  cancellation.
+- Scan crossings are ordered by position, then by activation order,
+  packed into integer keys, so a row's coverage does not depend on the
+  rows scanned before it.
+- Filters borrow their inputs instead of copying them, move a result into
+  its last in-place reader, and build `SourceAlpha` only when it is read:
+  peak memory drops by one or two 16-byte-per-pixel buffers per filter
+  chain. The memory budget reserves the same amounts as before. A masked
+  layer without a clip uses the mask values directly.
+
+Benchmarks (`cargo run --release --example bench`, Apple M-series,
+4 performance cores, best of several runs; single-threaded numbers vary
+by about ±10% between runs on this machine):
+
+| Case | Before | After, 1 thread | After, 4 threads |
+|---|---|---|---|
+| icon (stroked), 1024 px | 5.91 ms | 6.13 ms | 1.95 ms |
+| 5000 translucent circles | 22.7 ms | 25.7 ms | 25.0 ms |
+| 20k-segment stroke | 52.1 ms | 44.6 ms | 16.3 ms |
+| full-canvas gradient + layer, 2048 px | 27.5 ms | 28.8 ms | 8.5 ms |
+| blurred circle | 15.7 ms | 15.3 ms | 13.1 ms |
+| drop shadow + color matrix | 37.0 ms | 35.7 ms | 32.0 ms |
+| luminance mask | 16.9 ms | 18.3 ms | 7.7 ms |
+| pattern fill | 17.3 ms | 18.2 ms | 5.0 ms |
+| clip: 6000 full rects | 5.35 s | 12.7 ms | 7.5 ms |
+| clip: 6000 small circles | 17.7 ms | 21.0 ms | 18.3 ms |
+
+Interleaved A/B runs against the phase 10 code: stroked icon level,
+20k-segment stroke 18% faster, documents of many small shapes about 6%
+slower (the price of the deterministic crossing order). Filters and clip
+masks still run on one thread. The resvg reference suite is unchanged:
+1216 of 1754 match, with identical scores per test.
+
 ### Changed (phase 10: core architecture)
 - Scene building no longer recurses per nesting level: the scene walk and
   the bounding-box walk run on heap-allocated work stacks, so any document

@@ -64,6 +64,7 @@ for cmd in &scene.commands {
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Filters | `filter` with `url()` chains and CSS functions (`blur`, `drop-shadow`, `grayscale`, `sepia`, `saturate`, `hue-rotate`, `invert`, `opacity`, `brightness`, `contrast`); `feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite` (incl. `arithmetic`), `feMerge`, `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`, `feConvolveMatrix`, `feDisplacementMap`, `feDiffuseLighting`, `feSpecularLighting` (`feDistantLight`, `fePointLight`, `feSpotLight`), `feImage` (local elements and `data:` images); `filterUnits`, `primitiveUnits`, subregions, named results, `color-interpolation-filters` |
 | Compositing | `mix-blend-mode` (all 16 modes), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
+| Rasterizer | Anti-aliased scanline fills, premultiplied 16-bit layers. Opt-in multithreading on `std` only (`RenderOptions::threads`): bands of rows, output identical for every thread count, limits shared by all threads. |
 
 **Not supported (yet):** external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
 (`:hover`, `:focus`, …; rules using them are skipped).
@@ -110,7 +111,7 @@ Without an outliner, text is skipped.
 | Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work`, a 16 KiB value cap |
 | Geometry blow-up | Off-screen culling before flattening, per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
 | Layer memory | Layers sized to their bounding box, `RenderLimits::{max_layer_depth, max_layer_bytes}` |
-| Render time | Cooperative cancellation: `RenderOptions::cancel` |
+| Render time | Cooperative cancellation: `RenderOptions::cancel`, which also stops every rasterizer thread. Clip work tracks each clip shape's own area. |
 | Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based and mutation fuzzing found no panics. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
