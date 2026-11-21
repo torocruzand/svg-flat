@@ -15,10 +15,10 @@ use crate::style::{Color, FillRule, Length, SpecPaint, parse_color, parse_url};
 use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
 use crate::{RenderOptions, SvgDocument};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod text;
 
@@ -277,6 +277,67 @@ impl From<LinearGradient> for Paint {
 impl From<RadialGradient> for Paint {
     fn from(g: RadialGradient) -> Self {
         Paint::RadialGradient(Box::new(g))
+    }
+}
+
+/// Identity of shared path geometry, for host-side caches (GPU vertex
+/// buffers, tessellations) that should survive across frames.
+///
+/// Equal ids mean the same shared allocation. A document caches the
+/// geometry of its `path`, `polyline` and `polygon` elements for as long
+/// as it lives, so flattening it again yields the same ids. An id is only
+/// meaningful while its allocation lives: keep a [`Weak`](std::sync::Weak)
+/// to the path next to a cached entry, which also rules out the address
+/// being reused for another path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PathId(usize);
+
+impl PathId {
+    /// The id of `path`'s shared allocation.
+    pub fn of(path: &Arc<Path>) -> PathId {
+        PathId(Arc::as_ptr(path) as usize)
+    }
+}
+
+/// Identity of a shared gradient stop list (see [`PathId`] for the
+/// stability rules): a document resolves the stops of a gradient once per
+/// current color, so a host can key gradient textures or lookup tables by
+/// this id across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GradientId(usize);
+
+impl GradientId {
+    /// The id of a stop list's shared allocation.
+    pub fn of(stops: &Arc<[GradientStop]>) -> GradientId {
+        GradientId(Arc::as_ptr(stops) as *const GradientStop as usize)
+    }
+}
+
+impl FillCommand {
+    /// Identity of the shared geometry (see [`PathId`]).
+    pub fn path_id(&self) -> PathId {
+        PathId::of(&self.path)
+    }
+}
+
+impl StrokeCommand {
+    /// Identity of the shared geometry (see [`PathId`]).
+    pub fn path_id(&self) -> PathId {
+        PathId::of(&self.path)
+    }
+}
+
+impl LinearGradient {
+    /// Identity of the shared stop list (see [`GradientId`]).
+    pub fn stops_id(&self) -> GradientId {
+        GradientId::of(&self.stops)
+    }
+}
+
+impl RadialGradient {
+    /// Identity of the shared stop list (see [`GradientId`]).
+    pub fn stops_id(&self) -> GradientId {
+        GradientId::of(&self.stops)
     }
 }
 
@@ -1362,11 +1423,57 @@ struct Builder<'d, 'o> {
     /// Remaining fill/stroke commands that may be emitted.
     draw_budget: usize,
     max_depth: usize,
-    /// Parsed geometry of `path` / `polyline` / `polygon` elements, shared
-    /// across `<use>` instances.
-    path_cache: RefCell<HashMap<NodeId, Option<Arc<Path>>>>,
-    /// Resolved gradient stops keyed by (stop owner, current color).
-    stop_cache: RefCell<HashMap<(NodeId, Color), Option<StopList>>>,
+}
+
+/// Per-document caches shared by every flatten of a document, so repeated
+/// renders (animation frames, GPU re-uploads) reuse parsed geometry and
+/// resolved gradient stops, and their [`PathId`]s and [`GradientId`]s stay
+/// stable.
+///
+/// Only work that does not depend on the render is cached: geometry of
+/// `path` / `polyline` / `polygon` (no units) and stops per (owner,
+/// current color). An entry is stored only once it is complete, so a
+/// cancelled or budget-limited build never leaves a wrong entry behind.
+/// Memory is bounded: one path per node (`max_nodes`) and at most
+/// `MAX_CACHED_GRADIENTS` stop lists.
+#[derive(Default)]
+pub(crate) struct DocCache {
+    paths: OnceLock<Box<[PathSlot]>>,
+    stops: Mutex<HashMap<(NodeId, Color), Option<StopList>>>,
+}
+
+/// Cached geometry of one node: unset until first use, `None` when the
+/// element has no valid geometry.
+type PathSlot = OnceLock<Option<Arc<Path>>>;
+
+impl std::fmt::Debug for DocCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DocCache")
+    }
+}
+
+impl DocCache {
+    /// The cache slot of node `id` (`None` for an out-of-range id).
+    fn path_slot(&self, doc: &SvgDocument, id: NodeId) -> Option<&PathSlot> {
+        self.paths
+            .get_or_init(|| (0..doc.node_count()).map(|_| OnceLock::new()).collect())
+            .get(id)
+    }
+
+    fn stops(&self, key: (NodeId, Color)) -> Option<Option<StopList>> {
+        self.stops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_stops(&self, key: (NodeId, Color), stops: Option<StopList>) {
+        let mut map = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() < MAX_CACHED_GRADIENTS {
+            map.insert(key, stops);
+        }
+    }
 }
 
 pub(crate) fn build_scene(
@@ -1412,8 +1519,6 @@ fn build_scene_at(
         cancelled: Cell::new(false),
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
-        path_cache: RefCell::new(HashMap::new()),
-        stop_cache: RefCell::new(HashMap::new()),
     };
     if width > 0 && height > 0 {
         b.render_root(width as f32, height as f32, current_color);
@@ -2133,14 +2238,14 @@ impl Builder<'_, '_> {
     fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Arc<Path>> {
         // Viewport-independent geometry is parsed once per element.
         let cacheable = matches!(self.doc.name(id), "path" | "polyline" | "polygon");
-        if cacheable && let Some(hit) = self.path_cache.borrow().get(&id) {
-            return hit.clone();
+        if cacheable && let Some(slot) = self.doc.cache().path_slot(self.doc, id) {
+            // Parsing is pure (no budget, no cancellation): the entry is
+            // always complete.
+            return slot
+                .get_or_init(|| self.build_shape_path(id, vp, fs).map(Arc::new))
+                .clone();
         }
-        let result = self.build_shape_path(id, vp, fs).map(Arc::new);
-        if cacheable {
-            self.path_cache.borrow_mut().insert(id, result.clone());
-        }
-        result
+        self.build_shape_path(id, vp, fs).map(Arc::new)
     }
 
     fn build_shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {
@@ -2509,7 +2614,7 @@ impl Builder<'_, '_> {
             .copied()
             .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
         let key = (stops_owner, style.color);
-        let cached = self.stop_cache.borrow().get(&key).cloned();
+        let cached = self.doc.cache().stops(key);
         let stops = match cached {
             Some(hit) => hit,
             None => {
@@ -2521,10 +2626,7 @@ impl Builder<'_, '_> {
                         return None;
                     }
                 }
-                let mut cache = self.stop_cache.borrow_mut();
-                if cache.len() < MAX_CACHED_GRADIENTS {
-                    cache.insert(key, built.clone());
-                }
+                self.doc.cache().insert_stops(key, built.clone());
                 built
             }
         }?;

@@ -113,3 +113,39 @@ fn scene_command_stays_small() {
     assert!(size_of::<SceneCommand>() <= 112, "{}", size_of::<SceneCommand>());
     assert!(size_of::<Paint>() <= 16, "{}", size_of::<Paint>());
 }
+
+#[test]
+fn repeated_flattens_share_geometry_and_stops() {
+    use svg_flat::{GradientId, PathId};
+    let doc = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <path id="p" d="M0 0h10v10z" fill="url(#g)"/><use href="#p" x="10"/></svg>"##,
+    )
+    .unwrap();
+    let ids = |scene: &VectorScene| -> Vec<(PathId, Option<GradientId>)> {
+        scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::Fill(f) => Some((
+                    f.path_id(),
+                    match &f.paint {
+                        Paint::LinearGradient(g) => Some(g.stops_id()),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = ids(&doc.flatten(20, 20, Color::BLACK));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0], first[1], "<use> shares the element's geometry and stops");
+    assert!(first[0].1.is_some());
+    // A later frame (and a clone of the document) reuses the cached work.
+    assert_eq!(ids(&doc.flatten(40, 40, Color::BLACK)), first);
+    let copy = doc.clone();
+    assert_eq!(ids(&copy.flatten(20, 20, Color::BLACK)), first);
+    assert_eq!(ids(&doc.flatten(20, 20, Color::BLACK)), first);
+}

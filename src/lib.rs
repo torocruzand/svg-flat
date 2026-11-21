@@ -46,9 +46,9 @@ pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
 pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
-    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, ImageCommand, ImageDecoder, LayerCommand,
-    LinearGradient, Mask, MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand,
-    TextOrientation, TextOutline, TextRequest, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientId, GradientStop, ImageCommand, ImageDecoder,
+    LayerCommand, LinearGradient, Mask, MaskKind, Paint, PathId, PatternPaint, RadialGradient, SceneCommand,
+    SpreadMethod, StrokeCommand, TextOrientation, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -324,6 +324,8 @@ pub struct SvgDocument {
     height: f32,
     view_box: Option<ViewBox>,
     aspect: AspectRatio,
+    /// Work shared by every flatten of this document (clones share it too).
+    cache: Arc<scene::DocCache>,
 }
 
 impl SvgDocument {
@@ -376,6 +378,7 @@ impl SvgDocument {
             height: 100.0,
             view_box: None,
             aspect: AspectRatio::default(),
+            cache: Arc::default(),
         };
         if doc.name(doc.root) != "svg" {
             return Err(SvgError::NotSvg);
@@ -519,6 +522,14 @@ impl SvgDocument {
 
     pub(crate) fn max_expanded(&self) -> usize {
         self.options.max_expanded_nodes
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn cache(&self) -> &scene::DocCache {
+        &self.cache
     }
 
     /// Element name (empty for text nodes).
