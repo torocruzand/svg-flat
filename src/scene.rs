@@ -808,6 +808,11 @@ pub struct TextRequest<'a> {
     pub font_weight: u16,
     /// Italic / oblique.
     pub italic: bool,
+    /// The text is one right-to-left bidi run (an odd embedding level from
+    /// [`GlyphOutliner::bidi_levels`]), still in logical order. Shape it
+    /// right to left; the outline still runs from the origin to the right
+    /// (`+advance`).
+    pub rtl: bool,
 }
 
 /// Glyph outlines for a run of text.
@@ -1094,6 +1099,17 @@ impl Viewport {
     }
 }
 
+/// `unicode-bidi` (not inherited).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnicodeBidi {
+    Normal,
+    Embed,
+    Isolate,
+    Override,
+    IsolateOverride,
+    Plaintext,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Anchor {
     Start,
@@ -1123,6 +1139,9 @@ struct Style {
     font_weight: u16,
     italic: bool,
     anchor: Anchor,
+    /// `direction: rtl`.
+    rtl: bool,
+    unicode_bidi: UnicodeBidi,
     /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
     markers: [Option<Arc<str>>; 3],
     /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
@@ -1157,6 +1176,8 @@ impl Style {
             font_weight: 400,
             italic: false,
             anchor: Anchor::Start,
+            rtl: false,
+            unicode_bidi: UnicodeBidi::Normal,
             markers: [None, None, None],
             paint_order: [0, 1, 2],
             anti_alias: true,
@@ -1627,6 +1648,20 @@ impl Builder<'_, '_> {
             Some("end") => s.anchor = Anchor::End,
             _ => {}
         }
+        match p("direction") {
+            Some("ltr") => s.rtl = false,
+            Some("rtl") => s.rtl = true,
+            _ => {}
+        }
+        s.unicode_bidi = match doc.prop(id, "unicode-bidi").map(str::trim) {
+            Some("embed") => UnicodeBidi::Embed,
+            Some("isolate") => UnicodeBidi::Isolate,
+            Some("bidi-override") => UnicodeBidi::Override,
+            Some("isolate-override") => UnicodeBidi::IsolateOverride,
+            Some("plaintext") => UnicodeBidi::Plaintext,
+            Some("inherit") => parent.unicode_bidi,
+            _ => UnicodeBidi::Normal,
+        };
         let marker_value = |v: &str| -> Option<Arc<str>> { parse_url(v).map(|(target, _)| Arc::from(target)) };
         if let Some(v) = p("marker") {
             let m = marker_value(v);

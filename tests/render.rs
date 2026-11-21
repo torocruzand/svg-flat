@@ -1807,3 +1807,68 @@ fn text_spacing_counts_clusters_and_word_separators() {
     assert_eq!(px(&pm, 21, 30)[3], 0);
     assert_eq!(px(&pm, 66, 30)[3], 0);
 }
+
+/// A fake bidi algorithm: Hebrew letters are strong right-to-left,
+/// everything else strong left-to-right; RLO / LRO force a direction up
+/// to the next PDF. Shapes like `ClusterOutliner`.
+struct BidiOutliner;
+
+impl GlyphOutliner for BidiOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let is_hebrew = req.text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
+        // Runs are split by level, so Hebrew always arrives as an RTL run.
+        assert!(req.rtl || !is_hebrew, "{:?}", req.text);
+        ClusterOutliner.outline(req)
+    }
+
+    fn bidi_levels(&self, text: &str, rtl: bool) -> Vec<u8> {
+        let base = u8::from(rtl);
+        let mut forced: Vec<bool> = Vec::new();
+        text.chars()
+            .map(|c| match c {
+                '\u{202e}' | '\u{202d}' => {
+                    forced.push(c == '\u{202e}');
+                    base
+                }
+                '\u{202c}' => {
+                    forced.pop();
+                    base
+                }
+                _ => {
+                    let want_rtl = forced.last().copied().unwrap_or(('\u{5d0}'..='\u{5ea}').contains(&c));
+                    if want_rtl == (base % 2 == 1) { base } else { base + 1 }
+                }
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn text_bidi_reorders_runs() {
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"60\" font-size=\"10\">\
+           <text x=\"10\" y=\"15\"><tspan fill=\"red\">a</tspan><tspan fill=\"blue\">\u{5d0}</tspan><tspan fill=\"lime\">\u{5d1}</tspan></text>\
+           <text x=\"90\" y=\"35\" direction=\"rtl\"><tspan fill=\"red\">\u{5d0}\u{5d1}</tspan><tspan fill=\"blue\">ab</tspan></text>\
+           <text x=\"30\" y=\"55\" direction=\"rtl\" text-anchor=\"end\">a<tspan fill=\"blue\" unicode-bidi=\"bidi-override\" direction=\"rtl\">b<tspan fill=\"red\">c</tspan></tspan></text>\
+         </svg>"
+    ))
+    .unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&BidiOutliner));
+    let pm = doc.render_rgba_with_options(100, 60, Color::BLACK, &opts).unwrap();
+    // "a" then the Hebrew run reversed: a, bet (lime), alef (blue).
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 16, 10), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 21, 10), [0, 0, 255, 255]);
+    // Right-to-left paragraph anchored at its start (the right end, 90):
+    // the Latin run sits left of the Hebrew run.
+    assert_eq!(px(&pm, 71, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 81, 30), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 86, 30)[3], 255);
+    assert_eq!(px(&pm, 91, 30)[3], 0);
+    // The override reverses "bc"; text-anchor end in rtl is the left end
+    // (30): c (red), b (blue), then "a" (black) at the right.
+    assert_eq!(px(&pm, 31, 50), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 36, 50), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 41, 50), [0, 0, 0, 255]);
+    assert_eq!(px(&pm, 29, 50)[3], 0);
+}

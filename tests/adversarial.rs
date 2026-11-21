@@ -819,3 +819,37 @@ fn huge_text_stays_bounded() {
     let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
     timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
 }
+
+/// Alternates the highest and lowest bidi levels on every character, so
+/// every reordering pass touches the whole text.
+struct DeepBidiOutliner(std::sync::atomic::AtomicUsize);
+
+impl svg_flat::GlyphOutliner for DeepBidiOutliner {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TinyOutliner.outline(req)
+    }
+
+    fn bidi_levels(&self, text: &str, _rtl: bool) -> Vec<u8> {
+        text.chars()
+            .enumerate()
+            .map(|(i, _)| if i % 2 == 0 { 255 } else { 1 })
+            .collect()
+    }
+}
+
+#[test]
+fn deep_bidi_levels_are_bounded() {
+    let s = format!(
+        r#"<svg viewBox="0 0 100 100"><text y="50">{}</text>
+           <text y="60" unicode-bidi="bidi-override">{}</text></svg>"#,
+        "ab".repeat(1 << 19),
+        r#"<tspan unicode-bidi="isolate" direction="rtl">x</tspan>"#.repeat(20_000)
+    );
+    let doc = SvgDocument::parse_with_options(&s, &ParseOptions::default().max_nodes(100_000)).unwrap();
+    let outliner = DeepBidiOutliner(0.into());
+    let opts = RenderOptions::default().glyph_outliner(Some(&outliner));
+    timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+    // Every level change starts a shaping run.
+    assert!(outliner.0.into_inner() >= 1 << 20);
+}

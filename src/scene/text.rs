@@ -22,22 +22,36 @@ impl Builder<'_, '_> {
             ..TextCollect::default()
         };
         let preserve = self.doc.attr(id, "xml:space") == Some("preserve");
+        // The text element is the bidi paragraph: its direction is the
+        // base direction, and only overrides need explicit controls.
+        let root_controls = match style.unicode_bidi {
+            UnicodeBidi::Override | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext => {
+                bidi_controls(style.unicode_bidi, style.rtl)
+            }
+            _ => (&[][..], &[][..]),
+        };
+        layout.controls.extend(root_controls.0.iter().map(|&c| (0, c)));
         self.collect_text(id, style, vp, None, preserve, &mut layout, 0);
         if !preserve {
             while layout.chars.last().is_some_and(|c| c.ch == ' ') {
                 layout.chars.pop();
             }
         }
-        let TextCollect { runs, chars, .. } = layout;
+        layout.controls.extend(root_controls.1.iter().map(|&c| (usize::MAX, c)));
+        let TextCollect {
+            runs, chars, controls, ..
+        } = layout;
         let text: String = chars.iter().map(|c| c.ch).collect();
-        let clusters = text_clusters(outliner, &text, &chars);
-        let shape = |text: &str, st: &Style| -> Option<(Path, f32)> {
+        let levels = paragraph_levels(outliner, &text, chars.len(), &controls, style.rtl);
+        let clusters = text_clusters(outliner, &text, &chars, &levels);
+        let shape = |text: &str, st: &Style, rtl: bool| -> Option<(Path, f32)> {
             let req = TextRequest {
                 text,
                 font_family: &st.font_family,
                 font_size: st.font_size,
                 font_weight: st.font_weight,
                 italic: st.italic,
+                rtl,
             };
             let o = outliner.outline(&req)?;
             Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
@@ -47,6 +61,7 @@ impl Builder<'_, '_> {
             chars: &chars,
             text: &text,
             shape: &shape,
+            rtl: style.rtl,
         };
 
         let mut out = Vec::new();
@@ -114,27 +129,24 @@ impl Builder<'_, '_> {
             .attr(text_path, "startOffset")
             .and_then(Length::parse)
             .map_or(0.0, |l| l.resolve(st.font_size, total));
-        // Shape every cluster first (needed for text-anchor).
-        let glyphs: Vec<_> = clusters
+        // Shape every cluster first (needed for text-anchor), in visual order.
+        let mut visual = clusters.to_vec();
+        reorder_by_levels(&mut visual, |c| c.level);
+        let glyphs: Vec<_> = visual
             .iter()
             .map(|c| {
                 let first = ctx.first(c);
-                let spacing = st.letter_spacing
-                    + if is_word_separator(first.ch) {
-                        st.word_spacing
-                    } else {
-                        0.0
-                    };
-                ((ctx.shape)(ctx.cluster_text(c, c), st), first, spacing)
+                let separator = if is_word_separator(first.ch) {
+                    st.word_spacing
+                } else {
+                    0.0
+                };
+                let glyph = (ctx.shape)(ctx.cluster_text(c, c), st, c.level % 2 == 1);
+                (glyph, first, st.letter_spacing + separator)
             })
             .collect();
         let width: f32 = glyphs.iter().map(|(g, _, s)| g.as_ref().map_or(0.0, |g| g.1) + s).sum();
-        let mut along = start
-            + match st.anchor {
-                Anchor::Start => 0.0,
-                Anchor::Middle => -width / 2.0,
-                Anchor::End => -width,
-            };
+        let mut along = start + anchor_shift(st.anchor, ctx.rtl, width);
         let mut offset_y = 0.0f32;
         let mut last = None;
         for (g, c, spacing) in glyphs {
@@ -257,7 +269,19 @@ impl Builder<'_, '_> {
                 let st = self.cascade(style, c, vp);
                 let p = if doc.name(c) == "textPath" { Some(c) } else { path };
                 let keep = preserve || doc.attr(c, "xml:space") == Some("preserve");
+                // Embeddings and isolates become explicit controls in the
+                // paragraph given to the host's bidi algorithm.
+                let (open, close) = bidi_controls(st.unicode_bidi, st.rtl);
+                let bidi = !open.is_empty() && acc.controls.len() + open.len() + close.len() <= MAX_BIDI_CONTROLS;
+                if bidi {
+                    let at = acc.chars.len();
+                    acc.controls.extend(open.iter().map(|&ch| (at, ch)));
+                }
                 self.collect_text(c, &st, vp, p, keep, acc, depth + 1);
+                if bidi {
+                    let at = acc.chars.len();
+                    acc.controls.extend(close.iter().map(|&ch| (at, ch)));
+                }
             }
         }
         if pushed {
@@ -276,7 +300,8 @@ impl Builder<'_, '_> {
 }
 
 /// Shapes a string with a style into (outline, advance).
-type ShapeFn<'a> = dyn Fn(&str, &Style) -> Option<(Path, f32)> + 'a;
+/// The flag asks for right-to-left shaping.
+type ShapeFn<'a> = dyn Fn(&str, &Style, bool) -> Option<(Path, f32)> + 'a;
 
 /// Maximum characters laid out per `<text>` element.
 const MAX_TEXT_CHARS: usize = 1 << 20;
@@ -326,6 +351,8 @@ struct TextCollect {
     prev_space: bool,
     /// UTF-16 code units collected so far (positioning list index).
     units: usize,
+    /// Bidi controls to insert before the character at each index.
+    controls: Vec<(usize, char)>,
 }
 
 /// Arc-length parameterisation of a flattened path (for `<textPath>`).
@@ -394,6 +421,8 @@ fn is_word_separator(ch: char) -> bool {
 struct Cluster {
     chars: (usize, usize),
     bytes: (usize, usize),
+    /// Bidi embedding level of the first character.
+    level: u8,
 }
 
 /// Splits the laid-out text into grapheme clusters at the outliner's
@@ -401,7 +430,7 @@ struct Cluster {
 /// untrusted: only the first `text.len() + 2` are read, and those out of
 /// range, inside a `char`, duplicated or unsorted are sorted out, so a
 /// hostile host costs O(n log n) at most.
-fn text_clusters(outliner: &dyn GlyphOutliner, text: &str, chars: &[TextChar]) -> Vec<Cluster> {
+fn text_clusters(outliner: &dyn GlyphOutliner, text: &str, chars: &[TextChar], levels: &[u8]) -> Vec<Cluster> {
     let mut bounds: Vec<usize> = outliner
         .grapheme_boundaries(text)
         .into_iter()
@@ -425,6 +454,7 @@ fn text_clusters(outliner: &dyn GlyphOutliner, text: &str, chars: &[TextChar]) -
             _ => out.push(Cluster {
                 chars: (i, i + 1),
                 bytes: (off, end),
+                level: levels.get(i).copied().unwrap_or(0),
             }),
         }
         prev_run = Some(c.run);
@@ -438,6 +468,8 @@ struct LayoutCtx<'a> {
     chars: &'a [TextChar],
     text: &'a str,
     shape: &'a ShapeFn<'a>,
+    /// Base direction of the paragraph (the `<text>` element's).
+    rtl: bool,
 }
 
 impl LayoutCtx<'_> {
@@ -454,17 +486,20 @@ impl LayoutCtx<'_> {
 
     /// Lays out one text chunk (clusters up to the next absolute position)
     /// from `pen`, applies its `text-anchor` and returns the end pen.
+    ///
+    /// Clusters are grouped into shaping runs in logical order (one style,
+    /// one bidi level, no individual positioning or spacing), then the runs
+    /// are reordered visually (UAX #9 rule L2). A run has a single level,
+    /// so it stays contiguous and is handed to the shaper whole, in logical
+    /// order, with its direction.
     fn layout_chunk(&self, clusters: &[Cluster], pen: (f32, f32), out: &mut Vec<(Path, Style)>) -> (f32, f32) {
         let Some(head) = clusters.first() else { return pen };
         let anchor = self.runs[self.first(head).run].style.anchor;
-        let (mut x, mut y) = pen;
-        let mark = out.len();
+        let mut groups: Vec<(usize, usize, u8)> = Vec::new();
         let mut k = 0;
         while let Some(c) = clusters.get(k) {
             let first = self.first(c);
             let st = &self.runs[first.run].style;
-            x += first.dx;
-            y += first.dy;
             let spaced = st.letter_spacing != 0.0 || st.word_spacing != 0.0;
             let mut m = k + 1;
             if first.rotate == 0.0 && !spaced {
@@ -472,14 +507,26 @@ impl LayoutCtx<'_> {
                     .iter()
                     .take_while(|n| {
                         let f = self.first(n);
-                        f.run == first.run && f.is_plain()
+                        f.run == first.run && n.level == c.level && f.is_plain()
                     })
                     .count();
             }
+            groups.push((k, m, c.level));
+            k = m;
+        }
+        reorder_by_levels(&mut groups, |g| g.2);
+        let (mut x, mut y) = pen;
+        let mark = out.len();
+        for (k, m, level) in groups {
             let group = &clusters[k..m];
-            if let Some(last) = group.last()
-                && let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st)
-            {
+            let (Some(c), Some(last)) = (group.first(), group.last()) else {
+                continue;
+            };
+            let first = self.first(c);
+            let st = &self.runs[first.run].style;
+            x += first.dx;
+            y += first.dy;
+            if let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st, level % 2 == 1) {
                 let mut t = Transform::translate(x, y);
                 if first.rotate != 0.0 {
                     t = t * Transform::rotate(first.rotate);
@@ -488,14 +535,8 @@ impl LayoutCtx<'_> {
                 let separators = group.iter().filter(|g| is_word_separator(self.first(g).ch)).count();
                 x += adv + st.letter_spacing * group.len() as f32 + st.word_spacing * separators as f32;
             }
-            k = m;
         }
-        let width = x - pen.0;
-        let shift = match anchor {
-            Anchor::Start => 0.0,
-            Anchor::Middle => -width / 2.0,
-            Anchor::End => -width,
-        };
+        let shift = anchor_shift(anchor, self.rtl, x - pen.0);
         if shift != 0.0 {
             let t = Transform::translate(shift, 0.0);
             for (path, _) in &mut out[mark..] {
@@ -503,5 +544,103 @@ impl LayoutCtx<'_> {
             }
         }
         (x, y)
+    }
+}
+
+/// Shift that applies `text-anchor` to a chunk `width` wide laid out
+/// rightward from its start; in right-to-left text the start is the
+/// right end.
+fn anchor_shift(anchor: Anchor, rtl: bool, width: f32) -> f32 {
+    match (anchor, rtl) {
+        (Anchor::Start, false) | (Anchor::End, true) => 0.0,
+        (Anchor::Middle, _) => -width / 2.0,
+        (Anchor::End, false) | (Anchor::Start, true) => -width,
+    }
+}
+
+/// Highest bidi embedding level (UAX #9 `max_depth` + 1); host levels
+/// above it are clamped.
+const MAX_BIDI_LEVEL: u8 = 125;
+
+/// Bidi controls per `<text>` element; `unicode-bidi` on further elements
+/// is ignored (each element adds at most four).
+const MAX_BIDI_CONTROLS: usize = 1 << 16;
+
+/// The controls that open and close an element's `unicode-bidi` scope.
+fn bidi_controls(bidi: UnicodeBidi, rtl: bool) -> (&'static [char], &'static [char]) {
+    const PDF: char = '\u{202c}';
+    const PDI: char = '\u{2069}';
+    match (bidi, rtl) {
+        (UnicodeBidi::Normal, _) => (&[], &[]),
+        (UnicodeBidi::Embed, false) => (&['\u{202a}'], &[PDF]),
+        (UnicodeBidi::Embed, true) => (&['\u{202b}'], &[PDF]),
+        (UnicodeBidi::Override, false) => (&['\u{202d}'], &[PDF]),
+        (UnicodeBidi::Override, true) => (&['\u{202e}'], &[PDF]),
+        (UnicodeBidi::Isolate, false) => (&['\u{2066}'], &[PDI]),
+        (UnicodeBidi::Isolate, true) => (&['\u{2067}'], &[PDI]),
+        (UnicodeBidi::IsolateOverride, false) => (&['\u{2066}', '\u{202d}'], &[PDF, PDI]),
+        (UnicodeBidi::IsolateOverride, true) => (&['\u{2067}', '\u{202e}'], &[PDF, PDI]),
+        (UnicodeBidi::Plaintext, _) => (&['\u{2068}'], &[PDI]),
+    }
+}
+
+/// Asks the host for the paragraph's embedding levels, one per character
+/// of `text` (`n` characters). `controls` are inserted before the
+/// character at their index (past the end: at the end) and their levels
+/// dropped. An answer of the wrong length is ignored (all left-to-right),
+/// and levels are clamped to [`MAX_BIDI_LEVEL`].
+fn paragraph_levels(
+    outliner: &dyn GlyphOutliner,
+    text: &str,
+    n: usize,
+    controls: &[(usize, char)],
+    rtl: bool,
+) -> Vec<u8> {
+    let mut paragraph = String::with_capacity(text.len() + controls.len() * 3);
+    let mut is_control = Vec::with_capacity(n + controls.len());
+    let mut pending = controls.iter().peekable();
+    for (i, ch) in text.chars().enumerate() {
+        while let Some(&(_, c)) = pending.next_if(|(at, _)| *at <= i) {
+            paragraph.push(c);
+            is_control.push(true);
+        }
+        paragraph.push(ch);
+        is_control.push(false);
+    }
+    for &(_, c) in pending {
+        paragraph.push(c);
+        is_control.push(true);
+    }
+    let levels = outliner.bidi_levels(&paragraph, rtl);
+    if levels.len() != is_control.len() {
+        return vec![0; n];
+    }
+    levels
+        .iter()
+        .zip(&is_control)
+        .filter(|(_, control)| !**control)
+        .map(|(&level, _)| level.min(MAX_BIDI_LEVEL))
+        .collect()
+}
+
+/// Reorders `items` from logical to visual order by their levels (UAX #9
+/// rule L2): from the highest level down to the lowest odd level, reverse
+/// every maximal sequence at that level or higher. At most
+/// [`MAX_BIDI_LEVEL`] linear passes.
+fn reorder_by_levels<T>(items: &mut [T], level: impl Fn(&T) -> u8) {
+    let (Some(max), Some(min)) = (items.iter().map(&level).max(), items.iter().map(&level).min()) else {
+        return;
+    };
+    for k in ((min | 1)..=max).rev() {
+        let mut i = 0;
+        while i < items.len() {
+            let run = items[i..].iter().take_while(|t| level(t) >= k).count();
+            if run > 0 {
+                items[i..i + run].reverse();
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
     }
 }
