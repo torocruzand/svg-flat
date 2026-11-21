@@ -66,7 +66,7 @@ impl Builder<'_, '_> {
             vertical: style.vertical,
         };
 
-        let mut out = Vec::new();
+        let mut out = TextOut::default();
         let (mut pen_x, mut pen_y) = (0.0f32, 0.0f32);
         let mut k = 0;
         while let Some(cluster) = clusters.get(k) {
@@ -98,7 +98,15 @@ impl Builder<'_, '_> {
             (pen_x, pen_y) = ctx.layout_chunk(&clusters[k..m], (pen_x, pen_y), &mut out);
             k = m;
         }
-        out
+        // Underlines and overlines go below the glyphs, line-through above.
+        let TextOut { glyphs, lines, .. } = out;
+        let (through, below): (Vec<_>, Vec<_>) = lines.into_iter().partition(|l| l.line == LINE_THROUGH);
+        below
+            .into_iter()
+            .map(|l| (l.path, l.style))
+            .chain(glyphs)
+            .chain(through.into_iter().map(|l| (l.path, l.style)))
+            .collect()
     }
 
     /// Places a run of clusters along a `<textPath>`. Returns the final pen
@@ -110,7 +118,7 @@ impl Builder<'_, '_> {
         clusters: &[Cluster],
         run: &TextRun,
         vp: Viewport,
-        out: &mut Vec<(Path, Style)>,
+        out: &mut TextOut,
     ) -> Option<(f32, f32)> {
         let doc = self.doc;
         let geometry = match doc.attr(text_path, "path") {
@@ -154,6 +162,7 @@ impl Builder<'_, '_> {
             .collect();
         let width: f32 = glyphs.iter().map(|(g, _, s)| g.as_ref().map_or(0.0, |g| g.1) + s).sum();
         let mut along = start + anchor_shift(st.anchor, ctx.rtl, width);
+        out.index.clear();
         let mut offset_y = 0.0f32;
         let mut last = None;
         for (g, c, spacing) in glyphs {
@@ -168,7 +177,8 @@ impl Builder<'_, '_> {
                 let t = Transform::translate(p.x, p.y)
                     * Transform::rotate(angle + c.rotate)
                     * Transform::translate(-adv / 2.0, offset_y - st.baseline_shift);
-                out.push((path.transform(&t), st.clone()));
+                out.glyphs.push((path.transform(&t), st.clone()));
+                out.decorate(st, t, adv + spacing, false);
                 last = Some(t.apply(Point::new(adv, 0.0)));
             }
             along += adv + spacing;
@@ -501,7 +511,7 @@ impl LayoutCtx<'_> {
     /// are reordered visually (UAX #9 rule L2). A run has a single level,
     /// so it stays contiguous and is handed to the shaper whole, in logical
     /// order, with its direction.
-    fn layout_chunk(&self, clusters: &[Cluster], pen: (f32, f32), out: &mut Vec<(Path, Style)>) -> (f32, f32) {
+    fn layout_chunk(&self, clusters: &[Cluster], pen: (f32, f32), out: &mut TextOut) -> (f32, f32) {
         let Some(head) = clusters.first() else { return pen };
         let anchor = self.runs[self.first(head).run].style.anchor;
         let mut groups: Vec<(usize, usize, u8)> = Vec::new();
@@ -525,7 +535,8 @@ impl LayoutCtx<'_> {
         }
         reorder_by_levels(&mut groups, |g| g.2);
         let (mut x, mut y) = pen;
-        let mark = out.len();
+        let mark = (out.glyphs.len(), out.lines.len());
+        out.index.clear();
         for (k, m, level) in groups {
             let group = &clusters[k..m];
             let (Some(c), Some(last)) = (group.first(), group.last()) else {
@@ -557,9 +568,10 @@ impl LayoutCtx<'_> {
                 if first.rotate != 0.0 {
                     t = t * Transform::rotate(first.rotate);
                 }
-                out.push((path.transform(&t), st.clone()));
+                out.glyphs.push((path.transform(&t), st.clone()));
                 let separators = group.iter().filter(|g| is_word_separator(self.first(g).ch)).count();
                 let step = adv + st.letter_spacing * group.len() as f32 + st.word_spacing * separators as f32;
+                out.decorate(st, t, step, self.vertical && !sideways);
                 if self.vertical {
                     y += step;
                 } else {
@@ -575,8 +587,11 @@ impl LayoutCtx<'_> {
         let shift = anchor_shift(anchor, self.rtl, width);
         if shift != 0.0 {
             let t = Transform::translate(shift * axis.0, shift * axis.1);
-            for (path, _) in &mut out[mark..] {
+            for (path, _) in &mut out.glyphs[mark.0..] {
                 *path = path.transform(&t);
+            }
+            for line in &mut out.lines[mark.1..] {
+                line.path = line.path.transform(&t);
             }
         }
         (x, y)
@@ -591,6 +606,83 @@ fn anchor_shift(anchor: Anchor, rtl: bool, width: f32) -> f32 {
         (Anchor::Start, false) | (Anchor::End, true) => 0.0,
         (Anchor::Middle, _) => -width / 2.0,
         (Anchor::End, false) | (Anchor::Start, true) => -width,
+    }
+}
+
+/// Laid-out text: glyph outlines and decoration lines.
+#[derive(Default)]
+struct TextOut {
+    glyphs: Vec<(Path, Style)>,
+    /// One path per (chunk, declaring element, line kind), so a line is
+    /// one shape across the runs it spans.
+    lines: Vec<DecorationLine>,
+    /// Positions in `lines` for the current chunk.
+    index: HashMap<(NodeId, u8), usize>,
+    /// Decoration rectangles so far, capped by [`MAX_DECORATION_RECTS`].
+    rects: usize,
+}
+
+/// Decoration rectangles per `<text>` element (one per line, run and
+/// declaring element). Nested decorated tspans multiply them, so the rest
+/// are dropped past this bound.
+const MAX_DECORATION_RECTS: usize = 1 << 16;
+
+struct DecorationLine {
+    line: u8,
+    path: Path,
+    style: Style,
+}
+
+/// Decoration line thickness and centre offsets from the alphabetic
+/// baseline (y down) in em. svg-flat has no font metrics, so these are
+/// typical values; vertical runs put underlines left of the line and
+/// overlines right of it, at half an em.
+const DECORATION_THICKNESS: f32 = 1.0 / 16.0;
+const UNDERLINE_OFFSET: f32 = 2.0 / 16.0;
+const OVERLINE_OFFSET: f32 = -14.0 / 16.0;
+const LINE_THROUGH_OFFSET: f32 = -5.0 / 16.0;
+
+impl TextOut {
+    /// Adds the decoration lines of `st` for a run placed with `frame`
+    /// (glyph space to user space) that occupies `length` along its inline
+    /// axis: +x, or +y for upright vertical runs.
+    fn decorate(&mut self, st: &Style, frame: Transform, length: f32, upright: bool) {
+        for d in st.decorations.iter() {
+            let fs = d.style.font_size;
+            let half = fs * DECORATION_THICKNESS / 2.0;
+            // The declaring element's baseline, relative to this run's.
+            let shift = d.style.baseline_shift - st.baseline_shift;
+            for (bit, offset, side) in [
+                (UNDERLINE, UNDERLINE_OFFSET, -0.5),
+                (OVERLINE, OVERLINE_OFFSET, 0.5),
+                (LINE_THROUGH, LINE_THROUGH_OFFSET, 0.0),
+            ] {
+                if d.lines & bit == 0 || self.rects >= MAX_DECORATION_RECTS {
+                    continue;
+                }
+                self.rects += 1;
+                let rect = if upright {
+                    let c = side * fs + shift;
+                    Path::rect(c - half, 0.0, 2.0 * half, length, 0.0, 0.0)
+                } else {
+                    let c = offset * fs - shift;
+                    Path::rect(0.0, c - half, length, 2.0 * half, 0.0, 0.0)
+                };
+                let path = rect.transform(&frame);
+                if let Some(&i) = self.index.get(&(d.node, bit))
+                    && let Some(line) = self.lines.get_mut(i)
+                {
+                    line.path.extend(&path);
+                } else {
+                    self.index.insert((d.node, bit), self.lines.len());
+                    self.lines.push(DecorationLine {
+                        line: bit,
+                        path,
+                        style: d.style.clone(),
+                    });
+                }
+            }
+        }
     }
 }
 

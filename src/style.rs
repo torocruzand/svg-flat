@@ -542,6 +542,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-opacity",
     "stroke-width",
     "text-anchor",
+    "text-decoration",
     "text-orientation",
     "transform",
     "transform-origin",

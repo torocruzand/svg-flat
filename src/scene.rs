@@ -1119,6 +1119,25 @@ impl Viewport {
     }
 }
 
+/// A `text-decoration` declared on a text content element. It applies to
+/// the element's text and its descendants', drawn with the declaring
+/// element's paint and font size.
+#[derive(Clone, Debug)]
+struct Decoration {
+    node: NodeId,
+    /// [`UNDERLINE`] | [`OVERLINE`] | [`LINE_THROUGH`].
+    lines: u8,
+    /// The declaring element's style (with no decorations of its own).
+    style: Style,
+}
+
+const UNDERLINE: u8 = 1;
+const OVERLINE: u8 = 2;
+const LINE_THROUGH: u8 = 4;
+
+/// Decorations kept per text run; deeper declarations are ignored.
+const MAX_DECORATIONS: usize = 32;
+
 /// Glyph orientation in vertical text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlyphOrientation {
@@ -1177,6 +1196,8 @@ struct Style {
     vertical: bool,
     /// `text-orientation` / `glyph-orientation-vertical`.
     orientation: GlyphOrientation,
+    /// `text-decoration`s of the element and its text ancestors.
+    decorations: Arc<[Decoration]>,
     /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
     markers: [Option<Arc<str>>; 3],
     /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
@@ -1216,6 +1237,7 @@ impl Style {
             baseline_shift: 0.0,
             vertical: false,
             orientation: GlyphOrientation::Mixed,
+            decorations: Arc::from(Vec::new()),
             markers: [None, None, None],
             paint_order: [0, 1, 2],
             anti_alias: true,
@@ -1224,6 +1246,19 @@ impl Style {
             smooth_images: true,
         }
     }
+}
+
+/// The lines of a `text-decoration` value; other keywords (style, color)
+/// are ignored.
+fn parse_text_decoration(v: &str) -> u8 {
+    v.split_ascii_whitespace()
+        .map(|t| match t {
+            "underline" => UNDERLINE,
+            "overline" => OVERLINE,
+            "line-through" => LINE_THROUGH,
+            _ => 0,
+        })
+        .fold(0, |a, b| a | b)
 }
 
 fn parse_opacity(v: &str) -> Option<f32> {
@@ -1770,6 +1805,23 @@ impl Builder<'_, '_> {
             Some("crispEdges" | "optimizeSpeed") => s.anti_alias = false,
             Some("auto" | "geometricPrecision") => s.anti_alias = true,
             _ => {}
+        }
+        // Last: a decoration snapshots the element's finished style.
+        if matches!(doc.name(id), "text" | "tspan" | "textPath") {
+            let lines = p("text-decoration").map_or(0, parse_text_decoration);
+            if lines != 0 && s.decorations.len() < MAX_DECORATIONS {
+                let mut declared = s.clone();
+                declared.decorations = Arc::from(Vec::new());
+                let mut all = s.decorations.to_vec();
+                all.push(Decoration {
+                    node: id,
+                    lines,
+                    style: declared,
+                });
+                s.decorations = all.into();
+            }
+        } else if !s.decorations.is_empty() {
+            s.decorations = Arc::from(Vec::new());
         }
         s
     }

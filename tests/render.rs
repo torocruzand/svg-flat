@@ -1964,3 +1964,31 @@ fn text_vertical_writing_modes() {
     assert_eq!(px(&pm, 15, 12)[3], 0);
     assert_eq!(px(&pm, 27, 12)[3], 0);
 }
+
+#[test]
+fn text_decorations_are_geometry() {
+    // font-size 16: lines are 1 thick, centred 2 below (underline), 5
+    // above (line-through) and 14 above (overline) the baseline. Glyph
+    // boxes are 6.4 wide on an 8 advance, rows 14..29 for y = 29.5.
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="60" height="80" font-size="16">
+          <text x="10" y="29.5" fill="red" text-decoration="underline">ab<tspan fill="blue" text-decoration="line-through"><tspan fill="lime">c</tspan></tspan></text>
+          <text x="10" y="69.5" fill="blue" text-decoration="overline">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc.render_rgba_with_options(60, 80, Color::BLACK, &box_opts()).unwrap();
+    // The underline (the text's red) runs under all three glyphs.
+    for x in [10, 17, 30, 33] {
+        assert_eq!(px(&pm, x, 31), [255, 0, 0, 255], "underline at {x}");
+    }
+    assert_eq!(px(&pm, 34, 31)[3], 0);
+    assert_eq!(px(&pm, 12, 30)[3], 0);
+    // The line-through is drawn over the lime glyph in the tspan's blue.
+    assert_eq!(px(&pm, 28, 24), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 28, 20), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 20, 24), [255, 0, 0, 255], "only over its own text");
+    // The overline sits under the glyphs: visible in the gap between them.
+    assert_eq!(px(&pm, 17, 55), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 50)[3], 0);
+}

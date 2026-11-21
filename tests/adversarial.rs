@@ -853,3 +853,18 @@ fn deep_bidi_levels_are_bounded() {
     // Every level change starts a shaping run.
     assert!(outliner.0.into_inner() >= 1 << 20);
 }
+
+#[test]
+fn nested_text_decorations_are_bounded() {
+    // 30 nested decorated tspans over 200k individually spaced clusters
+    // would be 18M rectangles without MAX_DECORATION_RECTS.
+    let open = r#"<tspan text-decoration="underline overline line-through" baseline-shift="1">"#.repeat(30);
+    let s = format!(
+        r#"<svg viewBox="0 0 100 100"><text y="50" letter-spacing="0.001">{open}{}{}</text></svg>"#,
+        "x".repeat(200_000),
+        "</tspan>".repeat(30)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
+    timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+}
