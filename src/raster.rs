@@ -827,7 +827,7 @@ struct Renderer<'a> {
     live_bytes: usize,
     real_layers: usize,
     edges: Vec<Edge>,
-    crossings: Vec<(f32, i32)>,
+    crossings: Vec<u64>,
     luts: LutCache,
     /// Rendered pattern tiles keyed by (content identity, size, opacity).
     tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
@@ -1204,7 +1204,7 @@ impl Renderer<'_> {
         if !self.build_edges(polys, rect) {
             return Ok(());
         }
-        let Some(setup) = ScanSetup::new(&self.edges, rect) else {
+        let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
             return Ok(());
         };
         let edges = core::mem::take(&mut self.edges);
@@ -1588,7 +1588,8 @@ impl Renderer<'_> {
             };
             let edges = core::mem::take(&mut self.edges);
             let mut crossings = core::mem::take(&mut self.crossings);
-            let _ = scan(&edges, &mut crossings, shape.rule, sb, self.cancel, |y, x0, row| {
+            let mut edges = edges;
+            let _ = scan(&mut edges, &mut crossings, shape.rule, sb, self.cancel, |y, x0, row| {
                 let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
                 let Some(cells) = acc.get_mut(base..base + row.len()) else {
                     return;
@@ -1671,8 +1672,8 @@ fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
 /// Scan-converts `edges` within `rect`, calling `emit(y, x0, coverage_row)`
 /// for every row with coverage (`x0` is the absolute x of `row[0]`).
 fn scan(
-    edges: &[Edge],
-    crossings: &mut Vec<(f32, i32)>,
+    edges: &mut [Edge],
+    crossings: &mut Vec<u64>,
     rule: FillRule,
     rect: IRect,
     cancel: Option<&AtomicBool>,
@@ -1684,10 +1685,9 @@ fn scan(
     }
 }
 
-/// Per-fill scan state shared by every band of rows: the edges ordered by
-/// their top, and the rows and columns they can touch.
+/// Per-fill scan state shared by every band of rows: the rows and columns
+/// the edges can touch.
 struct ScanSetup {
-    order: Vec<u32>,
     /// `rect` narrowed to the edges' horizontal extent.
     rect: IRect,
     y_start: usize,
@@ -1695,11 +1695,12 @@ struct ScanSetup {
 }
 
 impl ScanSetup {
-    fn new(edges: &[Edge], rect: IRect) -> Option<ScanSetup> {
-        let mut order: Vec<u32> = (0..edges.len() as u32).collect();
-        order.sort_unstable_by(|&a, &b| edges[a as usize].y0.total_cmp(&edges[b as usize].y0));
+    /// Puts `edges` in order of their top: edges then become active in
+    /// index order, so same-x ties in the crossing order arrive sorted.
+    fn new(edges: &mut [Edge], rect: IRect) -> Option<ScanSetup> {
+        sort_by_top(edges);
         let (mut miny, mut maxy) = (f32::MAX, f32::MIN);
-        for e in edges {
+        for e in edges.iter() {
             miny = miny.min(e.y0);
             maxy = maxy.max(e.y1);
         }
@@ -1708,7 +1709,7 @@ impl ScanSetup {
         // Narrow the scan to the edges' horizontal extent: work per row is
         // then proportional to the shape's width, not the target's.
         let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
-        for e in edges {
+        for e in edges.iter() {
             let x1 = e.x0 + (e.y1 - e.y0) * e.dxdy;
             minx = minx.min(e.x0.min(x1));
             maxx = maxx.max(e.x0.max(x1));
@@ -1719,7 +1720,6 @@ impl ScanSetup {
             return None;
         }
         Some(ScanSetup {
-            order,
             rect: IRect {
                 x0: x_lo,
                 x1: x_hi,
@@ -1732,20 +1732,19 @@ impl ScanSetup {
 
     /// Scans rows `[ys, ye)`. Each row's coverage depends only on the
     /// edges, never on the rows scanned before it (crossings are ordered
-    /// by position, then edge index), so bands of rows can be scanned
+    /// by position, then activation rank), so bands of rows can be scanned
     /// independently and give the same pixels as one pass.
     #[expect(clippy::too_many_arguments, reason = "scan state passed by value for each band")]
     fn rows(
         &self,
         edges: &[Edge],
-        crossings: &mut Vec<(f32, i32)>,
+        crossings: &mut Vec<u64>,
         rule: FillRule,
         ys: usize,
         ye: usize,
         cancel: Option<&AtomicBool>,
         mut emit: impl FnMut(usize, usize, &[f32]),
     ) -> Result<(), SvgError> {
-        let order = &self.order;
         let rect = self.rect;
         let mw = rect.w();
         let mut direct = vec![0f32; mw + 1];
@@ -1757,13 +1756,17 @@ impl ScanSetup {
         // Active edges at the band's first sub-scanline.
         crossings.clear();
         let first_sy = ys as f32 + 0.5 * w_sub;
-        let mut next = order.partition_point(|&e| edges[e as usize].y0 <= first_sy);
+        // Crossings are `crossing_key(x, index)`: edges become active in
+        // index order, so same-x ties arrive sorted.
+        let edge = |c: u64| edges.get(c as u32 as usize);
+        let mut next = edges.partition_point(|e| e.y0 <= first_sy);
         if ys > self.y_start {
             crossings.extend(
-                order[..next]
+                edges[..next]
                     .iter()
-                    .filter(|&&e| edges[e as usize].y1 > first_sy)
-                    .map(|&e| (0.0, e as i32)),
+                    .enumerate()
+                    .filter(|(_, e)| e.y1 > first_sy)
+                    .map(|(rank, _)| rank as u64),
             );
         } else {
             next = 0;
@@ -1781,37 +1784,39 @@ impl ScanSetup {
                 // across sub-scanlines: edge order changes little between
                 // them, so an insertion sort repairs it in ~O(n).
                 let before = crossings.len();
-                while let Some(&e) = order.get(next)
-                    && edges[e as usize].y0 <= sy
+                while let Some(e) = edges.get(next)
+                    && e.y0 <= sy
                 {
-                    crossings.push((0.0, e as i32));
+                    crossings.push(next as u64);
                     next += 1;
                 }
                 let added = crossings.len() - before;
-                crossings.retain(|&(_, e)| edges[e as usize].y1 > sy);
+                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
                 if crossings.is_empty() {
                     continue;
                 }
                 for c in crossings.iter_mut() {
-                    let ed = &edges[c.1 as usize];
-                    c.0 = ed.x0 + (sy - ed.y0) * ed.dxdy;
+                    if let Some(ed) = edge(*c) {
+                        *c = crossing_key(ed.x0 + (sy - ed.y0) * ed.dxdy, *c as u32);
+                    }
                 }
                 // Insertion sort only pays off when the order is mostly kept;
                 // after a fallback (heavily crossing edges) or a burst of new
                 // edges, use the general sort for a while. Both give the
-                // same order: the key (x, edge) is unique.
+                // same order: the key (x, rank) is unique.
                 if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
                     if !sort_crossings(crossings) {
                         insertion_cooldown = 16;
                     }
                 } else {
-                    crossings.sort_unstable_by(crossing_order);
+                    crossings.sort_unstable();
                     insertion_cooldown = insertion_cooldown.saturating_sub(1);
                 }
                 let mut winding = 0i32;
                 let mut span_start = 0f32;
-                for &(x, e) in crossings.iter() {
-                    let dir = edges[e as usize].dir;
+                for &c in crossings.iter() {
+                    let x = crossing_x(c);
+                    let dir = edge(c).map_or(0, |e| e.dir);
                     let was_inside = inside(winding, rule);
                     winding = winding.saturating_add(dir);
                     let is_inside = inside(winding, rule);
@@ -1854,27 +1859,68 @@ impl ScanSetup {
     }
 }
 
-/// Total order of crossings: by x, then by edge index.
-fn crossing_order(a: &(f32, i32), b: &(f32, i32)) -> core::cmp::Ordering {
-    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+/// Sorts edges by their top. An index sort plus an in-place permutation:
+/// moving 20-byte edges during the sort costs more than the indices.
+fn sort_by_top(edges: &mut [Edge]) {
+    let mut order: Vec<u32> = (0..edges.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| edges[a as usize].y0.total_cmp(&edges[b as usize].y0));
+    // Apply the permutation cycle by cycle, marking visited slots.
+    const DONE: u32 = u32::MAX;
+    for start in 0..order.len() {
+        if order[start] == DONE {
+            continue;
+        }
+        let first = edges[start];
+        let mut j = start;
+        loop {
+            let k = order[j] as usize;
+            order[j] = DONE;
+            if k == start || k >= edges.len() {
+                edges[j] = first;
+                break;
+            }
+            edges[j] = edges[k];
+            j = k;
+        }
+    }
 }
 
-/// Sorts crossings by [`crossing_order`]: insertion sort (linear on the nearly sorted lists
+/// A crossing packed into one integer whose order is (x by
+/// [`f32::total_cmp`], then rank): sorting compares single integers.
+#[inline]
+fn crossing_key(x: f32, rank: u32) -> u64 {
+    let b = x.to_bits();
+    let ord = if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 };
+    (u64::from(ord) << 32) | u64::from(rank)
+}
+
+/// The x of a [`crossing_key`].
+#[inline]
+fn crossing_x(c: u64) -> f32 {
+    let ord = (c >> 32) as u32;
+    f32::from_bits(if ord & 0x8000_0000 != 0 {
+        ord & 0x7fff_ffff
+    } else {
+        !ord
+    })
+}
+
+/// Sorts crossing keys: insertion sort (linear on the nearly sorted lists
 /// consecutive sub-scanlines produce), falling back to an O(n log n) sort
 /// once it has done more than a linear amount of work, so adversarial
 /// inputs (many edges starting together) stay bounded.
 /// Returns `false` if it had to fall back.
-fn sort_crossings(c: &mut [(f32, i32)]) -> bool {
+fn sort_crossings(c: &mut [u64]) -> bool {
     let budget = c.len() * 2 + 32;
     let mut moves = 0usize;
     for i in 1..c.len() {
         let mut j = i;
-        while j > 0 && crossing_order(&c[j - 1], &c[j]).is_gt() {
+        while j > 0 && c[j - 1] > c[j] {
             c.swap(j - 1, j);
             j -= 1;
             moves += 1;
             if moves > budget {
-                c.sort_unstable_by(crossing_order);
+                c.sort_unstable();
                 return false;
             }
         }
@@ -2693,8 +2739,8 @@ mod tests {
         };
         let mut out = vec![0f32; w * h];
         if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
-            let edges = r.edges.clone();
-            scan(&edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
+            let mut edges = r.edges.clone();
+            scan(&mut edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
                 out[y * w + x0..y * w + x0 + row.len()].copy_from_slice(row);
             })
             .unwrap();
