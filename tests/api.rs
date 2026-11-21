@@ -89,3 +89,19 @@ fn scenes_can_be_built_by_hand() {
         .limits(RenderLimits::default().max_layer_depth(4));
     assert_eq!(raster.limits.max_layer_depth, 4);
 }
+
+struct NoUnicode;
+
+impl svg_flat::GlyphOutliner for NoUnicode {
+    fn outline(&self, _: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        None
+    }
+}
+
+#[test]
+fn glyph_outliner_unicode_defaults() {
+    use svg_flat::GlyphOutliner as _;
+    // Every char is a cluster; everything is left-to-right.
+    assert_eq!(NoUnicode.grapheme_boundaries("ae\u{301}👍"), vec![0, 1, 2, 4]);
+    assert_eq!(NoUnicode.bidi_levels("ab\u{5d0}", true), vec![0, 0, 0]);
+}

@@ -822,9 +822,50 @@ pub struct TextOutline {
 /// Pluggable text shaping. Implement this with e.g. `cosmic-text`,
 /// `rustybuzz` + `ttf-parser`, or a host engine's font system to render
 /// `<text>` elements without svg-flat bundling any font code.
+///
+/// svg-flat embeds no Unicode tables. The two provided methods ask the host
+/// for the Unicode answers its shaper already has; their defaults treat
+/// every `char` as its own cluster and all text as left-to-right.
+///
+/// * [`grapheme_boundaries`](GlyphOutliner::grapheme_boundaries): with
+///   `unicode-segmentation`, return
+///   `text.grapheme_indices(true).map(|(i, _)| i).collect()`. cosmic-text
+///   and rustybuzz hosts can return the starts of the shaper's clusters
+///   instead.
+/// * [`bidi_levels`](GlyphOutliner::bidi_levels): with `unicode-bidi`, build
+///   `BidiInfo::new(text, Some(Level::rtl() or Level::ltr()))` and return
+///   one `level.number()` per `char` (its `levels` are per byte: take the
+///   level at each `char_indices` offset). cosmic-text re-exports
+///   `unicode-bidi`.
+///
+/// The answers are untrusted: out-of-range, unsorted or duplicate
+/// boundaries are dropped, levels are clamped to 125, and a level list of
+/// the wrong length is ignored.
 pub trait GlyphOutliner {
     /// Returns outlines for `request`, or `None` if the text can't be shaped.
     fn outline(&self, request: &TextRequest<'_>) -> Option<TextOutline>;
+
+    /// Byte offsets in `text` where extended grapheme clusters start (UAX
+    /// #29). `0` and `text.len()` may be included or not. svg-flat never
+    /// shapes or positions a cluster's characters apart.
+    ///
+    /// The default makes every `char` its own cluster.
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        text.char_indices().map(|(i, _)| i).collect()
+    }
+
+    /// Resolved bidi embedding levels (UAX #9), one per `char` of the
+    /// paragraph `text`, whose base direction is right-to-left when `rtl` is
+    /// set. `text` may contain explicit embedding, override and isolate
+    /// controls (U+202A..U+202E, U+2066..U+2069) that svg-flat inserted for
+    /// `unicode-bidi`; give them any level.
+    ///
+    /// The default returns level 0 (left-to-right) for everything, so no
+    /// text is reordered.
+    fn bidi_levels(&self, text: &str, rtl: bool) -> Vec<u8> {
+        let _ = rtl;
+        vec![0; text.chars().count()]
+    }
 }
 
 // Constructors for scene types (they are `#[non_exhaustive]`, so code
