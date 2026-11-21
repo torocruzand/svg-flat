@@ -159,8 +159,9 @@ impl Path {
     /// An axis-aligned rectangle with optional rounded corners.
     pub fn rect(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Path {
         let mut p = Path::new();
-        let rx = rx.clamp(0.0, w / 2.0);
-        let ry = ry.clamp(0.0, h / 2.0);
+        // Not `clamp`: it panics when the bound is negative or NaN.
+        let rx = rx.min(w / 2.0).max(0.0);
+        let ry = ry.min(h / 2.0).max(0.0);
         if rx <= 0.0 || ry <= 0.0 {
             p.move_to(Point::new(x, y));
             p.line_to(Point::new(x + w, y));

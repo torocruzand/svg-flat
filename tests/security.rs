@@ -566,3 +566,12 @@ fn threaded_rendering_is_cancellable() {
     assert_eq!(result, Err(SvgError::Cancelled));
     assert!(took < common::time_bound() / 10, "took {took:?}");
 }
+
+#[test]
+fn path_rect_accepts_any_numbers() {
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0, 1e38] {
+        let _ = svg_flat::Path::rect(v, v, v, v, v, v);
+        let _ = svg_flat::Path::rect(0.0, 0.0, v, 10.0, 2.0, 2.0);
+        let _ = svg_flat::Path::rect(0.0, 0.0, 10.0, v, 2.0, v);
+    }
+}
