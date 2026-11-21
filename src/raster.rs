@@ -1425,9 +1425,11 @@ impl Renderer<'_> {
 
     /// Combined clip × mask coverage of a layer over `rect`.
     fn layer_coverage(&mut self, l: &LayerCommand, rect: IRect) -> Result<Vec<u8>, SvgError> {
-        let mut cov = match &l.clip {
-            Some(c) => self.clip_mask(c, rect, 0),
-            None => vec![255; rect.area()],
+        let mut cov = match (&l.clip, &l.mask) {
+            (Some(c), _) => self.clip_mask(c, rect, 0),
+            // A mask alone is the coverage (255 × v rounds back to v).
+            (None, Some(m)) => return self.mask_values(m, rect, 0),
+            (None, None) => vec![255; rect.area()],
         };
         if let Some(m) = &l.mask {
             let mv = self.mask_values(m, rect, 0)?;

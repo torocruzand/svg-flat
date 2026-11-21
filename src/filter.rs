@@ -13,6 +13,7 @@ use crate::geometry::{Point, Rect};
 use crate::scene::BlendMode;
 use crate::style::Color;
 use crate::transform::Transform;
+use std::borrow::Cow;
 
 /// Maximum primitives per filter chain (longer chains disable the element).
 pub const MAX_PRIMITIVES: usize = 64;
@@ -421,28 +422,27 @@ impl Buf {
         }
     }
 
-    fn to_space(&self, linear: bool) -> Buf {
+    /// The buffer in the given color space: borrowed when it already is.
+    fn space(&self, linear: bool) -> Cow<'_, Buf> {
         if self.linear == linear {
-            return self.clone();
+            return Cow::Borrowed(self);
         }
-        let conv = if linear { srgb_to_linear } else { linear_to_srgb };
-        let px = self
-            .px
-            .iter()
-            .map(|p| {
-                if p[3] <= 0.0 {
-                    return [0.0; 4];
-                }
-                let a = p[3];
-                [conv(p[0] / a) * a, conv(p[1] / a) * a, conv(p[2] / a) * a, a]
-            })
-            .collect();
-        Buf {
+        let px = self.px.iter().map(|&p| convert_pixel(p, linear)).collect();
+        Cow::Owned(Buf {
             w: self.w,
             h: self.h,
             px,
             linear,
+        })
+    }
+
+    /// Converts the buffer to the given color space in place.
+    fn into_space(mut self, linear: bool) -> Buf {
+        if self.linear != linear {
+            self.px.iter_mut().for_each(|p| *p = convert_pixel(*p, linear));
+            self.linear = linear;
         }
+        self
     }
 
     fn mask_to(&mut self, r: &PxRect) {
@@ -454,6 +454,16 @@ impl Buf {
             }
         }
     }
+}
+
+/// Converts a premultiplied pixel between sRGB and linear light.
+fn convert_pixel(p: [f32; 4], to_linear: bool) -> [f32; 4] {
+    if p[3] <= 0.0 {
+        return [0.0; 4];
+    }
+    let conv = if to_linear { srgb_to_linear } else { linear_to_srgb };
+    let a = p[3];
+    [conv(p[0] / a) * a, conv(p[1] / a) * a, conv(p[2] / a) * a, a]
 }
 
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
@@ -535,15 +545,24 @@ pub(crate) fn apply(
         }
     }
     let buf_bytes = w * h * 16;
-    let source_alpha = {
-        let mut b = Buf::new(w, h, false);
-        for (o, s) in b.px.iter_mut().zip(&source.px) {
-            o[3] = s[3];
-        }
-        b
-    };
+    // SourceAlpha is built only when read. The budget still reserves it,
+    // so the limits decide exactly as before.
+    let source_alpha = filter
+        .primitives
+        .iter()
+        .any(|p| p.kind.inputs().contains(&FilterInput::SourceAlpha))
+        .then(|| {
+            let mut b = Buf::new(w, h, false);
+            for (o, s) in b.px.iter_mut().zip(&source.px) {
+                o[3] = s[3];
+            }
+            b
+        });
     let mut live = 2 * buf_bytes;
     let mut results: Vec<Option<Buf>> = vec![None; n];
+    // Results that count against the budget (a result moved into its last
+    // reader still counts until the usual free point).
+    let mut alive = vec![false; n];
     let inv = t.invert()?;
     for (i, prim) in filter.primitives.iter().enumerate() {
         let sub = to_px(&prim.subregion);
@@ -554,15 +573,12 @@ pub(crate) fn apply(
             y1: sub.y1.min(region.y1),
         };
         let lin = prim.linear_rgb;
-        let get = |inp: FilterInput, results: &[Option<Buf>]| -> Buf {
-            match inp {
-                FilterInput::SourceGraphic => source.to_space(lin),
-                FilterInput::SourceAlpha => source_alpha.clone(),
-                FilterInput::Result(j) => match results.get(j).and_then(Option::as_ref) {
-                    Some(b) => b.to_space(lin),
-                    None => Buf::new(w, h, lin),
-                },
-            }
+        let io = Inputs {
+            source,
+            alpha: source_alpha.as_ref(),
+            lin,
+            w,
+            h,
         };
         live = live.saturating_add(buf_bytes * 2);
         if live > max_bytes {
@@ -574,11 +590,11 @@ pub(crate) fn apply(
                 std_dev_x,
                 std_dev_y,
             } => {
-                let mut b = get(*input, &results);
+                let mut b = io.owned(*input, i, &last_use, &mut results);
                 blur(&mut b, std_dev_x * sx, std_dev_y * sy);
                 b
             }
-            FilterKind::Offset { input, dx, dy } => offset(&get(*input, &results), dx * sx, dy * sy),
+            FilterKind::Offset { input, dx, dy } => offset(&io.get(*input, &results), dx * sx, dy * sy),
             FilterKind::Flood { color } => {
                 let mut b = Buf::new(w, h, lin);
                 let c = premul_color(*color, lin);
@@ -586,21 +602,21 @@ pub(crate) fn apply(
                 b
             }
             FilterKind::ColorMatrix { input, matrix } => {
-                let mut b = get(*input, &results);
+                let mut b = io.owned(*input, i, &last_use, &mut results);
                 for p in &mut b.px {
                     *p = color_matrix(*p, matrix);
                 }
                 b
             }
             FilterKind::ComponentTransfer { input, funcs } => {
-                let mut b = get(*input, &results);
+                let mut b = io.owned(*input, i, &last_use, &mut results);
                 for p in &mut b.px {
                     *p = transfer(*p, funcs);
                 }
                 b
             }
             FilterKind::Composite { input, input2, op } => {
-                let (a, b) = (get(*input, &results), get(*input2, &results));
+                let (a, b) = (io.get(*input, &results), io.get(*input2, &results));
                 let mut o = Buf::new(w, h, lin);
                 for ((o, a), b) in o.px.iter_mut().zip(&a.px).zip(&b.px) {
                     *o = composite(*a, *b, *op);
@@ -610,7 +626,7 @@ pub(crate) fn apply(
             FilterKind::Merge { inputs } => {
                 let mut o = Buf::new(w, h, lin);
                 for inp in inputs {
-                    let b = get(*inp, &results);
+                    let b = io.get(*inp, &results);
                     for (o, s) in o.px.iter_mut().zip(&b.px) {
                         *o = composite(*s, *o, CompositeOp::Over);
                     }
@@ -618,7 +634,7 @@ pub(crate) fn apply(
                 o
             }
             FilterKind::Blend { input, input2, mode } => {
-                let (a, b) = (get(*input, &results), get(*input2, &results));
+                let (a, b) = (io.get(*input, &results), io.get(*input2, &results));
                 let mut o = Buf::new(w, h, lin);
                 for ((o, s), d) in o.px.iter_mut().zip(&a.px).zip(&b.px) {
                     let c = crate::raster::blend_premul(*mode, [s[0], s[1], s[2]], s[3], [d[0], d[1], d[2]], d[3]);
@@ -627,7 +643,7 @@ pub(crate) fn apply(
                 o
             }
             FilterKind::Morphology { input, dilate, rx, ry } => {
-                let mut b = get(*input, &results);
+                let mut b = io.owned(*input, i, &last_use, &mut results);
                 let (rx, ry) = ((rx * sx).round(), (ry * sy).round());
                 // Negative or zero radii disable the primitive: the result
                 // is its input (Filter Effects 1).
@@ -640,7 +656,7 @@ pub(crate) fn apply(
                     b
                 }
             }
-            FilterKind::Tile { input, tile } => tile_buf(&get(*input, &results), &to_px(tile)),
+            FilterKind::Tile { input, tile } => tile_buf(&io.get(*input, &results), &to_px(tile)),
             FilterKind::DropShadow {
                 input,
                 dx,
@@ -649,7 +665,7 @@ pub(crate) fn apply(
                 std_dev_y,
                 color,
             } => {
-                let src = get(*input, &results);
+                let src = io.get(*input, &results);
                 let c = premul_color(*color, lin);
                 let mut shadow = Buf::new(w, h, lin);
                 for (o, s) in shadow.px.iter_mut().zip(&src.px) {
@@ -697,7 +713,7 @@ pub(crate) fn apply(
                 edge,
                 preserve_alpha,
             } => {
-                let src = get(*input, &results);
+                let src = io.get(*input, &results);
                 if *order_x == 0
                     || *order_y == 0
                     || *order_x > MAX_KERNEL
@@ -728,7 +744,8 @@ pub(crate) fn apply(
                 x_channel,
                 y_channel,
             } => {
-                let (src, map) = (get(*input, &results), get(*input2, &results).to_space(false));
+                let (src, map) = (io.get(*input, &results), io.get(*input2, &results));
+                let map = map.space(false);
                 displace(&src, &map, scale * sx, scale * sy, *x_channel, *y_channel)
             }
             FilterKind::DiffuseLighting {
@@ -745,7 +762,7 @@ pub(crate) fn apply(
                 };
                 let c = premul_color(Color::rgb(color.r, color.g, color.b), lin);
                 lighting(
-                    &get(*input, &results),
+                    &io.get(*input, &results),
                     &sub,
                     *surface_scale,
                     &space.light(light),
@@ -769,7 +786,7 @@ pub(crate) fn apply(
                 };
                 let c = premul_color(Color::rgb(color.r, color.g, color.b), lin);
                 lighting(
-                    &get(*input, &results),
+                    &io.get(*input, &results),
                     &sub,
                     *surface_scale,
                     &space.light(light),
@@ -782,7 +799,7 @@ pub(crate) fn apply(
                 )
             }
             FilterKind::Image { .. } => match images.get(i).and_then(Option::as_ref) {
-                Some(b) if b.w == w && b.h == h => b.to_space(lin),
+                Some(b) if b.w == w && b.h == h => b.space(lin).into_owned(),
                 _ => Buf::new(w, h, lin),
             },
             FilterKind::Unsupported => Buf::new(w, h, lin),
@@ -791,17 +808,61 @@ pub(crate) fn apply(
         out.mask_to(&sub);
         live = live.saturating_sub(buf_bytes);
         results[i] = Some(out);
+        alive[i] = true;
         // Free results no later primitive reads.
         for j in 0..i {
-            if last_use[j] <= i && results[j].is_some() {
+            if last_use[j] <= i && alive[j] {
                 results[j] = None;
+                alive[j] = false;
                 live = live.saturating_sub(buf_bytes);
             }
         }
     }
-    let mut out = results.pop().flatten()?.to_space(false);
+    let mut out = results.pop().flatten()?.into_space(false);
     out.mask_to(&region);
     Some(out)
+}
+
+/// Where a primitive's inputs come from.
+struct Inputs<'b> {
+    source: &'b Buf,
+    alpha: Option<&'b Buf>,
+    /// Color space the primitive works in.
+    lin: bool,
+    w: usize,
+    h: usize,
+}
+
+impl<'b> Inputs<'b> {
+    /// An input, borrowed unless its color space must be converted.
+    fn get<'r>(&self, inp: FilterInput, results: &'r [Option<Buf>]) -> Cow<'r, Buf>
+    where
+        'b: 'r,
+    {
+        let b = match inp {
+            FilterInput::SourceGraphic => Some(self.source),
+            FilterInput::SourceAlpha => self.alpha,
+            FilterInput::Result(j) => results.get(j).and_then(Option::as_ref),
+        };
+        match b {
+            // SourceAlpha has no color, so it is the same in either space.
+            Some(b) if inp == FilterInput::SourceAlpha => Cow::Borrowed(b),
+            Some(b) => b.space(self.lin),
+            None => Cow::Owned(Buf::new(self.w, self.h, self.lin)),
+        }
+    }
+
+    /// An input modified in place by primitive `i`: a result read for the
+    /// last time is moved instead of copied.
+    fn owned(&self, inp: FilterInput, i: usize, last_use: &[usize], results: &mut [Option<Buf>]) -> Buf {
+        if let FilterInput::Result(j) = inp
+            && last_use.get(j) == Some(&i)
+            && let Some(b) = results.get_mut(j).and_then(Option::take)
+        {
+            return b.into_space(self.lin);
+        }
+        self.get(inp, results).into_owned()
+    }
 }
 
 /// Maps light positions from user space to buffer pixels.
