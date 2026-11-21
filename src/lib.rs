@@ -254,6 +254,7 @@ setters!(RenderOptions<'a> {
     cancel: Option<&'a AtomicBool>,
     image_decoder: Option<&'a dyn ImageDecoder>,
     languages: &'a [&'a str],
+    threads: usize,
 });
 
 /// Options for [`SvgDocument::flatten_with_options`] and
@@ -277,6 +278,9 @@ pub struct RenderOptions<'a> {
     /// User languages for `systemLanguage` (BCP 47 tags, preferred first).
     /// Defaults to `["en"]`.
     pub languages: &'a [&'a str],
+    /// Rasterizer threads (see [`RasterOptions::threads`]). `0` or `1`, the
+    /// default, renders on the calling thread only.
+    pub threads: usize,
 }
 
 impl Default for RenderOptions<'_> {
@@ -288,6 +292,7 @@ impl Default for RenderOptions<'_> {
             cancel: None,
             image_decoder: None,
             languages: &["en"],
+            threads: 1,
         }
     }
 }
@@ -301,6 +306,7 @@ impl fmt::Debug for RenderOptions<'_> {
             .field("cancel", &self.cancel)
             .field("languages", &self.languages)
             .field("image_decoder", &self.image_decoder.is_some())
+            .field("threads", &self.threads)
             .finish()
     }
 }
@@ -496,6 +502,7 @@ impl SvgDocument {
             tolerance: options.tolerance,
             limits: options.limits,
             cancel: options.cancel,
+            threads: options.threads,
         };
         render_scene_with_options(&scene, &raster)
     }

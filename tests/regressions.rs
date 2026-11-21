@@ -6,7 +6,7 @@
 
 mod common;
 
-use svg_flat::{Color, SvgDocument};
+use svg_flat::{Color, RenderOptions, SvgDocument};
 
 #[test]
 fn regression_corpus_never_panics() {
@@ -24,7 +24,11 @@ fn regression_corpus_never_panics() {
                 if let Ok(doc) = SvgDocument::from_bytes(&data) {
                     for size in [1, 64, 256] {
                         let _ = doc.flatten(size, size, Color::BLACK);
-                        let _ = doc.render_rgba(size, size, Color::BLACK);
+                        let one = doc.render_rgba(size, size, Color::BLACK);
+                        // Threads never change the output.
+                        let opts = RenderOptions::default().threads(4);
+                        let four = doc.render_rgba_with_options(size, size, Color::BLACK, &opts);
+                        assert!(four.is_ok_and(|p| p == one), "threads changed the output");
                     }
                 }
             });

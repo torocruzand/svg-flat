@@ -23,8 +23,8 @@ use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
 use crate::transform::Transform;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Number of sub-scanlines per pixel row.
 const SUBSAMPLES: usize = 8;
@@ -191,13 +191,24 @@ pub struct RasterOptions<'a> {
     /// Cooperative cancellation: when the flag becomes `true`, rendering
     /// stops at the next check and returns [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
+    /// Worker threads (`std::thread::scope`, bands of rows). `0` or `1`,
+    /// the default, renders on the calling thread only; larger values are
+    /// clamped to [`MAX_THREADS`]. The output is identical for every
+    /// thread count. Scratch memory of the extra threads counts against
+    /// [`RenderLimits::max_layer_bytes`]; draws too small or too close to
+    /// the limit to gain from threads stay on the calling thread.
+    pub threads: usize,
 }
 
 setters!(RasterOptions<'a> {
     tolerance: f32,
     limits: RenderLimits,
     cancel: Option<&'a AtomicBool>,
+    threads: usize,
 });
+
+/// Maximum number of rasterizer threads ([`RasterOptions::threads`]).
+pub const MAX_THREADS: usize = 64;
 
 /// Renders a scene into a pixmap with default limits. `tolerance` is the
 /// curve flattening tolerance in device pixels.
@@ -260,18 +271,34 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         tiles: HashMap::new(),
         floor: 0,
         nesting: 0,
+        threads: if THREADS_SUPPORTED {
+            opts.threads.clamp(1, MAX_THREADS)
+        } else {
+            1
+        },
     };
     let base = r.render_isolated(commands, view, world)?;
     let Some(base) = base else {
         return Ok(pm);
     };
-    for (dst, src) in pm
+    // Convert to straight 8-bit RGBA, in bands of rows when threaded.
+    let stride = w * 4;
+    let rows_per = h.div_ceil(r.bands(h, w, 0)).max(1);
+    let jobs: Vec<_> = pm
         .data
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(base.data.as_chunks::<4>().0)
-    {
+        .chunks_mut(rows_per * stride)
+        .zip(base.data.chunks(rows_per * stride))
+        .collect();
+    run_jobs(jobs, |(dst, src)| {
+        to_rgba8(dst, src);
+        Ok(())
+    })?;
+    Ok(pm)
+}
+
+/// Converts premultiplied 16-bit pixels to straight 8-bit RGBA.
+fn to_rgba8(dst: &mut [u8], src: &[u16]) {
+    for (dst, src) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = src[3] as u32;
         if a == 65535 {
             // Opaque: a constant divisor the compiler turns into a multiply.
@@ -287,7 +314,103 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         let un = |c: u16| (c as f32 * k + 0.5).min(255.0) as u8;
         *dst = [un(src[0]), un(src[1]), un(src[2]), a8];
     }
-    Ok(pm)
+}
+
+/// Rows per band below which work is not split across threads.
+const MIN_BAND_ROWS: usize = 16;
+
+/// Pixels below which work stays on one thread (starting threads costs
+/// more than it saves).
+const MIN_PARALLEL_PIXELS: usize = 1 << 16;
+
+/// Runs `f` on every job, using one scoped thread per job beyond the
+/// first. The calling thread runs the first job and then any job whose
+/// thread has not started (or could not be created), so the work always
+/// completes. Returns the first error in job order.
+fn run_jobs<T: Send>(jobs: Vec<T>, f: impl Fn(T) -> Result<(), SvgError> + Sync) -> Result<(), SvgError> {
+    run_jobs_with(jobs, f, THREADS_SUPPORTED)
+}
+
+/// Whether the target can start threads. On `wasm32-unknown-unknown`
+/// (no atomics) `std::thread` always fails, so threads are not even tried.
+const THREADS_SUPPORTED: bool = !cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
+/// [`run_jobs`], spawning threads only when `spawn` is set (tests use
+/// `false` to take the path where every spawn fails).
+fn run_jobs_with<T: Send>(
+    jobs: Vec<T>,
+    f: impl Fn(T) -> Result<(), SvgError> + Sync,
+    spawn: bool,
+) -> Result<(), SvgError> {
+    if jobs.len() <= 1 {
+        return jobs.into_iter().try_for_each(f);
+    }
+    let slots: Vec<Mutex<Option<T>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+    let results: Vec<Mutex<Result<(), SvgError>>> = slots.iter().map(|_| Mutex::new(Ok(()))).collect();
+    let run = |i: usize| {
+        let job = slots.get(i).and_then(|s| s.lock().ok()?.take());
+        if let Some(job) = job {
+            let out = f(job);
+            if let Some(mut r) = results.get(i).and_then(|r| r.lock().ok()) {
+                *r = out;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        // `Builder::spawn_scoped` reports failure instead of panicking
+        // (as `Scope::spawn` would); a thread that cannot be created leaves
+        // its job to this one.
+        for i in (1..slots.len()).filter(|_| spawn) {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(i));
+        }
+        for i in 0..slots.len() {
+            run(i);
+        }
+    });
+    results.into_iter().try_for_each(|r| r.into_inner().unwrap_or(Ok(())))
+}
+
+/// Rows `[y0, y1)` of a layer's pixels: a band one thread writes.
+struct Band<'d> {
+    /// The whole layer's rectangle.
+    rect: IRect,
+    y0: usize,
+    y1: usize,
+    data: &'d mut [u16],
+}
+
+/// Splits rows `[ys, ye)` of `data` (pixels over `rect`) into `bands`
+/// bands and runs `f` on each, in parallel when `bands > 1`.
+fn par_bands(
+    data: &mut [u16],
+    rect: IRect,
+    ys: usize,
+    ye: usize,
+    bands: usize,
+    f: impl Fn(Band<'_>) -> Result<(), SvgError> + Sync,
+) -> Result<(), SvgError> {
+    let stride = rect.w() * 4;
+    if ys >= ye || ys < rect.y0 || stride == 0 {
+        return Ok(());
+    }
+    let Some(rows) = data.get_mut((ys - rect.y0) * stride..(ye - rect.y0) * stride) else {
+        return Ok(());
+    };
+    let per = (ye - ys).div_ceil(bands.max(1)).max(1);
+    let jobs: Vec<Band<'_>> = rows
+        .chunks_mut(per * stride)
+        .enumerate()
+        .map(|(i, data)| {
+            let y0 = ys + i * per;
+            Band {
+                rect,
+                y0,
+                y1: y0 + data.len() / stride,
+                data,
+            }
+        })
+        .collect();
+    run_jobs(jobs, f)
 }
 
 /// An integer pixel rectangle `[x0, x1) × [y0, y1)`.
@@ -331,6 +454,10 @@ impl IRect {
             y1: c(r.y1.ceil(), view.y0, view.y1),
         };
         (out.x0 < out.x1 && out.y0 < out.y1).then_some(out)
+    }
+
+    fn contains(&self, o: IRect) -> bool {
+        self.x0 <= o.x0 && self.y0 <= o.y0 && o.x1 <= self.x1 && o.y1 <= self.y1
     }
 
     fn to_rect(self) -> Rect {
@@ -720,7 +847,7 @@ struct Renderer<'a> {
     live_bytes: usize,
     real_layers: usize,
     edges: Vec<Edge>,
-    crossings: Vec<(f32, i32)>,
+    crossings: Vec<u64>,
     luts: LutCache,
     /// Rendered pattern tiles keyed by (content identity, size, opacity).
     tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
@@ -729,6 +856,8 @@ struct Renderer<'a> {
     floor: usize,
     /// Current nesting of isolated sub-renders (masks, pattern tiles).
     nesting: usize,
+    /// Rasterizer threads (1 = calling thread only).
+    threads: usize,
 }
 
 /// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
@@ -1095,18 +1224,70 @@ impl Renderer<'_> {
         if !self.build_edges(polys, rect) {
             return Ok(());
         }
+        let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
+            return Ok(());
+        };
         let edges = core::mem::take(&mut self.edges);
+        let bands = self.bands(setup.y_end - setup.y_start, setup.rect.w(), edges.len());
         let mut crossings = core::mem::take(&mut self.crossings);
         let cancel = self.cancel;
         let result = match target_and_modifiers(&mut self.stack) {
-            Some((layer, mods)) => scan(&edges, &mut crossings, rule, rect, cancel, |y, x0, row| {
-                blend_row(layer, &mods, shader, y, x0, row, anti_alias);
-            }),
+            Some((layer, mods)) if bands <= 1 => {
+                let mut band = Band {
+                    rect: layer.rect,
+                    y0: layer.rect.y0,
+                    y1: layer.rect.y1,
+                    data: &mut layer.data,
+                };
+                setup.rows(
+                    &edges,
+                    &mut crossings,
+                    rule,
+                    setup.y_start,
+                    setup.y_end,
+                    cancel,
+                    |y, x0, row| {
+                        blend_row(&mut band, &mods, shader, y, x0, row, anti_alias);
+                    },
+                )
+            }
+            Some((layer, mods)) => {
+                let (edges, setup, mods) = (&edges, &setup, &mods);
+                par_bands(
+                    &mut layer.data,
+                    layer.rect,
+                    setup.y_start,
+                    setup.y_end,
+                    bands,
+                    |mut band| {
+                        let (y0, y1) = (band.y0, band.y1);
+                        setup.rows(edges, &mut Vec::new(), rule, y0, y1, cancel, |y, x0, row| {
+                            blend_row(&mut band, mods, shader, y, x0, row, anti_alias);
+                        })
+                    },
+                )
+            }
             None => Ok(()),
         };
         self.edges = edges;
         self.crossings = crossings;
         result
+    }
+
+    /// Number of bands to split work over `rows` × `width` pixels into:
+    /// 1 unless threads are enabled and the work is large enough. Each
+    /// extra thread's scratch (a crossing per edge and a few row buffers)
+    /// must fit the remaining layer budget, so limits hold in total.
+    fn bands(&self, rows: usize, width: usize, edges: usize) -> usize {
+        if self.threads <= 1 || rows.saturating_mul(width) < MIN_PARALLEL_PIXELS {
+            return 1;
+        }
+        let scratch = edges.saturating_mul(8).saturating_add(width.saturating_mul(16)).max(1);
+        let free = self.limits.max_layer_bytes.saturating_sub(self.live_bytes);
+        self.threads
+            .min(rows / MIN_BAND_ROWS)
+            .min((free / scratch).saturating_add(1))
+            .max(1)
     }
 
     /// Builds the edge list for polygons clipped to `rect`. Returns `false`
@@ -1264,9 +1445,11 @@ impl Renderer<'_> {
 
     /// Combined clip × mask coverage of a layer over `rect`.
     fn layer_coverage(&mut self, l: &LayerCommand, rect: IRect) -> Result<Vec<u8>, SvgError> {
-        let mut cov = match &l.clip {
-            Some(c) => self.clip_mask(c, rect, 0),
-            None => vec![255; rect.area()],
+        let mut cov = match (&l.clip, &l.mask) {
+            (Some(c), _) => self.clip_mask(c, rect, 0),
+            // A mask alone is the coverage (255 × v rounds back to v).
+            (None, Some(m)) => return self.mask_values(m, rect, 0),
+            (None, None) => vec![255; rect.area()],
         };
         if let Some(m) = &l.mask {
             let mv = self.mask_values(m, rect, 0)?;
@@ -1342,8 +1525,10 @@ impl Renderer<'_> {
                 if let Some(filter) = layer.filter.take() {
                     self.apply_filter(&mut layer, &filter);
                 }
+                let r = layer.rect;
+                let bands = self.bands(r.h(), r.w(), 0);
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
-                    composite(dst, &mods, &layer);
+                    composite(dst, &mods, &layer, bands);
                 }
             }
             Some(Entry::Virtual(v)) => {
@@ -1355,49 +1540,94 @@ impl Renderer<'_> {
 
     /// Builds a clip mask over `rect`: the union of all clip shapes,
     /// intersected with a nested clip if any.
+    ///
+    /// Work tracks each shape's own area, not the clip's: a shape is
+    /// scanned only over its device bounds, and skipped outright when every
+    /// row it touches is already fully covered (a run per row records the
+    /// covered pixels). Without this a clip of many large shapes costs
+    /// shapes × clip area.
     fn clip_mask(&mut self, clip: &ClipPath, rect: IRect, depth: usize) -> Vec<u8> {
         let mut acc = vec![0f32; rect.area()];
-        let mut own_cache: Option<(Arc<ClipPath>, Vec<u8>)> = None;
+        // Per row, absolute `[x0, x1)` of a run whose coverage is exactly 1.
+        let mut full = vec![(0usize, 0usize); rect.h()];
+        let mut own_cache: Option<(Arc<ClipPath>, IRect, Vec<u8>)> = None;
         let cull = rect.to_rect().outset(1.0);
         for shape in &clip.shapes {
             if self.cancelled() {
                 break;
             }
+            if shape.clip.is_some() && depth >= MAX_CLIP_NESTING {
+                continue;
+            }
+            // Device bounds (control polygon, grown by a pixel for
+            // anti-aliasing), narrowed by the shape's own clip.
+            let mut bounds = device_bounds(&shape.path, &shape.transform);
+            if let Some(c) = &shape.clip {
+                bounds = bounds.and_then(|b| b.intersection(&clip_bounds(c, depth + 1)?));
+            }
+            let Some(bounds) = bounds else { continue };
+            // The skip test uses the exact pixel bounds (only pixels the
+            // geometry touches get coverage); the scan keeps a margin for
+            // rounding in flattening.
+            let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
+                continue;
+            };
+            let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
+                full[tight.y0 - rect.y0..tight.y1 - rect.y0]
+                    .iter()
+                    .all(|&(a, b)| a <= tight.x0 && tight.x1 <= b)
+            });
+            if covered {
+                continue;
+            }
             let polys = shape
                 .path
                 .transform(&shape.transform)
                 .flatten_culled(self.tol, Some(cull));
-            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), rect) {
+            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
                 continue;
             }
-            let edges = core::mem::take(&mut self.edges);
-            let mut crossings = core::mem::take(&mut self.crossings);
+            drop(polys);
             // A shape with its own clip contributes only inside it. Children
-            // usually share one clip, so the last mask is reused.
-            let own: Option<&[u8]> = match &shape.clip {
+            // usually share one clip, so the last mask is reused when it
+            // covers this shape.
+            let own: Option<(IRect, &[u8])> = match &shape.clip {
                 None => None,
-                Some(_) if depth >= MAX_CLIP_NESTING => {
-                    self.edges = edges;
-                    self.crossings = crossings;
-                    continue;
-                }
                 Some(c) => {
-                    if !own_cache.as_ref().is_some_and(|(k, _)| Arc::ptr_eq(k, c)) {
-                        let m = self.clip_mask(c, rect, depth + 1);
-                        own_cache = Some((Arc::clone(c), m));
+                    let reuse = own_cache
+                        .as_ref()
+                        .is_some_and(|(k, r, _)| Arc::ptr_eq(k, c) && r.contains(sb));
+                    if !reuse {
+                        let edges = core::mem::take(&mut self.edges);
+                        let m = self.clip_mask(c, sb, depth + 1);
+                        self.edges = edges;
+                        own_cache = Some((Arc::clone(c), sb, m));
                     }
-                    own_cache.as_ref().map(|(_, m)| m.as_slice())
+                    own_cache.as_ref().map(|(_, r, m)| (*r, m.as_slice()))
                 }
             };
-            let _ = scan(&edges, &mut crossings, shape.rule, rect, self.cancel, |y, x0, row| {
+            let edges = core::mem::take(&mut self.edges);
+            let mut crossings = core::mem::take(&mut self.crossings);
+            let mut edges = edges;
+            let _ = scan(&mut edges, &mut crossings, shape.rule, sb, self.cancel, |y, x0, row| {
                 let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
-                let cells = acc[base..base + row.len()].iter_mut().zip(row);
+                let Some(cells) = acc.get_mut(base..base + row.len()) else {
+                    return;
+                };
                 match own {
-                    None => cells.for_each(|(m, &c)| *m = *m + c - *m * c),
-                    Some(k) => cells.zip(&k[base..base + row.len()]).for_each(|((m, &c), &k)| {
-                        let c = c * k as f32 / 255.0;
-                        *m = *m + c - *m * c;
-                    }),
+                    None => cells.iter_mut().zip(row).for_each(|(m, &c)| union_cov(m, c)),
+                    Some((kr, k)) => {
+                        let kb = (y - kr.y0) * kr.w() + (x0 - kr.x0);
+                        let Some(k) = k.get(kb..kb + row.len()) else { return };
+                        cells
+                            .iter_mut()
+                            .zip(row)
+                            .zip(k)
+                            .for_each(|((m, &c), &k)| union_cov(m, c * k as f32 / 255.0));
+                    }
+                }
+                if let Some(run) = full.get_mut(y - rect.y0) {
+                    extend_full_run(run, cells, x0);
                 }
             });
             self.edges = edges;
@@ -1419,152 +1649,298 @@ impl Renderer<'_> {
     }
 }
 
+/// Coverage at or above which a clip pixel counts as fully covered. The
+/// union of partial coverages only approaches 1 (and may stall just below
+/// it in `f32`), so it snaps to exactly 1 here; the change is below a
+/// sixteenth of an 8-bit step.
+const FULL_COVERAGE: f32 = 1.0 - 1.0 / 4096.0;
+
+/// Adds coverage `c` to `m` (union of independent coverages). Covered
+/// pixels become exactly 1, so they are recognisable.
+#[inline]
+fn union_cov(m: &mut f32, c: f32) {
+    if *m >= 1.0 {
+        return;
+    }
+    let v = if c >= 1.0 { 1.0 } else { *m + c - *m * c };
+    *m = if v >= FULL_COVERAGE { 1.0 } else { v };
+}
+
+/// Grows a row's fully covered run `[run.0, run.1)` with the covered runs
+/// found in `cells` (absolute x of `cells[0]` is `x0`): a run touching the
+/// current one is merged, a longer disjoint one replaces it.
+fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
+    let mut i = 0;
+    while i < cells.len() {
+        if cells[i] < 1.0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < cells.len() && cells[i] >= 1.0 {
+            i += 1;
+        }
+        let (a, b) = (x0 + s, x0 + i);
+        if a <= run.1 && b >= run.0 && run.0 < run.1 {
+            *run = (run.0.min(a), run.1.max(b));
+        } else if b - a > run.1 - run.0 {
+            *run = (a, b);
+        }
+    }
+}
+
 /// Scan-converts `edges` within `rect`, calling `emit(y, x0, coverage_row)`
 /// for every row with coverage (`x0` is the absolute x of `row[0]`).
 fn scan(
-    edges: &[Edge],
-    crossings: &mut Vec<(f32, i32)>,
+    edges: &mut [Edge],
+    crossings: &mut Vec<u64>,
     rule: FillRule,
     rect: IRect,
     cancel: Option<&AtomicBool>,
-    mut emit: impl FnMut(usize, usize, &[f32]),
+    emit: impl FnMut(usize, usize, &[f32]),
 ) -> Result<(), SvgError> {
-    let mut order: Vec<u32> = (0..edges.len() as u32).collect();
-    order.sort_unstable_by(|&a, &b| edges[a as usize].y0.total_cmp(&edges[b as usize].y0));
-    let (mut miny, mut maxy) = (f32::MAX, f32::MIN);
-    for e in edges {
-        miny = miny.min(e.y0);
-        maxy = maxy.max(e.y1);
+    match ScanSetup::new(edges, rect) {
+        Some(setup) => setup.rows(edges, crossings, rule, setup.y_start, setup.y_end, cancel, emit),
+        None => Ok(()),
     }
-    let y_start = (miny.floor().max(rect.y0 as f32) as usize).min(rect.y1);
-    let y_end = (maxy.ceil().max(0.0) as usize).min(rect.y1);
-    // Narrow the scan to the edges' horizontal extent: work per row is then
-    // proportional to the shape's width, not the target's.
-    let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
-    for e in edges {
-        let x1 = e.x0 + (e.y1 - e.y0) * e.dxdy;
-        minx = minx.min(e.x0.min(x1));
-        maxx = maxx.max(e.x0.max(x1));
-    }
-    let x_lo = (minx.floor().max(rect.x0 as f32) as usize).min(rect.x1);
-    let x_hi = ((maxx.ceil() + 1.0).max(0.0) as usize).clamp(x_lo, rect.x1);
-    if x_lo >= x_hi {
-        return Ok(());
-    }
-    let rect = IRect {
-        x0: x_lo,
-        x1: x_hi,
-        ..rect
-    };
-    let mw = rect.w();
-    let mut direct = vec![0f32; mw + 1];
-    let mut delta = vec![0f32; mw + 2];
-    let mut row = vec![0f32; mw];
-    crossings.clear();
-    let mut next = 0usize;
-    let mut insertion_cooldown = 0usize;
-    let w_sub = 1.0 / SUBSAMPLES as f32;
-    let left = rect.x0 as f32;
-    let right = mw as f32;
+}
 
-    for py in y_start..y_end {
-        if (py - y_start).is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(SvgError::Cancelled);
+/// Per-fill scan state shared by every band of rows: the rows and columns
+/// the edges can touch.
+struct ScanSetup {
+    /// `rect` narrowed to the edges' horizontal extent.
+    rect: IRect,
+    y_start: usize,
+    y_end: usize,
+}
+
+impl ScanSetup {
+    /// Puts `edges` in order of their top: edges then become active in
+    /// index order, so same-x ties in the crossing order arrive sorted.
+    fn new(edges: &mut [Edge], rect: IRect) -> Option<ScanSetup> {
+        sort_by_top(edges);
+        let (mut miny, mut maxy) = (f32::MAX, f32::MIN);
+        for e in edges.iter() {
+            miny = miny.min(e.y0);
+            maxy = maxy.max(e.y1);
         }
-        let (mut lo, mut hi) = (mw, 0usize);
-        for s in 0..SUBSAMPLES {
-            let sy = py as f32 + (s as f32 + 0.5) * w_sub;
-            // `crossings` holds (x, edge) for the active edges, kept sorted
-            // by x across sub-scanlines: edge order changes little between
-            // them, so an insertion sort repairs it in ~O(n).
-            let before = crossings.len();
-            while let Some(&e) = order.get(next)
-                && edges[e as usize].y0 <= sy
-            {
-                crossings.push((0.0, e as i32));
-                next += 1;
+        let y_start = (miny.floor().max(rect.y0 as f32) as usize).min(rect.y1);
+        let y_end = (maxy.ceil().max(0.0) as usize).min(rect.y1);
+        // Narrow the scan to the edges' horizontal extent: work per row is
+        // then proportional to the shape's width, not the target's.
+        let (mut minx, mut maxx) = (f32::MAX, f32::MIN);
+        for e in edges.iter() {
+            let x1 = e.x0 + (e.y1 - e.y0) * e.dxdy;
+            minx = minx.min(e.x0.min(x1));
+            maxx = maxx.max(e.x0.max(x1));
+        }
+        let x_lo = (minx.floor().max(rect.x0 as f32) as usize).min(rect.x1);
+        let x_hi = ((maxx.ceil() + 1.0).max(0.0) as usize).clamp(x_lo, rect.x1);
+        if x_lo >= x_hi || y_start >= y_end {
+            return None;
+        }
+        Some(ScanSetup {
+            rect: IRect {
+                x0: x_lo,
+                x1: x_hi,
+                ..rect
+            },
+            y_start,
+            y_end,
+        })
+    }
+
+    /// Scans rows `[ys, ye)`. Each row's coverage depends only on the
+    /// edges, never on the rows scanned before it (crossings are ordered
+    /// by position, then activation rank), so bands of rows can be scanned
+    /// independently and give the same pixels as one pass.
+    #[expect(clippy::too_many_arguments, reason = "scan state passed by value for each band")]
+    fn rows(
+        &self,
+        edges: &[Edge],
+        crossings: &mut Vec<u64>,
+        rule: FillRule,
+        ys: usize,
+        ye: usize,
+        cancel: Option<&AtomicBool>,
+        mut emit: impl FnMut(usize, usize, &[f32]),
+    ) -> Result<(), SvgError> {
+        let rect = self.rect;
+        let mw = rect.w();
+        let mut direct = vec![0f32; mw + 1];
+        let mut delta = vec![0f32; mw + 2];
+        let mut row = vec![0f32; mw];
+        let w_sub = 1.0 / SUBSAMPLES as f32;
+        let left = rect.x0 as f32;
+        let right = mw as f32;
+        // Active edges at the band's first sub-scanline.
+        crossings.clear();
+        let first_sy = ys as f32 + 0.5 * w_sub;
+        // Crossings are `crossing_key(x, index)`: edges become active in
+        // index order, so same-x ties arrive sorted.
+        let edge = |c: u64| edges.get(c as u32 as usize);
+        let mut next = edges.partition_point(|e| e.y0 <= first_sy);
+        if ys > self.y_start {
+            crossings.extend(
+                edges[..next]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.y1 > first_sy)
+                    .map(|(rank, _)| rank as u64),
+            );
+        } else {
+            next = 0;
+        }
+        let mut insertion_cooldown = 0usize;
+
+        for py in ys..ye {
+            if (py - ys).is_multiple_of(CANCEL_CHECK_ROWS) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(SvgError::Cancelled);
             }
-            let added = crossings.len() - before;
-            crossings.retain(|&(_, e)| edges[e as usize].y1 > sy);
-            if crossings.is_empty() {
-                continue;
-            }
-            for c in crossings.iter_mut() {
-                let ed = &edges[c.1 as usize];
-                c.0 = ed.x0 + (sy - ed.y0) * ed.dxdy;
-            }
-            // Insertion sort only pays off when the order is mostly kept;
-            // after a fallback (heavily crossing edges) or a burst of new
-            // edges, use the general sort for a while.
-            if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
-                if !sort_crossings(crossings) {
-                    insertion_cooldown = 16;
+            let (mut lo, mut hi) = (mw, 0usize);
+            for s in 0..SUBSAMPLES {
+                let sy = py as f32 + (s as f32 + 0.5) * w_sub;
+                // `crossings` holds (x, edge) for the active edges, kept sorted
+                // across sub-scanlines: edge order changes little between
+                // them, so an insertion sort repairs it in ~O(n).
+                let before = crossings.len();
+                while let Some(e) = edges.get(next)
+                    && e.y0 <= sy
+                {
+                    crossings.push(next as u64);
+                    next += 1;
                 }
-            } else {
-                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                insertion_cooldown = insertion_cooldown.saturating_sub(1);
-            }
-            let mut winding = 0i32;
-            let mut span_start = 0f32;
-            for &(x, e) in crossings.iter() {
-                let dir = edges[e as usize].dir;
-                let was_inside = inside(winding, rule);
-                winding = winding.saturating_add(dir);
-                let is_inside = inside(winding, rule);
-                if !was_inside && is_inside {
-                    span_start = x;
-                } else if was_inside && !is_inside {
+                let added = crossings.len() - before;
+                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
+                if crossings.is_empty() {
+                    continue;
+                }
+                for c in crossings.iter_mut() {
+                    if let Some(ed) = edge(*c) {
+                        *c = crossing_key(ed.x0 + (sy - ed.y0) * ed.dxdy, *c as u32);
+                    }
+                }
+                // Insertion sort only pays off when the order is mostly kept;
+                // after a fallback (heavily crossing edges) or a burst of new
+                // edges, use the general sort for a while. Both give the
+                // same order: the key (x, rank) is unique.
+                if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
+                    if !sort_crossings(crossings) {
+                        insertion_cooldown = 16;
+                    }
+                } else {
+                    crossings.sort_unstable();
+                    insertion_cooldown = insertion_cooldown.saturating_sub(1);
+                }
+                let mut winding = 0i32;
+                let mut span_start = 0f32;
+                for &c in crossings.iter() {
+                    let x = crossing_x(c);
+                    let dir = edge(c).map_or(0, |e| e.dir);
+                    let was_inside = inside(winding, rule);
+                    winding = winding.saturating_add(dir);
+                    let is_inside = inside(winding, rule);
+                    if !was_inside && is_inside {
+                        span_start = x;
+                    } else if was_inside && !is_inside {
+                        let a = (span_start - left).clamp(0.0, right);
+                        let b = (x - left).clamp(0.0, right);
+                        if b > a {
+                            add_span(&mut direct, &mut delta, a, b, w_sub, mw);
+                            lo = lo.min(a as usize);
+                            hi = hi.max((b.ceil() as usize).min(mw));
+                        }
+                    }
+                }
+                // Edges right of the rect were dropped: a span still open here
+                // extends to the right border.
+                if inside(winding, rule) {
                     let a = (span_start - left).clamp(0.0, right);
-                    let b = (x - left).clamp(0.0, right);
-                    if b > a {
-                        add_span(&mut direct, &mut delta, a, b, w_sub, mw);
+                    if right > a {
+                        add_span(&mut direct, &mut delta, a, right, w_sub, mw);
                         lo = lo.min(a as usize);
-                        hi = hi.max((b.ceil() as usize).min(mw));
+                        hi = mw;
                     }
                 }
             }
-            // Edges right of the rect were dropped: a span still open here
-            // extends to the right border.
-            if inside(winding, rule) {
-                let a = (span_start - left).clamp(0.0, right);
-                if right > a {
-                    add_span(&mut direct, &mut delta, a, right, w_sub, mw);
-                    lo = lo.min(a as usize);
-                    hi = mw;
+            if lo < hi {
+                // Accumulators are zero outside [lo, hi + 1] (cleared below).
+                let mut acc = 0.0f32;
+                for x in lo..hi {
+                    acc += delta[x];
+                    row[x] = (direct[x] + acc).clamp(0.0, 1.0);
                 }
+                emit(py, rect.x0 + lo, &row[lo..hi]);
+                direct[lo..=hi.min(mw)].fill(0.0);
+                delta[lo..=(hi + 1).min(mw + 1)].fill(0.0);
             }
         }
-        if lo < hi {
-            // Accumulators are zero outside [lo, hi + 1] (cleared below).
-            let mut acc = 0.0f32;
-            for x in lo..hi {
-                acc += delta[x];
-                row[x] = (direct[x] + acc).clamp(0.0, 1.0);
-            }
-            emit(py, rect.x0 + lo, &row[lo..hi]);
-            direct[lo..=hi.min(mw)].fill(0.0);
-            delta[lo..=(hi + 1).min(mw + 1)].fill(0.0);
-        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Sorts crossings by x: insertion sort (linear on the nearly sorted lists
+/// Sorts edges by their top. An index sort plus an in-place permutation:
+/// moving 20-byte edges during the sort costs more than the indices.
+fn sort_by_top(edges: &mut [Edge]) {
+    let mut order: Vec<u32> = (0..edges.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| edges[a as usize].y0.total_cmp(&edges[b as usize].y0));
+    // Apply the permutation cycle by cycle, marking visited slots.
+    const DONE: u32 = u32::MAX;
+    for start in 0..order.len() {
+        if order[start] == DONE {
+            continue;
+        }
+        let first = edges[start];
+        let mut j = start;
+        loop {
+            let k = order[j] as usize;
+            order[j] = DONE;
+            if k == start || k >= edges.len() {
+                edges[j] = first;
+                break;
+            }
+            edges[j] = edges[k];
+            j = k;
+        }
+    }
+}
+
+/// A crossing packed into one integer whose order is (x by
+/// [`f32::total_cmp`], then rank): sorting compares single integers.
+#[inline]
+fn crossing_key(x: f32, rank: u32) -> u64 {
+    let b = x.to_bits();
+    let ord = if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 };
+    (u64::from(ord) << 32) | u64::from(rank)
+}
+
+/// The x of a [`crossing_key`].
+#[inline]
+fn crossing_x(c: u64) -> f32 {
+    let ord = (c >> 32) as u32;
+    f32::from_bits(if ord & 0x8000_0000 != 0 {
+        ord & 0x7fff_ffff
+    } else {
+        !ord
+    })
+}
+
+/// Sorts crossing keys: insertion sort (linear on the nearly sorted lists
 /// consecutive sub-scanlines produce), falling back to an O(n log n) sort
 /// once it has done more than a linear amount of work, so adversarial
 /// inputs (many edges starting together) stay bounded.
 /// Returns `false` if it had to fall back.
-fn sort_crossings(c: &mut [(f32, i32)]) -> bool {
+fn sort_crossings(c: &mut [u64]) -> bool {
     let budget = c.len() * 2 + 32;
     let mut moves = 0usize;
     for i in 1..c.len() {
         let mut j = i;
-        while j > 0 && c[j - 1].0 > c[j].0 {
+        while j > 0 && c[j - 1] > c[j] {
             c.swap(j - 1, j);
             j -= 1;
             moves += 1;
             if moves > budget {
-                c.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                c.sort_unstable();
                 return false;
             }
         }
@@ -1610,7 +1986,7 @@ fn to_u16(v: f32) -> u16 {
 
 /// Source-over blends a coverage row painted with `shader` into `layer`.
 fn blend_row(
-    layer: &mut Layer,
+    layer: &mut Band<'_>,
     mods: &Modifiers<'_>,
     shader: &Shader,
     y: usize,
@@ -1619,10 +1995,10 @@ fn blend_row(
     anti_alias: bool,
 ) {
     let r = layer.rect;
-    if y < r.y0 || y >= r.y1 {
+    if y < layer.y0 || y >= layer.y1 {
         return;
     }
-    let line = (y - r.y0) * r.w();
+    let line = (y - layer.y0) * r.w();
     if let Shader::Solid(src) = shader
         && mods.is_trivial()
         && x0 >= r.x0
@@ -1705,22 +2081,33 @@ fn blend_row(
     }
 }
 
-/// Composites `layer` into `dst` with the layer's opacity and clip.
-fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
+/// Composites `layer` into `dst` with the layer's opacity and clip, in
+/// `bands` bands of rows.
+fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer, bands: usize) {
+    let (r, d) = (layer.rect, dst.rect);
+    let (ys, ye) = (r.y0.max(d.y0), r.y1.min(d.y1));
+    let _ = par_bands(&mut dst.data, d, ys, ye, bands, |mut band| {
+        composite_band(&mut band, mods, layer);
+        Ok(())
+    });
+}
+
+/// Composites the rows of `layer` that fall in `dst`'s band.
+fn composite_band(dst: &mut Band<'_>, mods: &Modifiers<'_>, layer: &Layer) {
     let r = layer.rect;
+    let (ys, ye) = (r.y0.max(dst.y0), r.y1.min(dst.y1));
+    let dw = dst.rect.w();
     // Fast path: plain source-over of an unclipped layer inside `dst`.
     if layer.blend == BlendMode::Normal
         && layer.clip.is_none()
         && mods.is_trivial()
         && r.x0 >= dst.rect.x0
         && r.x1 <= dst.rect.x1
-        && r.y0 >= dst.rect.y0
-        && r.y1 <= dst.rect.y1
     {
         let f = layer.opacity;
-        for y in r.y0..r.y1 {
+        for y in ys..ye {
             let src = &layer.data[(y - r.y0) * r.w() * 4..(y - r.y0 + 1) * r.w() * 4];
-            let o = ((y - dst.rect.y0) * dst.rect.w() + (r.x0 - dst.rect.x0)) * 4;
+            let o = ((y - dst.y0) * dw + (r.x0 - dst.rect.x0)) * 4;
             let dline = &mut dst.data[o..o + r.w() * 4];
             for (d, s) in dline.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
                 if s[3] == 0 {
@@ -1736,10 +2123,7 @@ fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
         }
         return;
     }
-    for y in r.y0..r.y1 {
-        if y < dst.rect.y0 || y >= dst.rect.y1 {
-            continue;
-        }
+    for y in ys..ye {
         for x in r.x0..r.x1 {
             if x < dst.rect.x0 || x >= dst.rect.x1 {
                 continue;
@@ -1758,7 +2142,7 @@ fn composite(dst: &mut Layer, mods: &Modifiers<'_>, layer: &Layer) {
             }
             let sa = s[3] as f32 / U16_SCALE * f;
             let inv = 1.0 - sa;
-            let o = ((y - dst.rect.y0) * dst.rect.w() + (x - dst.rect.x0)) * 4;
+            let o = ((y - dst.y0) * dw + (x - dst.rect.x0)) * 4;
             let d = &mut dst.data[o..o + 4];
             if layer.blend == BlendMode::Normal {
                 for k in 0..3 {
@@ -2365,6 +2749,7 @@ mod tests {
             tiles: HashMap::new(),
             floor: 0,
             nesting: 0,
+            threads: 1,
         };
         let rect = IRect {
             x0: 0,
@@ -2374,8 +2759,8 @@ mod tests {
         };
         let mut out = vec![0f32; w * h];
         if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
-            let edges = r.edges.clone();
-            scan(&edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
+            let mut edges = r.edges.clone();
+            scan(&mut edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
                 out[y * w + x0..y * w + x0 + row.len()].copy_from_slice(row);
             })
             .unwrap();
@@ -2432,6 +2817,31 @@ mod tests {
         let png = pm.encode_png();
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn jobs_complete_when_threads_cannot_start() {
+        use std::sync::atomic::AtomicUsize;
+        for spawn in [false, true] {
+            let done = AtomicUsize::new(0);
+            let jobs: Vec<usize> = (0..9).collect();
+            let r = run_jobs_with(
+                jobs,
+                |i| {
+                    done.fetch_add(1, Ordering::Relaxed);
+                    if i == 4 || i == 7 {
+                        Err(SvgError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                spawn,
+            );
+            // Every job runs exactly once, and the error is reported.
+            assert_eq!(done.load(Ordering::Relaxed), 9);
+            assert_eq!(r, Err(SvgError::Cancelled));
+        }
+        assert_eq!(run_jobs_with(vec![1, 2, 3], |_| Ok(()), false), Ok(()));
     }
 
     #[test]

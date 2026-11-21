@@ -2,12 +2,14 @@
 //! the resvg test suite) and compares each result with its reference image.
 //!
 //! ```sh
-//! cargo run --release --example reference_suite -- [--lenient-cycles] <tests-dir> [results.tsv]
+//! cargo run --release --example reference_suite -- [--lenient-cycles] [--threads N] <tests-dir> [results.tsv]
 //! ```
 //!
 //! `--lenient-cycles` renders documents with reference cycles
 //! (`ParseOptions::reject_cyclic_references(false)`) instead of rejecting
-//! them.
+//! them. `--threads N` also renders every test at four times its size with
+//! one and with `N` rasterizer threads and fails unless both outputs are
+//! identical, byte for byte.
 //!
 //! Every test is a line in the optional TSV file: status (`OK`, `ERROR` or
 //! `PANIC`), path, milliseconds and a score: the fraction of pixels whose
@@ -25,7 +27,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use svg_flat::image::decode_png;
-use svg_flat::{Color, ParseOptions, SvgDocument};
+use svg_flat::{Color, ParseOptions, RenderOptions, SvgDocument};
 
 /// Score at or below which a test counts as matching.
 const MATCH_THRESHOLD: f64 = 0.01;
@@ -71,9 +73,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
     let lenient = args.next_if(|a| a == "--lenient-cycles").is_some();
     let options = ParseOptions::default().reject_cyclic_references(!lenient);
+    let threads: usize = match args.next_if(|a| a == "--threads") {
+        Some(_) => args
+            .next()
+            .and_then(|n| n.parse().ok())
+            .ok_or("--threads needs a count")?,
+        None => 0,
+    };
     let dir = PathBuf::from(
         args.next()
-            .ok_or("usage: reference_suite [--lenient-cycles] <tests-dir> [results.tsv]")?,
+            .ok_or("usage: reference_suite [--lenient-cycles] [--threads N] <tests-dir> [results.tsv]")?,
     );
     let mut tsv = args.next().map(std::fs::File::create).transpose()?;
     let mut list = Vec::new();
@@ -81,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::panic::set_hook(Box::new(|info| eprintln!("panic: {info}")));
 
     let (mut matched, mut compared, mut errors, mut panics, mut slow) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut thread_mismatches = 0usize;
     let mut slowest = (0.0f64, String::new());
     for path in &list {
         let svg = std::fs::read(path)?;
@@ -126,6 +136,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(f) = tsv.as_mut() {
             writeln!(f, "{line}")?;
         }
+        if threads > 1
+            && let Ok(doc) = SvgDocument::from_bytes_with_options(&svg, &options)
+        {
+            let render = |n| {
+                let opts = RenderOptions::default().threads(n);
+                doc.render_rgba_with_options(w * 4, h * 4, Color::BLACK, &opts)
+            };
+            if render(1) != render(threads) {
+                thread_mismatches += 1;
+                eprintln!("thread mismatch: {rel}");
+            }
+        }
     }
 
     let pct = 100.0 * matched as f64 / compared.max(1) as f64;
@@ -134,8 +156,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("errors:   {errors} (rejected documents: cycles, external references, …)");
     println!("panics:   {panics}");
     println!("slowest:  {:.1} ms ({})", slowest.0, slowest.1);
-    if panics > 0 || slow > 0 {
-        return Err(format!("{panics} panics, {slow} tests over {SLOW_MS} ms").into());
+    if threads > 1 {
+        println!("threads:  {thread_mismatches} differ between 1 and {threads} threads");
+    }
+    if panics > 0 || slow > 0 || thread_mismatches > 0 {
+        return Err(
+            format!("{panics} panics, {slow} tests over {SLOW_MS} ms, {thread_mismatches} thread mismatches").into(),
+        );
     }
     Ok(())
 }

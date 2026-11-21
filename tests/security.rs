@@ -1,5 +1,9 @@
 //! Malformed, malicious and edge-case input: must return errors, never panic.
 
+mod common;
+
+use common::timed;
+use std::sync::atomic::{AtomicBool, Ordering};
 use svg_flat::{Color, ParseOptions, RenderLimits, RenderOptions, SvgDocument, SvgError};
 
 #[test]
@@ -399,4 +403,166 @@ fn filter_edge_bleed_respects_memory_limits() {
     let budget = 32 * 32 * 512;
     assert_eq!(alpha(&heavy, budget, 20), 255);
     assert_eq!(alpha(&heavy, budget, 24), 0);
+}
+
+/// A `<clipPath>` of thousands of canvas-sized shapes used to cost
+/// shapes × clip area (seconds at 1024 px). Shapes inside rows that are
+/// already fully covered are now skipped, including shapes with fractional
+/// edges whose coverage only approaches 1.
+#[test]
+fn clip_with_many_large_shapes_is_fast() {
+    for x in ["0", "0.3", "0.123"] {
+        let mut s = String::from(r#"<svg viewBox="0 0 512 512"><clipPath id="c">"#);
+        for _ in 0..6000 {
+            s.push_str(&format!(r#"<rect x="{x}" width="500" height="512"/>"#));
+        }
+        s.push_str(r#"</clipPath><rect width="512" height="512" fill="green" clip-path="url(#c)"/></svg>"#);
+        let doc = SvgDocument::parse(&s).unwrap();
+        let t = std::time::Instant::now();
+        let pm = timed(|| doc.render_rgba(512, 512, Color::BLACK));
+        // The old cost was ~1.5 G pixel visits here; well under a second now
+        // even in debug builds.
+        assert!(t.elapsed() < common::time_bound() / 10, "x={x}: {:?}", t.elapsed());
+        assert_eq!(pm.pixel(250, 250).unwrap().a, 255);
+        assert_eq!(pm.pixel(505, 250).unwrap().a, 0);
+    }
+}
+
+/// Clip shapes that never saturate (their own clip covers almost nothing)
+/// still cost their area each; cancellation must stop them.
+#[test]
+fn many_shape_clip_is_cancellable() {
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 1024 1024"><clipPath id="dots"><rect width="0.2" height="0.2"/><rect x="1023.8" y="1023.8" width="0.2" height="0.2"/></clipPath><clipPath id="c">"#,
+    );
+    for _ in 0..10_000 {
+        s.push_str(r#"<rect width="1024" height="1024" clip-path="url(#dots)"/>"#);
+    }
+    s.push_str(r#"</clipPath><rect width="1024" height="1024" clip-path="url(#c)"/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let opts = RenderOptions::default().cancel(Some(&cancel));
+            let t = std::time::Instant::now();
+            (
+                doc.render_rgba_with_options(1024, 1024, Color::BLACK, &opts),
+                t.elapsed(),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap()
+    });
+    assert_eq!(result.0, Err(SvgError::Cancelled));
+    assert!(result.1 < common::time_bound() / 10, "took {:?}", result.1);
+}
+
+/// Hostile documents rendered with threads: output identical to one
+/// thread, byte for byte.
+fn hostile_corpus() -> Vec<String> {
+    let mut docs = Vec::new();
+    let mut circles = String::from(r#"<svg viewBox="0 0 100 100">"#);
+    for i in 0..2000 {
+        circles.push_str(&format!(
+            r#"<circle cx="{}" cy="{}" r="{}" fill="hsl({} 80% 50%)" opacity="0.5"/>"#,
+            (i * 37) % 100,
+            (i * 91) % 100,
+            1 + i % 40,
+            i % 360
+        ));
+    }
+    circles.push_str("</svg>");
+    docs.push(circles);
+    // Crossing edges at identical positions (ties in crossing order).
+    let mut star = String::from(r#"<svg viewBox="0 0 100 100"><path fill-rule="evenodd" d="M50 0"#);
+    for i in 0..500 {
+        star.push_str(&format!(" L{} {} L50 50", (i * 13) % 100, (i * 29) % 100));
+    }
+    star.push_str(
+        r#"Z"/><path d="M0 0H100V100H0Z M0 0H100V100H0Z M10 10V90H90V10Z" fill="teal" opacity="0.6"/></svg>"#,
+    );
+    docs.push(star);
+    // Nested groups with opacity, blend modes, clips, masks and filters.
+    let mut nest = String::from(
+        r##"<svg viewBox="0 0 100 100"><clipPath id="c"><circle cx="50" cy="50" r="45"/><rect x="0.3" width="20" height="100"/></clipPath><mask id="m"><rect width="100" height="100" fill="white" opacity="0.7"/></mask><filter id="f"><feGaussianBlur stdDeviation="2"/><feOffset dx="3"/></filter><pattern id="p" width="7" height="7" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="3" fill="red"/></pattern>"##,
+    );
+    for i in 0..40 {
+        nest.push_str(&format!(
+            r#"<g opacity="0.9" style="mix-blend-mode:{}" clip-path="url(#c)" mask="url(#m)">"#,
+            ["multiply", "screen", "normal", "difference"][i % 4]
+        ));
+    }
+    nest.push_str(r#"<rect x="-10" width="120" height="100" fill="url(#p)" filter="url(#f)"/>"#);
+    nest.push_str(&"</g>".repeat(40));
+    nest.push_str("</svg>");
+    docs.push(nest);
+    // Huge and degenerate coordinates.
+    docs.push(r#"<svg viewBox="0 0 100 100"><path d="M-1e30 -1e30 L1e30 50 L50 1e30 Z M0 0 L1e-30 1e-30 L0 1e-30Z" fill="navy"/><rect x="0.5" y="0.25" width="99" height="0.01" fill="red"/></svg>"#.to_string());
+    docs
+}
+
+#[test]
+fn hostile_documents_render_identically_with_threads() {
+    for (i, svg) in hostile_corpus().iter().enumerate() {
+        let doc = SvgDocument::parse(svg).unwrap();
+        let render = |threads, limits: RenderLimits| {
+            let opts = RenderOptions::default().threads(threads).limits(limits);
+            timed(|| doc.render_rgba_with_options(400, 400, Color::BLACK, &opts))
+        };
+        // Default limits, and a layer budget so tight that layers become
+        // virtual and the threads' scratch memory competes for it.
+        for limits in [
+            RenderLimits::default(),
+            RenderLimits::default().max_layer_bytes(400 * 400 * 8 * 3),
+            RenderLimits::default().max_layer_depth(2),
+        ] {
+            let one = render(1, limits).unwrap();
+            for threads in [2, 7, 64, 1000] {
+                assert!(
+                    render(threads, limits).unwrap() == one,
+                    "doc {i}: {threads} threads differ"
+                );
+            }
+        }
+    }
+}
+
+/// Cancellation stops every thread: a heavy threaded render returns
+/// `Cancelled` soon after the flag is set.
+#[test]
+fn threaded_rendering_is_cancellable() {
+    let mut s = String::from(r#"<svg viewBox="0 0 100 100">"#);
+    for i in 0..20_000 {
+        s.push_str(&format!(
+            r#"<rect width="100" height="100" fill-opacity="0.01" fill="hsl({} 50% 50%)"/>"#,
+            i % 360
+        ));
+    }
+    s.push_str("</svg>");
+    let doc = SvgDocument::parse(&s).unwrap();
+    // Already cancelled.
+    let cancel = AtomicBool::new(true);
+    let opts = RenderOptions::default().threads(8).cancel(Some(&cancel));
+    assert_eq!(
+        doc.render_rgba_with_options(2048, 2048, Color::BLACK, &opts),
+        Err(SvgError::Cancelled)
+    );
+    // Cancelled mid-render from another thread.
+    let cancel = AtomicBool::new(false);
+    let (result, took) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let opts = RenderOptions::default().threads(8).cancel(Some(&cancel));
+            let t = std::time::Instant::now();
+            (
+                doc.render_rgba_with_options(2048, 2048, Color::BLACK, &opts),
+                t.elapsed(),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap()
+    });
+    assert_eq!(result, Err(SvgError::Cancelled));
+    assert!(took < common::time_bound() / 10, "took {took:?}");
 }

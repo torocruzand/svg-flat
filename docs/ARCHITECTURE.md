@@ -115,6 +115,19 @@ gradient→user transform, and strokes carry their style in user units.
      inside the end circle.
 6. **Cancellation.** The `cancel` flag is checked between commands and
    every 32 rows.
+7. **Threads** (opt-in, `RasterOptions::threads`).
+   * Commands still run in order on the calling thread; large fills, layer
+     compositing and the final 8-bit conversion split their rows into
+     bands on `std::thread::scope`.
+   * A row's coverage depends only on the edges: crossings are ordered by
+     (x, edge index), so a band starting mid-shape gives the same pixels
+     as one pass, and every thread count gives the same bytes.
+   * Layer decisions (real or virtual, memory) never depend on the thread
+     count. Extra threads' scratch must fit the remaining
+     `max_layer_bytes`, or fewer threads are used.
+8. **Clip masks.** Each shape is scanned over its own device bounds, and
+   skipped when the rows it touches are already fully covered; coverage
+   within 1/4096 of full snaps to 1 so fractional edges saturate.
 
 ## Invariants
 
