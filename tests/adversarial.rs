@@ -724,3 +724,147 @@ fn nested_bleeding_filters_are_bounded() {
         assert_eq!(pm.data().len(), 64 * 64 * 4);
     }
 }
+
+/// An outliner whose Unicode answers and metrics are garbage.
+struct HostileOutliner {
+    mode: u8,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl svg_flat::GlyphOutliner for HostileOutliner {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = req.text.chars().count() as f32;
+        let advance = match self.mode % 3 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            _ => -1e30,
+        };
+        let mut path = svg_flat::Path::rect(0.0, -1.0, n, 1.0, 0.0, 0.0);
+        if self.mode == 4 {
+            path = svg_flat::Path::rect(f32::NAN, f32::INFINITY, 1e30, f32::NAN, 0.0, 0.0);
+        }
+        Some(svg_flat::TextOutline::new(path, advance))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        match self.mode {
+            // Out of range, inside chars, reversed and duplicated.
+            0 => (0..text.len() + 64)
+                .rev()
+                .flat_map(|i| [i, i, usize::MAX, i * 3])
+                .collect(),
+            // Far more entries than the text has bytes.
+            1 => vec![usize::MAX; 4 << 20],
+            // Nothing at all: the whole run is one cluster.
+            2 => Vec::new(),
+            _ => vec![1, 0, 1, 7, 3, 3, 2],
+        }
+    }
+
+    fn bidi_levels(&self, text: &str, _rtl: bool) -> Vec<u8> {
+        let n = text.chars().count();
+        match self.mode {
+            // Absurd levels.
+            0 => (0..n).map(|i| (i * 37 % 256) as u8).collect(),
+            // Wrong lengths.
+            1 => vec![255; n * 2 + 1],
+            2 => Vec::new(),
+            _ => vec![1; n.saturating_sub(1)],
+        }
+    }
+}
+
+#[test]
+fn hostile_glyph_outliners_are_harmless() {
+    let n = 50_000;
+    let s = format!(
+        r##"<svg viewBox="0 0 100 100"><path id="p" d="M0 50 h100"/>
+            <text x="0 1 2" y="50" dx="1" rotate="5" letter-spacing="1" word-spacing="2"
+                  writing-mode="tb" direction="rtl" unicode-bidi="bidi-override"
+                  text-decoration="underline overline line-through" baseline-shift="super">
+              {} <tspan direction="ltr" unicode-bidi="isolate" baseline-shift="-50%">e{}</tspan>
+              <tspan unicode-bidi="embed">{}</tspan></text>
+            <text text-anchor="middle"><textPath href="#p">{}</textPath></text></svg>"##,
+        "\u{5d0}b\u{301} \u{a0}".repeat(n / 5),
+        "\u{301}".repeat(n),
+        "\u{1f469}\u{200d}".repeat(n / 2),
+        "y\u{301}".repeat(n / 2)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    for mode in 0..5 {
+        let outliner = HostileOutliner { mode, calls: 0.into() };
+        let opts = RenderOptions::default().glyph_outliner(Some(&outliner));
+        timed(|| {
+            let pm = doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap();
+            assert_eq!(pm.width(), 64);
+        });
+        // Spacing shapes cluster by cluster: the text really was laid out
+        // (mode 0 gives every boundary among its garbage; the others give
+        // few or none, so a run is one or a few clusters).
+        let calls = outliner.calls.into_inner();
+        assert!(calls > 1000 || mode != 0, "mode {mode}: {calls} calls");
+    }
+}
+
+#[test]
+fn huge_text_stays_bounded() {
+    // Past MAX_TEXT_CHARS (2^20): the rest is dropped, and every cluster
+    // carries combining marks so the cluster code sees long runs.
+    let s = format!(
+        r#"<svg viewBox="0 0 100 100"><text y="50" letter-spacing="0.1">{}</text></svg>"#,
+        "a\u{301}\u{302}".repeat(400_000)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
+    timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+}
+
+/// Alternates the highest and lowest bidi levels on every character, so
+/// every reordering pass touches the whole text.
+struct DeepBidiOutliner(std::sync::atomic::AtomicUsize);
+
+impl svg_flat::GlyphOutliner for DeepBidiOutliner {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TinyOutliner.outline(req)
+    }
+
+    fn bidi_levels(&self, text: &str, _rtl: bool) -> Vec<u8> {
+        text.chars()
+            .enumerate()
+            .map(|(i, _)| if i % 2 == 0 { 255 } else { 1 })
+            .collect()
+    }
+}
+
+#[test]
+fn deep_bidi_levels_are_bounded() {
+    let s = format!(
+        r#"<svg viewBox="0 0 100 100"><text y="50">{}</text>
+           <text y="60" unicode-bidi="bidi-override">{}</text></svg>"#,
+        "ab".repeat(1 << 19),
+        r#"<tspan unicode-bidi="isolate" direction="rtl">x</tspan>"#.repeat(20_000)
+    );
+    let doc = SvgDocument::parse_with_options(&s, &ParseOptions::default().max_nodes(100_000)).unwrap();
+    let outliner = DeepBidiOutliner(0.into());
+    let opts = RenderOptions::default().glyph_outliner(Some(&outliner));
+    timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+    // Every level change starts a shaping run.
+    assert!(outliner.0.into_inner() >= 1 << 20);
+}
+
+#[test]
+fn nested_text_decorations_are_bounded() {
+    // 30 nested decorated tspans over 200k individually spaced clusters
+    // would be 18M rectangles without MAX_DECORATION_RECTS.
+    let open = r#"<tspan text-decoration="underline overline line-through" baseline-shift="1">"#.repeat(30);
+    let s = format!(
+        r#"<svg viewBox="0 0 100 100"><text y="50" letter-spacing="0.001">{open}{}{}</text></svg>"#,
+        "x".repeat(200_000),
+        "</tspan>".repeat(30)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
+    timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
+}

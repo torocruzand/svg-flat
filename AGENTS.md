@@ -69,6 +69,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `src/geometry.rs` | Points, rects, adaptive and culled Bézier flattening |
 | `src/stroke.rs` | Stroke expansion: dashes, joins, caps, point budget |
 | `src/scene.rs` | `VectorScene` types and the document → scene builder |
+| `src/scene/text.rs` | Text layout through the host's `GlyphOutliner`: clusters, bidi, vertical text, decorations |
 | `src/raster.rs` | Scanline anti-aliasing rasterizer, layers, `Pixmap`, PNG writer |
 | `tests/render.rs` | Analytic pixel tests (expected values derived from geometry) |
 | `tests/golden.rs` | Golden-image regression tests (`tests/golden/*.pam`) |
@@ -96,6 +97,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes`; edge bleed past the canvas capped by `raster::MAX_FILTER_BLEED` and an area factor |
 | Images | `image::MAX_IMAGE_PIXELS`, decode once per element, SVG images one level deep |
 | Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |
+| Text | `MAX_TEXT_CHARS` per `<text>` (also bounds outliner calls), cluster boundaries read up to text length + 2, bidi levels clamped to 125 (reordering passes), `MAX_BIDI_CONTROLS`, `MAX_DECORATIONS`, `MAX_DECORATION_RECTS`, tspan nesting 32 |
 | Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |
 
 A new feature that iterates over input **must** hook into one of these, or

@@ -2,7 +2,8 @@
 //! not from previously rendered output.
 
 use svg_flat::{
-    Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOutline, TextRequest,
+    Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOrientation, TextOutline,
+    TextRequest,
 };
 
 fn render(svg: &str, w: u32, h: u32) -> svg_flat::Pixmap {
@@ -1711,4 +1712,283 @@ fn blur_at_the_canvas_edge_includes_offscreen_content() {
             assert!(s.abs_diff(255) <= 3, "k={k}: {s}");
         }
     }
+}
+
+/// A cluster-aware fake shaper: combining marks (U+0300..U+036F) and ZWJ
+/// sequences join the previous character's cluster; every cluster is a
+/// `size/2` wide box with advance `size/2`.
+struct ClusterOutliner;
+
+fn fake_clusters(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = None;
+    for (i, ch) in text.char_indices() {
+        let joins = matches!(ch, '\u{300}'..='\u{36f}' | '\u{200d}') || prev == Some('\u{200d}');
+        if !joins {
+            out.push(i);
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+impl GlyphOutliner for ClusterOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let w = req.font_size / 2.0;
+        let mut path = Path::new();
+        let starts = fake_clusters(req.text);
+        for (i, &s) in starts.iter().enumerate() {
+            if !req.text[s..].starts_with([' ', '\u{a0}']) {
+                path.extend(&Path::rect(
+                    i as f32 * w,
+                    -req.font_size,
+                    w * 0.8,
+                    req.font_size,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        Some(TextOutline::new(path, w * starts.len() as f32))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        fake_clusters(text)
+    }
+}
+
+fn cluster_opts() -> RenderOptions<'static> {
+    RenderOptions::default().glyph_outliner(Some(&ClusterOutliner))
+}
+
+#[test]
+fn text_positions_apply_per_cluster() {
+    // "e + combining acute" is one cluster: the x value of the mark is
+    // consumed but ignored (SVG 2), so "b" takes the third value. A ZWJ
+    // emoji sequence is 5 UTF-16 code units and one cluster.
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"40\">\
+           <text x=\"10 30 50\" y=\"15\" font-size=\"10\" fill=\"red\">e\u{301}b</text>\
+           <text x=\"0 10 20 30 40 60\" y=\"35\" font-size=\"10\" fill=\"blue\">\u{1f469}\u{200d}\u{1f4bb}c</text>\
+         </svg>"
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &cluster_opts())
+        .unwrap();
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 31, 10)[3], 0, "the mark is not moved to x=30");
+    assert_eq!(px(&pm, 51, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 30), [0, 0, 255, 255]);
+    for x in [11, 21, 31, 41] {
+        assert_eq!(px(&pm, x, 30)[3], 0, "no glyph at {x}");
+    }
+    assert_eq!(px(&pm, 61, 30), [0, 0, 255, 255]);
+}
+
+#[test]
+fn text_spacing_counts_clusters_and_word_separators() {
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"40\">\
+           <text x=\"10\" y=\"15\" font-size=\"10\" letter-spacing=\"3\" fill=\"red\">e\u{301}e\u{301}b</text>\
+           <text x=\"10\" y=\"35\" font-size=\"10\" word-spacing=\"20\" fill=\"blue\">a\u{a0}b\u{1361}c</text>\
+         </svg>"
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &cluster_opts())
+        .unwrap();
+    // Clusters at 10, 18, 26 (advance 5 + spacing 3), not 10, 16, …
+    assert_eq!(px(&pm, 19, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 27, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 25, 10)[3], 0);
+    // a at 10; NBSP at 15 advances 5 + 20; b at 40; U+1361 at 45; c at 70.
+    assert_eq!(px(&pm, 41, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 71, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 21, 30)[3], 0);
+    assert_eq!(px(&pm, 66, 30)[3], 0);
+}
+
+/// A fake bidi algorithm: Hebrew letters are strong right-to-left,
+/// everything else strong left-to-right; RLO / LRO force a direction up
+/// to the next PDF. Shapes like `ClusterOutliner`.
+struct BidiOutliner;
+
+impl GlyphOutliner for BidiOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let is_hebrew = req.text.chars().any(|c| ('\u{5d0}'..='\u{5ea}').contains(&c));
+        // Runs are split by level, so Hebrew always arrives as an RTL run.
+        assert!(req.rtl || !is_hebrew, "{:?}", req.text);
+        ClusterOutliner.outline(req)
+    }
+
+    fn bidi_levels(&self, text: &str, rtl: bool) -> Vec<u8> {
+        let base = u8::from(rtl);
+        let mut forced: Vec<bool> = Vec::new();
+        text.chars()
+            .map(|c| match c {
+                '\u{202e}' | '\u{202d}' => {
+                    forced.push(c == '\u{202e}');
+                    base
+                }
+                '\u{202c}' => {
+                    forced.pop();
+                    base
+                }
+                _ => {
+                    let want_rtl = forced.last().copied().unwrap_or(('\u{5d0}'..='\u{5ea}').contains(&c));
+                    if want_rtl == (base % 2 == 1) { base } else { base + 1 }
+                }
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn text_bidi_reorders_runs() {
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"60\" font-size=\"10\">\
+           <text x=\"10\" y=\"15\"><tspan fill=\"red\">a</tspan><tspan fill=\"blue\">\u{5d0}</tspan><tspan fill=\"lime\">\u{5d1}</tspan></text>\
+           <text x=\"90\" y=\"35\" direction=\"rtl\"><tspan fill=\"red\">\u{5d0}\u{5d1}</tspan><tspan fill=\"blue\">ab</tspan></text>\
+           <text x=\"30\" y=\"55\" direction=\"rtl\" text-anchor=\"end\">a<tspan fill=\"blue\" unicode-bidi=\"bidi-override\" direction=\"rtl\">b<tspan fill=\"red\">c</tspan></tspan></text>\
+         </svg>"
+    ))
+    .unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&BidiOutliner));
+    let pm = doc.render_rgba_with_options(100, 60, Color::BLACK, &opts).unwrap();
+    // "a" then the Hebrew run reversed: a, bet (lime), alef (blue).
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 16, 10), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 21, 10), [0, 0, 255, 255]);
+    // Right-to-left paragraph anchored at its start (the right end, 90):
+    // the Latin run sits left of the Hebrew run.
+    assert_eq!(px(&pm, 71, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 81, 30), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 86, 30)[3], 255);
+    assert_eq!(px(&pm, 91, 30)[3], 0);
+    // The override reverses "bc"; text-anchor end in rtl is the left end
+    // (30): c (red), b (blue), then "a" (black) at the right.
+    assert_eq!(px(&pm, 31, 50), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 36, 50), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 41, 50), [0, 0, 0, 255]);
+    assert_eq!(px(&pm, 29, 50)[3], 0);
+}
+
+#[test]
+fn text_baseline_shift() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="60" font-size="10">
+          <text x="10" y="30">a<tspan baseline-shift="super">b<tspan baseline-shift="-5">c</tspan></tspan><tspan baseline-shift="sub">d</tspan><tspan baseline-shift="100%">e</tspan></text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 60, Color::BLACK, &box_opts())
+        .unwrap();
+    // a: rows 20..30. b: up 4 (0.4em): 16..26. c: b's shift then down 5:
+    // 21..31. d: down 2: 22..32. e: up 10: 10..20.
+    let column = |x: u32| (0..60u32).filter(|&y| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    assert_eq!(column(11), (20..30).collect::<Vec<_>>());
+    assert_eq!(column(16), (16..26).collect::<Vec<_>>());
+    assert_eq!(column(21), (21..31).collect::<Vec<_>>());
+    assert_eq!(column(26), (22..32).collect::<Vec<_>>());
+    assert_eq!(column(31), (10..20).collect::<Vec<_>>());
+}
+
+/// Vertical requests: each cluster is a box centred on x = 0, `0.8 * size`
+/// wide (`0.6 * size` when upright is forced) and `0.8 * size` tall, with a
+/// vertical advance of `size`. Horizontal requests shape like
+/// `ClusterOutliner`.
+struct VerticalOutliner;
+
+impl GlyphOutliner for VerticalOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let fs = req.font_size;
+        let half = match req.orientation {
+            TextOrientation::Horizontal => return ClusterOutliner.outline(req),
+            TextOrientation::Upright => 0.3 * fs,
+            _ => 0.4 * fs,
+        };
+        let n = fake_clusters(req.text).len();
+        let mut path = Path::new();
+        for i in 0..n {
+            path.extend(&Path::rect(-half, i as f32 * fs, 2.0 * half, 0.8 * fs, 0.0, 0.0));
+        }
+        Some(TextOutline::new(path, fs * n as f32))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        fake_clusters(text)
+    }
+}
+
+#[test]
+fn text_vertical_writing_modes() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="100" font-size="10">
+          <text x="50" y="10" writing-mode="tb" fill="red">ab<tspan baseline-shift="super" fill="blue">c</tspan></text>
+          <text x="80" y="60" writing-mode="vertical-rl" text-anchor="middle" letter-spacing="2" glyph-orientation-vertical="0" fill="lime">ab</text>
+          <text x="20" y="10" style="writing-mode: vertical-lr; text-orientation: sideways">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&VerticalOutliner));
+    let pm = doc.render_rgba_with_options(100, 100, Color::BLACK, &opts).unwrap();
+    let column = |x: u32| (0..100u32).filter(|&y| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    let row = |y: u32| (0..100u32).filter(|&x| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    // Mixed: boxes 46..54 wide, at y 10..18 and 20..28; "c" moves 4
+    // right (super = 0.4em toward the over side) at y 30..38.
+    assert_eq!(px(&pm, 47, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 47, 22), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 47, 19)[3], 0);
+    assert_eq!(
+        row(32).into_iter().filter(|x| (40..60).contains(x)).collect::<Vec<_>>(),
+        (50..58).collect::<Vec<_>>()
+    );
+    assert_eq!(px(&pm, 51, 32), [0, 0, 255, 255]);
+    // Upright: 6 wide, advance 10 + 2; text-anchor middle along y around
+    // 60: the chunk is 24 tall, so it starts at 48.
+    assert_eq!(
+        row(50).into_iter().filter(|x| *x > 70).collect::<Vec<_>>(),
+        (77..83).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        column(80).into_iter().filter(|y| *y > 40).collect::<Vec<_>>(),
+        [48..56, 60..68].into_iter().flatten().collect::<Vec<_>>()
+    );
+    // Sideways: the horizontal run turns clockwise around the pen (20, 10)
+    // and moves 3.5 left: x 16.5..26.5, y 10..14 and 15..19.
+    assert_eq!(px(&pm, 21, 12)[3], 255);
+    assert_eq!(px(&pm, 21, 17)[3], 255);
+    assert_eq!(px(&pm, 21, 14)[3], 0);
+    assert_eq!(px(&pm, 15, 12)[3], 0);
+    assert_eq!(px(&pm, 27, 12)[3], 0);
+}
+
+#[test]
+fn text_decorations_are_geometry() {
+    // font-size 16: lines are 1 thick, centred 2 below (underline), 5
+    // above (line-through) and 14 above (overline) the baseline. Glyph
+    // boxes are 6.4 wide on an 8 advance, rows 14..29 for y = 29.5.
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="60" height="80" font-size="16">
+          <text x="10" y="29.5" fill="red" text-decoration="underline">ab<tspan fill="blue" text-decoration="line-through"><tspan fill="lime">c</tspan></tspan></text>
+          <text x="10" y="69.5" fill="blue" text-decoration="overline">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc.render_rgba_with_options(60, 80, Color::BLACK, &box_opts()).unwrap();
+    // The underline (the text's red) runs under all three glyphs.
+    for x in [10, 17, 30, 33] {
+        assert_eq!(px(&pm, x, 31), [255, 0, 0, 255], "underline at {x}");
+    }
+    assert_eq!(px(&pm, 34, 31)[3], 0);
+    assert_eq!(px(&pm, 12, 30)[3], 0);
+    // The line-through is drawn over the lime glyph in the tspan's blue.
+    assert_eq!(px(&pm, 28, 24), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 28, 20), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 20, 24), [255, 0, 0, 255], "only over its own text");
+    // The overline sits under the glyphs: visible in the gap between them.
+    assert_eq!(px(&pm, 17, 55), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 17, 50)[3], 0);
 }

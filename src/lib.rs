@@ -48,7 +48,7 @@ pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene
 pub use scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, ImageCommand, ImageDecoder, LayerCommand,
     LinearGradient, Mask, MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand,
-    TextOutline, TextRequest, VectorScene,
+    TextOrientation, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};

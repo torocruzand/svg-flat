@@ -53,7 +53,7 @@ for cmd in &scene.commands {
 
 | Area | Support |
 |---|---|
-| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch` (`systemLanguage`, `requiredExtensions`), `mask`, `pattern`, `marker`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `image` (`data:` URIs: PNG natively, SVG one level deep, other formats through a plug-in `ImageDecoder`), `text`/`tspan`/`textPath` (through a plug-in glyph outliner; per-glyph `x`/`y`/`dx`/`dy`/`rotate`, `letter-spacing`, `word-spacing`, `xml:space`), `style` |
+| Elements | `svg` (root and nested), `g`, `defs`, `use`, `symbol`, `a`, `switch` (`systemLanguage`, `requiredExtensions`), `mask`, `pattern`, `marker`, `path`, `rect` (rounded), `circle`, `ellipse`, `line`, `polyline`, `polygon`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `image` (`data:` URIs: PNG natively, SVG one level deep, other formats through a plug-in `ImageDecoder`), `text`/`tspan`/`textPath` (through a plug-in glyph outliner; laid out in grapheme clusters; per-cluster `x`/`y`/`dx`/`dy`/`rotate`, `letter-spacing`, `word-spacing`, `xml:space`, bidi reordering with `direction` / `unicode-bidi`, vertical `writing-mode` with `text-orientation` / `glyph-orientation-vertical`, `baseline-shift`, `text-decoration`), `style` |
 | Path data | All SVG 1.1 / 2.0 commands, absolute and relative: `M L H V C S Q T A Z`. Arcs become cubic Béziers. Compact number and flag syntax works. Malformed data renders up to the error, as the spec requires (`Path::parse` is the strict version). |
 | Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
@@ -88,8 +88,14 @@ impl GlyphOutliner for MyFonts {
     fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
         // Shape `req.text` with `req.font_family`, `req.font_size`, ... and
         // return outlines with the origin at the start of the baseline (y down).
+        // `req.rtl` marks a right-to-left run; `req.orientation` asks for
+        // vertical layout.
         None
     }
+    // Optional: Unicode answers from the host's own tables (svg-flat embeds
+    // none). Defaults: every `char` is a cluster, everything is LTR.
+    // fn grapheme_boundaries(&self, text: &str) -> Vec<usize> { ... }
+    // fn bidi_levels(&self, text: &str, rtl: bool) -> Vec<u8> { ... }
 }
 
 let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
@@ -97,6 +103,14 @@ let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
 ```
 
 Without an outliner, text is skipped.
+
+The trait docs describe implementing `grapheme_boundaries` with
+`unicode-segmentation` and `bidi_levels` with `unicode-bidi` (cosmic-text
+re-exports it). With them, combining marks and emoji sequences stay whole,
+and right-to-left and mixed text is reordered; each bidi run is shaped in
+one call, in logical order. svg-flat has no font metrics: decoration lines
+and the central baseline of sideways vertical text use typical em
+fractions, and `textPath` text is always horizontal.
 
 ## Security model
 
