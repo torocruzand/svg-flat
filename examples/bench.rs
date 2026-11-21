@@ -2,13 +2,14 @@
 //!
 //! ```sh
 //! cargo run --release --example bench
+//! BENCH_THREADS=8 cargo run --release --example bench
 //! ```
 
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "benchmark report")]
 
 use std::fmt::Write;
 use std::time::{Duration, Instant};
-use svg_flat::{Color, SvgDocument};
+use svg_flat::{Color, RenderOptions, SvgDocument};
 
 const ICON: &str = include_str!("../tests/data/settings.svg");
 
@@ -27,8 +28,14 @@ fn case(name: &str, svg: &str, size: u32) {
         }
     };
     let parse = parse_start.elapsed();
+    let threads = std::env::var("BENCH_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let opts = RenderOptions::default().threads(threads);
+    let render = || doc.render_rgba_with_options(size, size, Color::BLACK, &opts);
     // Warm up, then take the best of several runs (least noisy).
-    let _ = doc.render_rgba(size, size, Color::BLACK);
+    let _ = render();
     let mut best = Duration::MAX;
     let mut runs = 0;
     let start = Instant::now();
@@ -40,8 +47,8 @@ fn case(name: &str, svg: &str, size: u32) {
     );
     while runs < 3 || (start.elapsed() < budget && runs < 100_000) {
         let t = Instant::now();
-        let pm = doc.render_rgba(size, size, Color::BLACK);
-        std::hint::black_box(pm);
+        let pm = render();
+        let _ = std::hint::black_box(pm);
         best = best.min(t.elapsed());
         runs += 1;
     }

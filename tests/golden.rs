@@ -12,7 +12,7 @@
 //! inspected visually when it was created.
 
 use std::path::PathBuf;
-use svg_flat::{Color, SvgDocument};
+use svg_flat::{Color, RenderOptions, SvgDocument};
 
 const CASES: &[(&str, u32, u32, &str)] = &[
     (
@@ -148,4 +148,21 @@ fn golden_images() {
         }
     }
     assert!(failures.is_empty(), "golden mismatches:\n{}", failures.join("\n"));
+}
+
+/// Threaded rendering is byte-identical to single-threaded rendering. The
+/// cases are drawn at eight times their size so draws span many bands.
+#[test]
+fn golden_cases_render_identically_with_threads() {
+    for &(name, w, h, svg) in CASES {
+        let doc = SvgDocument::parse(svg).unwrap();
+        let render = |threads| {
+            let opts = RenderOptions::default().threads(threads);
+            doc.render_rgba_with_options(w * 8, h * 8, Color::BLACK, &opts).unwrap()
+        };
+        let one = render(1);
+        for threads in [2, 3, 8] {
+            assert!(render(threads) == one, "{name}: {threads} threads differ");
+        }
+    }
 }
