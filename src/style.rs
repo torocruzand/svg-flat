@@ -498,6 +498,7 @@ pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "mix-blend-mode"]
 
 /// Names of the CSS properties SVG treats as presentation attributes.
 pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
+    "baseline-shift",
     "clip-path",
     "clip-rule",
     "color",

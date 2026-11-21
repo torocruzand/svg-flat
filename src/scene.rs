@@ -1142,6 +1142,9 @@ struct Style {
     /// `direction: rtl`.
     rtl: bool,
     unicode_bidi: UnicodeBidi,
+    /// Total `baseline-shift` of the text content element and its text
+    /// ancestors, in user units, positive toward the over side.
+    baseline_shift: f32,
     /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
     markers: [Option<Arc<str>>; 3],
     /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
@@ -1178,6 +1181,7 @@ impl Style {
             anchor: Anchor::Start,
             rtl: false,
             unicode_bidi: UnicodeBidi::Normal,
+            baseline_shift: 0.0,
             markers: [None, None, None],
             paint_order: [0, 1, 2],
             anti_alias: true,
@@ -1661,6 +1665,19 @@ impl Builder<'_, '_> {
             Some("plaintext") => UnicodeBidi::Plaintext,
             Some("inherit") => parent.unicode_bidi,
             _ => UnicodeBidi::Normal,
+        };
+        // Not inherited, but nested text content elements add up.
+        s.baseline_shift = if matches!(doc.name(id), "text" | "tspan" | "textPath") {
+            let own = match p("baseline-shift") {
+                Some("sub") => -0.2 * s.font_size,
+                Some("super") => 0.4 * s.font_size,
+                Some(v) => Length::parse(v).map_or(0.0, |l| l.resolve(s.font_size, s.font_size)),
+                None => 0.0,
+            };
+            let total = parent.baseline_shift + own;
+            if total.is_finite() { total } else { 0.0 }
+        } else {
+            0.0
         };
         let marker_value = |v: &str| -> Option<Arc<str>> { parse_url(v).map(|(target, _)| Arc::from(target)) };
         if let Some(v) = p("marker") {

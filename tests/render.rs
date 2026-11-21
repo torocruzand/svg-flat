@@ -1872,3 +1872,24 @@ fn text_bidi_reorders_runs() {
     assert_eq!(px(&pm, 41, 50), [0, 0, 0, 255]);
     assert_eq!(px(&pm, 29, 50)[3], 0);
 }
+
+#[test]
+fn text_baseline_shift() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="60" font-size="10">
+          <text x="10" y="30">a<tspan baseline-shift="super">b<tspan baseline-shift="-5">c</tspan></tspan><tspan baseline-shift="sub">d</tspan><tspan baseline-shift="100%">e</tspan></text>
+        </svg>"#
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 60, Color::BLACK, &box_opts())
+        .unwrap();
+    // a: rows 20..30. b: up 4 (0.4em): 16..26. c: b's shift then down 5:
+    // 21..31. d: down 2: 22..32. e: up 10: 10..20.
+    let column = |x: u32| (0..60u32).filter(|&y| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    assert_eq!(column(11), (20..30).collect::<Vec<_>>());
+    assert_eq!(column(16), (16..26).collect::<Vec<_>>());
+    assert_eq!(column(21), (21..31).collect::<Vec<_>>());
+    assert_eq!(column(26), (22..32).collect::<Vec<_>>());
+    assert_eq!(column(31), (10..20).collect::<Vec<_>>());
+}

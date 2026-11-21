@@ -160,7 +160,7 @@ impl Builder<'_, '_> {
             {
                 let t = Transform::translate(p.x, p.y)
                     * Transform::rotate(angle + c.rotate)
-                    * Transform::translate(-adv / 2.0, offset_y);
+                    * Transform::translate(-adv / 2.0, offset_y - st.baseline_shift);
                 out.push((path.transform(&t), st.clone()));
                 last = Some(t.apply(Point::new(adv, 0.0)));
             }
@@ -527,7 +527,7 @@ impl LayoutCtx<'_> {
             x += first.dx;
             y += first.dy;
             if let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st, level % 2 == 1) {
-                let mut t = Transform::translate(x, y);
+                let mut t = Transform::translate(x, y - st.baseline_shift);
                 if first.rotate != 0.0 {
                     t = t * Transform::rotate(first.rotate);
                 }
