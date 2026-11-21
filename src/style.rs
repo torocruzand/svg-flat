@@ -494,7 +494,7 @@ pub(crate) fn presentation_name(name: &str) -> Option<&'static str> {
 
 /// Properties that SVG 2 defines only as CSS properties: they apply from
 /// `style` attributes and stylesheets but are ignored as XML attributes.
-pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "mix-blend-mode"];
+pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "mix-blend-mode", "text-orientation"];
 
 /// Names of the CSS properties SVG treats as presentation attributes.
 pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
@@ -516,6 +516,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "font-size",
     "font-style",
     "font-weight",
+    "glyph-orientation-vertical",
     "image-rendering",
     "isolation",
     "letter-spacing",
@@ -541,12 +542,14 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-opacity",
     "stroke-width",
     "text-anchor",
+    "text-orientation",
     "transform",
     "transform-origin",
     "unicode-bidi",
     "vector-effect",
     "visibility",
     "word-spacing",
+    "writing-mode",
 ];
 
 /// All 148 CSS / SVG named colors, sorted by name.

@@ -44,7 +44,7 @@ impl Builder<'_, '_> {
         let text: String = chars.iter().map(|c| c.ch).collect();
         let levels = paragraph_levels(outliner, &text, chars.len(), &controls, style.rtl);
         let clusters = text_clusters(outliner, &text, &chars, &levels);
-        let shape = |text: &str, st: &Style, rtl: bool| -> Option<(Path, f32)> {
+        let shape = |text: &str, st: &Style, rtl: bool, orientation: TextOrientation| -> Option<(Path, f32)> {
             let req = TextRequest {
                 text,
                 font_family: &st.font_family,
@@ -52,6 +52,7 @@ impl Builder<'_, '_> {
                 font_weight: st.font_weight,
                 italic: st.italic,
                 rtl,
+                orientation,
             };
             let o = outliner.outline(&req)?;
             Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
@@ -62,6 +63,7 @@ impl Builder<'_, '_> {
             text: &text,
             shape: &shape,
             rtl: style.rtl,
+            vertical: style.vertical,
         };
 
         let mut out = Vec::new();
@@ -141,7 +143,12 @@ impl Builder<'_, '_> {
                 } else {
                     0.0
                 };
-                let glyph = (ctx.shape)(ctx.cluster_text(c, c), st, c.level % 2 == 1);
+                let glyph = (ctx.shape)(
+                    ctx.cluster_text(c, c),
+                    st,
+                    c.level % 2 == 1,
+                    TextOrientation::Horizontal,
+                );
                 (glyph, first, st.letter_spacing + separator)
             })
             .collect();
@@ -301,7 +308,7 @@ impl Builder<'_, '_> {
 
 /// Shapes a string with a style into (outline, advance).
 /// The flag asks for right-to-left shaping.
-type ShapeFn<'a> = dyn Fn(&str, &Style, bool) -> Option<(Path, f32)> + 'a;
+type ShapeFn<'a> = dyn Fn(&str, &Style, bool, TextOrientation) -> Option<(Path, f32)> + 'a;
 
 /// Maximum characters laid out per `<text>` element.
 const MAX_TEXT_CHARS: usize = 1 << 20;
@@ -470,6 +477,8 @@ struct LayoutCtx<'a> {
     shape: &'a ShapeFn<'a>,
     /// Base direction of the paragraph (the `<text>` element's).
     rtl: bool,
+    /// Vertical writing mode: the inline axis is +y.
+    vertical: bool,
 }
 
 impl LayoutCtx<'_> {
@@ -526,19 +535,46 @@ impl LayoutCtx<'_> {
             let st = &self.runs[first.run].style;
             x += first.dx;
             y += first.dy;
-            if let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st, level % 2 == 1) {
-                let mut t = Transform::translate(x, y - st.baseline_shift);
+            let (orientation, sideways) = match (self.vertical, st.orientation) {
+                (false, _) => (TextOrientation::Horizontal, false),
+                (true, GlyphOrientation::Sideways) => (TextOrientation::Horizontal, true),
+                (true, GlyphOrientation::Upright) => (TextOrientation::Upright, false),
+                (true, GlyphOrientation::Mixed) => (TextOrientation::Mixed, false),
+            };
+            if let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st, level % 2 == 1, orientation) {
+                // A positive baseline shift moves toward the over side: up
+                // in horizontal text, right in vertical text.
+                let mut t = if self.vertical {
+                    Transform::translate(x + st.baseline_shift, y)
+                } else {
+                    Transform::translate(x, y - st.baseline_shift)
+                };
+                if sideways {
+                    // Turn the horizontal run clockwise and centre it on the
+                    // vertical line (the central baseline).
+                    t = t * Transform::rotate(90.0) * Transform::translate(0.0, VERTICAL_CENTRAL * st.font_size);
+                }
                 if first.rotate != 0.0 {
                     t = t * Transform::rotate(first.rotate);
                 }
                 out.push((path.transform(&t), st.clone()));
                 let separators = group.iter().filter(|g| is_word_separator(self.first(g).ch)).count();
-                x += adv + st.letter_spacing * group.len() as f32 + st.word_spacing * separators as f32;
+                let step = adv + st.letter_spacing * group.len() as f32 + st.word_spacing * separators as f32;
+                if self.vertical {
+                    y += step;
+                } else {
+                    x += step;
+                }
             }
         }
-        let shift = anchor_shift(anchor, self.rtl, x - pen.0);
+        let (width, axis) = if self.vertical {
+            (y - pen.1, (0.0, 1.0))
+        } else {
+            (x - pen.0, (1.0, 0.0))
+        };
+        let shift = anchor_shift(anchor, self.rtl, width);
         if shift != 0.0 {
-            let t = Transform::translate(shift, 0.0);
+            let t = Transform::translate(shift * axis.0, shift * axis.1);
             for (path, _) in &mut out[mark..] {
                 *path = path.transform(&t);
             }
@@ -557,6 +593,10 @@ fn anchor_shift(anchor: Anchor, rtl: bool, width: f32) -> f32 {
         (Anchor::End, false) | (Anchor::Start, true) => -width,
     }
 }
+
+/// Distance from the alphabetic to the central baseline, in em: sideways
+/// runs in vertical text are shifted by it to centre on the line.
+const VERTICAL_CENTRAL: f32 = 0.35;
 
 /// Highest bidi embedding level (UAX #9 `max_depth` + 1); host levels
 /// above it are clamped.

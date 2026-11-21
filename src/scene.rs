@@ -813,6 +813,26 @@ pub struct TextRequest<'a> {
     /// right to left; the outline still runs from the origin to the right
     /// (`+advance`).
     pub rtl: bool,
+    /// Horizontal, or vertical (`writing-mode: vertical-rl` and friends)
+    /// with the glyph orientation to use.
+    pub orientation: TextOrientation,
+}
+
+/// How a [`TextRequest`] is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextOrientation {
+    /// Horizontal text: outlines start at the origin on the alphabetic
+    /// baseline and advance along +x. Sideways glyphs in vertical text are
+    /// requested this way and rotated by svg-flat.
+    Horizontal,
+    /// Vertical text, `text-orientation: mixed`: the host sets each glyph
+    /// upright or sideways by its Unicode vertical orientation (UAX #50).
+    /// Outlines start at the origin, are centred on the vertical line
+    /// x = 0, and advance along +y (y down); `advance` is vertical.
+    Mixed,
+    /// Vertical text with every glyph upright; laid out like `Mixed`.
+    Upright,
 }
 
 /// Glyph outlines for a run of text.
@@ -1099,6 +1119,14 @@ impl Viewport {
     }
 }
 
+/// Glyph orientation in vertical text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GlyphOrientation {
+    Mixed,
+    Upright,
+    Sideways,
+}
+
 /// `unicode-bidi` (not inherited).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum UnicodeBidi {
@@ -1145,6 +1173,10 @@ struct Style {
     /// Total `baseline-shift` of the text content element and its text
     /// ancestors, in user units, positive toward the over side.
     baseline_shift: f32,
+    /// A vertical `writing-mode` (used from the `<text>` element).
+    vertical: bool,
+    /// `text-orientation` / `glyph-orientation-vertical`.
+    orientation: GlyphOrientation,
     /// `marker-start`, `marker-mid`, `marker-end` targets (`url(...)` value).
     markers: [Option<Arc<str>>; 3],
     /// `paint-order` as indices: 0 = fill, 1 = stroke, 2 = markers.
@@ -1182,6 +1214,8 @@ impl Style {
             rtl: false,
             unicode_bidi: UnicodeBidi::Normal,
             baseline_shift: 0.0,
+            vertical: false,
+            orientation: GlyphOrientation::Mixed,
             markers: [None, None, None],
             paint_order: [0, 1, 2],
             anti_alias: true,
@@ -1666,6 +1700,24 @@ impl Builder<'_, '_> {
             Some("inherit") => parent.unicode_bidi,
             _ => UnicodeBidi::Normal,
         };
+        match p("writing-mode") {
+            Some("horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb") => s.vertical = false,
+            Some("vertical-rl" | "vertical-lr" | "tb" | "tb-rl") => s.vertical = true,
+            _ => {}
+        }
+        // The legacy property first, so `text-orientation` wins.
+        match p("glyph-orientation-vertical") {
+            Some("auto") => s.orientation = GlyphOrientation::Mixed,
+            Some("0" | "0deg") => s.orientation = GlyphOrientation::Upright,
+            Some("90" | "90deg") => s.orientation = GlyphOrientation::Sideways,
+            _ => {}
+        }
+        match p("text-orientation") {
+            Some("mixed") => s.orientation = GlyphOrientation::Mixed,
+            Some("upright") => s.orientation = GlyphOrientation::Upright,
+            Some("sideways" | "sideways-right") => s.orientation = GlyphOrientation::Sideways,
+            _ => {}
+        }
         // Not inherited, but nested text content elements add up.
         s.baseline_shift = if matches!(doc.name(id), "text" | "tspan" | "textPath") {
             let own = match p("baseline-shift") {

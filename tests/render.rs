@@ -2,7 +2,8 @@
 //! not from previously rendered output.
 
 use svg_flat::{
-    Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOutline, TextRequest,
+    Color, GlyphOutliner, Paint, Path, Point, RenderOptions, SceneCommand, SvgDocument, TextOrientation, TextOutline,
+    TextRequest,
 };
 
 fn render(svg: &str, w: u32, h: u32) -> svg_flat::Pixmap {
@@ -1892,4 +1893,74 @@ fn text_baseline_shift() {
     assert_eq!(column(21), (21..31).collect::<Vec<_>>());
     assert_eq!(column(26), (22..32).collect::<Vec<_>>());
     assert_eq!(column(31), (10..20).collect::<Vec<_>>());
+}
+
+/// Vertical requests: each cluster is a box centred on x = 0, `0.8 * size`
+/// wide (`0.6 * size` when upright is forced) and `0.8 * size` tall, with a
+/// vertical advance of `size`. Horizontal requests shape like
+/// `ClusterOutliner`.
+struct VerticalOutliner;
+
+impl GlyphOutliner for VerticalOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let fs = req.font_size;
+        let half = match req.orientation {
+            TextOrientation::Horizontal => return ClusterOutliner.outline(req),
+            TextOrientation::Upright => 0.3 * fs,
+            _ => 0.4 * fs,
+        };
+        let n = fake_clusters(req.text).len();
+        let mut path = Path::new();
+        for i in 0..n {
+            path.extend(&Path::rect(-half, i as f32 * fs, 2.0 * half, 0.8 * fs, 0.0, 0.0));
+        }
+        Some(TextOutline::new(path, fs * n as f32))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        fake_clusters(text)
+    }
+}
+
+#[test]
+fn text_vertical_writing_modes() {
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg {SVG} width="100" height="100" font-size="10">
+          <text x="50" y="10" writing-mode="tb" fill="red">ab<tspan baseline-shift="super" fill="blue">c</tspan></text>
+          <text x="80" y="60" writing-mode="vertical-rl" text-anchor="middle" letter-spacing="2" glyph-orientation-vertical="0" fill="lime">ab</text>
+          <text x="20" y="10" style="writing-mode: vertical-lr; text-orientation: sideways">ab</text>
+        </svg>"#
+    ))
+    .unwrap();
+    let opts = RenderOptions::default().glyph_outliner(Some(&VerticalOutliner));
+    let pm = doc.render_rgba_with_options(100, 100, Color::BLACK, &opts).unwrap();
+    let column = |x: u32| (0..100u32).filter(|&y| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    let row = |y: u32| (0..100u32).filter(|&x| px(&pm, x, y)[3] == 255).collect::<Vec<_>>();
+    // Mixed: boxes 46..54 wide, at y 10..18 and 20..28; "c" moves 4
+    // right (super = 0.4em toward the over side) at y 30..38.
+    assert_eq!(px(&pm, 47, 12), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 47, 22), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 47, 19)[3], 0);
+    assert_eq!(
+        row(32).into_iter().filter(|x| (40..60).contains(x)).collect::<Vec<_>>(),
+        (50..58).collect::<Vec<_>>()
+    );
+    assert_eq!(px(&pm, 51, 32), [0, 0, 255, 255]);
+    // Upright: 6 wide, advance 10 + 2; text-anchor middle along y around
+    // 60: the chunk is 24 tall, so it starts at 48.
+    assert_eq!(
+        row(50).into_iter().filter(|x| *x > 70).collect::<Vec<_>>(),
+        (77..83).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        column(80).into_iter().filter(|y| *y > 40).collect::<Vec<_>>(),
+        [48..56, 60..68].into_iter().flatten().collect::<Vec<_>>()
+    );
+    // Sideways: the horizontal run turns clockwise around the pen (20, 10)
+    // and moves 3.5 left: x 16.5..26.5, y 10..14 and 15..19.
+    assert_eq!(px(&pm, 21, 12)[3], 255);
+    assert_eq!(px(&pm, 21, 17)[3], 255);
+    assert_eq!(px(&pm, 21, 14)[3], 0);
+    assert_eq!(px(&pm, 15, 12)[3], 0);
+    assert_eq!(px(&pm, 27, 12)[3], 0);
 }
