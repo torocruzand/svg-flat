@@ -333,6 +333,10 @@ impl IRect {
         (out.x0 < out.x1 && out.y0 < out.y1).then_some(out)
     }
 
+    fn contains(&self, o: IRect) -> bool {
+        self.x0 <= o.x0 && self.y0 <= o.y0 && o.x1 <= self.x1 && o.y1 <= self.y1
+    }
+
     fn to_rect(self) -> Rect {
         Rect {
             x0: self.x0 as f32,
@@ -1355,49 +1359,93 @@ impl Renderer<'_> {
 
     /// Builds a clip mask over `rect`: the union of all clip shapes,
     /// intersected with a nested clip if any.
+    ///
+    /// Work tracks each shape's own area, not the clip's: a shape is
+    /// scanned only over its device bounds, and skipped outright when every
+    /// row it touches is already fully covered (a run per row records the
+    /// covered pixels). Without this a clip of many large shapes costs
+    /// shapes × clip area.
     fn clip_mask(&mut self, clip: &ClipPath, rect: IRect, depth: usize) -> Vec<u8> {
         let mut acc = vec![0f32; rect.area()];
-        let mut own_cache: Option<(Arc<ClipPath>, Vec<u8>)> = None;
+        // Per row, absolute `[x0, x1)` of a run whose coverage is exactly 1.
+        let mut full = vec![(0usize, 0usize); rect.h()];
+        let mut own_cache: Option<(Arc<ClipPath>, IRect, Vec<u8>)> = None;
         let cull = rect.to_rect().outset(1.0);
         for shape in &clip.shapes {
             if self.cancelled() {
                 break;
             }
+            if shape.clip.is_some() && depth >= MAX_CLIP_NESTING {
+                continue;
+            }
+            // Device bounds (control polygon, grown by a pixel for
+            // anti-aliasing), narrowed by the shape's own clip.
+            let mut bounds = device_bounds(&shape.path, &shape.transform);
+            if let Some(c) = &shape.clip {
+                bounds = bounds.and_then(|b| b.intersection(&clip_bounds(c, depth + 1)?));
+            }
+            let Some(bounds) = bounds else { continue };
+            // The skip test uses the exact pixel bounds (only pixels the
+            // geometry touches get coverage); the scan keeps a margin for
+            // rounding in flattening.
+            let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
+                continue;
+            };
+            let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
+                full[tight.y0 - rect.y0..tight.y1 - rect.y0]
+                    .iter()
+                    .all(|&(a, b)| a <= tight.x0 && tight.x1 <= b)
+            });
+            if covered {
+                continue;
+            }
             let polys = shape
                 .path
                 .transform(&shape.transform)
                 .flatten_culled(self.tol, Some(cull));
-            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), rect) {
+            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
                 continue;
             }
-            let edges = core::mem::take(&mut self.edges);
-            let mut crossings = core::mem::take(&mut self.crossings);
+            drop(polys);
             // A shape with its own clip contributes only inside it. Children
-            // usually share one clip, so the last mask is reused.
-            let own: Option<&[u8]> = match &shape.clip {
+            // usually share one clip, so the last mask is reused when it
+            // covers this shape.
+            let own: Option<(IRect, &[u8])> = match &shape.clip {
                 None => None,
-                Some(_) if depth >= MAX_CLIP_NESTING => {
-                    self.edges = edges;
-                    self.crossings = crossings;
-                    continue;
-                }
                 Some(c) => {
-                    if !own_cache.as_ref().is_some_and(|(k, _)| Arc::ptr_eq(k, c)) {
-                        let m = self.clip_mask(c, rect, depth + 1);
-                        own_cache = Some((Arc::clone(c), m));
+                    let reuse = own_cache
+                        .as_ref()
+                        .is_some_and(|(k, r, _)| Arc::ptr_eq(k, c) && r.contains(sb));
+                    if !reuse {
+                        let edges = core::mem::take(&mut self.edges);
+                        let m = self.clip_mask(c, sb, depth + 1);
+                        self.edges = edges;
+                        own_cache = Some((Arc::clone(c), sb, m));
                     }
-                    own_cache.as_ref().map(|(_, m)| m.as_slice())
+                    own_cache.as_ref().map(|(_, r, m)| (*r, m.as_slice()))
                 }
             };
-            let _ = scan(&edges, &mut crossings, shape.rule, rect, self.cancel, |y, x0, row| {
+            let edges = core::mem::take(&mut self.edges);
+            let mut crossings = core::mem::take(&mut self.crossings);
+            let _ = scan(&edges, &mut crossings, shape.rule, sb, self.cancel, |y, x0, row| {
                 let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
-                let cells = acc[base..base + row.len()].iter_mut().zip(row);
+                let Some(cells) = acc.get_mut(base..base + row.len()) else {
+                    return;
+                };
                 match own {
-                    None => cells.for_each(|(m, &c)| *m = *m + c - *m * c),
-                    Some(k) => cells.zip(&k[base..base + row.len()]).for_each(|((m, &c), &k)| {
-                        let c = c * k as f32 / 255.0;
-                        *m = *m + c - *m * c;
-                    }),
+                    None => cells.iter_mut().zip(row).for_each(|(m, &c)| union_cov(m, c)),
+                    Some((kr, k)) => {
+                        let kb = (y - kr.y0) * kr.w() + (x0 - kr.x0);
+                        let Some(k) = k.get(kb..kb + row.len()) else { return };
+                        cells
+                            .iter_mut()
+                            .zip(row)
+                            .zip(k)
+                            .for_each(|((m, &c), &k)| union_cov(m, c * k as f32 / 255.0));
+                    }
+                }
+                if let Some(run) = full.get_mut(y - rect.y0) {
+                    extend_full_run(run, cells, x0);
                 }
             });
             self.edges = edges;
@@ -1416,6 +1464,46 @@ impl Renderer<'_> {
         acc.into_iter()
             .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
             .collect()
+    }
+}
+
+/// Coverage at or above which a clip pixel counts as fully covered. The
+/// union of partial coverages only approaches 1 (and may stall just below
+/// it in `f32`), so it snaps to exactly 1 here; the change is below a
+/// sixteenth of an 8-bit step.
+const FULL_COVERAGE: f32 = 1.0 - 1.0 / 4096.0;
+
+/// Adds coverage `c` to `m` (union of independent coverages). Covered
+/// pixels become exactly 1, so they are recognisable.
+#[inline]
+fn union_cov(m: &mut f32, c: f32) {
+    if *m >= 1.0 {
+        return;
+    }
+    let v = if c >= 1.0 { 1.0 } else { *m + c - *m * c };
+    *m = if v >= FULL_COVERAGE { 1.0 } else { v };
+}
+
+/// Grows a row's fully covered run `[run.0, run.1)` with the covered runs
+/// found in `cells` (absolute x of `cells[0]` is `x0`): a run touching the
+/// current one is merged, a longer disjoint one replaces it.
+fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
+    let mut i = 0;
+    while i < cells.len() {
+        if cells[i] < 1.0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < cells.len() && cells[i] >= 1.0 {
+            i += 1;
+        }
+        let (a, b) = (x0 + s, x0 + i);
+        if a <= run.1 && b >= run.0 && run.0 < run.1 {
+            *run = (run.0.min(a), run.1.max(b));
+        } else if b - a > run.1 - run.0 {
+            *run = (a, b);
+        }
     }
 }
 

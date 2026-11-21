@@ -1410,6 +1410,53 @@ fn clip_path_on_clip_path_children() {
 }
 
 #[test]
+fn clip_children_alternating_own_clips() {
+    // Children alternate between two user-space clips (top half, left
+    // half) at different positions, so each own clip is rendered over a
+    // different part of the canvas.
+    let svg = r##"<svg width="20" height="20"><clipPath id="a"><rect width="20" height="10"/></clipPath><clipPath id="b"><rect width="10" height="20"/></clipPath><clipPath id="c"><rect width="4" height="20" clip-path="url(#a)"/><rect x="16" width="4" height="20" clip-path="url(#b)"/><rect x="6" width="4" height="20" clip-path="url(#a)"/><rect y="16" width="20" height="4" clip-path="url(#b)"/><rect x="2" width="1" height="20"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"##;
+    let pm = render(svg, 20, 20);
+    let inside = [(1, 1), (7, 5), (3, 18), (9, 17), (2, 12)];
+    let outside = [(1, 15), (17, 5), (7, 15), (5, 5), (15, 18), (12, 2)];
+    for (x, y) in inside {
+        assert_eq!(px(&pm, x, y)[3], 255, "({x}, {y})");
+    }
+    for (x, y) in outside {
+        assert_eq!(px(&pm, x, y)[3], 0, "({x}, {y})");
+    }
+}
+
+#[test]
+fn clip_of_many_overlapping_shapes_is_their_union() {
+    // Repeated shapes with fractional edges: the union saturates instead
+    // of creeping towards full coverage, and anti-aliased edges match a
+    // single copy of the shape.
+    let mut many = String::from(r#"<svg width="20" height="20"><clipPath id="c">"#);
+    for _ in 0..200 {
+        many.push_str(r#"<rect x="2.25" y="3.5" width="10" height="10"/>"#);
+    }
+    many.push_str(
+        r#"<rect x="15" width="3" height="20"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"#,
+    );
+    let pm = render(&many, 20, 20);
+    assert_eq!(px(&pm, 5, 8)[3], 255);
+    assert_eq!(px(&pm, 16, 1)[3], 255);
+    assert_eq!(px(&pm, 13, 8)[3], 0);
+    assert_eq!(px(&pm, 5, 1)[3], 0);
+    // Edge pixels: one copy covers 0.75 (x) and 0.5 (y); 200 copies union
+    // to full coverage, as a browser's union of identical geometry is the
+    // geometry itself only up to anti-aliasing.
+    let one = render(
+        r#"<svg width="20" height="20"><clipPath id="c"><rect x="2.25" y="3.5" width="10" height="10"/></clipPath><rect width="20" height="20" clip-path="url(#c)"/></svg>"#,
+        20,
+        20,
+    );
+    assert!(px(&one, 2, 8)[3].abs_diff(191) <= 1);
+    assert!(px(&one, 5, 3)[3].abs_diff(128) <= 1);
+    assert!(px(&pm, 2, 8)[3] >= px(&one, 2, 8)[3]);
+}
+
+#[test]
 fn untyped_data_uri_svg_image_is_sniffed() {
     let inner = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10'/%3E%3C/svg%3E";
     for uri in [format!("data:,{inner}"), format!("data:image/svg+xml,{inner}")] {

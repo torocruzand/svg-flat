@@ -1,5 +1,9 @@
 //! Malformed, malicious and edge-case input: must return errors, never panic.
 
+mod common;
+
+use common::timed;
+use std::sync::atomic::{AtomicBool, Ordering};
 use svg_flat::{Color, ParseOptions, RenderLimits, RenderOptions, SvgDocument, SvgError};
 
 #[test]
@@ -399,4 +403,57 @@ fn filter_edge_bleed_respects_memory_limits() {
     let budget = 32 * 32 * 512;
     assert_eq!(alpha(&heavy, budget, 20), 255);
     assert_eq!(alpha(&heavy, budget, 24), 0);
+}
+
+/// A `<clipPath>` of thousands of canvas-sized shapes used to cost
+/// shapes × clip area (seconds at 1024 px). Shapes inside rows that are
+/// already fully covered are now skipped, including shapes with fractional
+/// edges whose coverage only approaches 1.
+#[test]
+fn clip_with_many_large_shapes_is_fast() {
+    for x in ["0", "0.3", "0.123"] {
+        let mut s = String::from(r#"<svg viewBox="0 0 512 512"><clipPath id="c">"#);
+        for _ in 0..6000 {
+            s.push_str(&format!(r#"<rect x="{x}" width="500" height="512"/>"#));
+        }
+        s.push_str(r#"</clipPath><rect width="512" height="512" fill="green" clip-path="url(#c)"/></svg>"#);
+        let doc = SvgDocument::parse(&s).unwrap();
+        let t = std::time::Instant::now();
+        let pm = timed(|| doc.render_rgba(512, 512, Color::BLACK));
+        // The old cost was ~1.5 G pixel visits here; well under a second now
+        // even in debug builds.
+        assert!(t.elapsed() < common::time_bound() / 10, "x={x}: {:?}", t.elapsed());
+        assert_eq!(pm.pixel(250, 250).unwrap().a, 255);
+        assert_eq!(pm.pixel(505, 250).unwrap().a, 0);
+    }
+}
+
+/// Clip shapes that never saturate (their own clip covers almost nothing)
+/// still cost their area each; cancellation must stop them.
+#[test]
+fn many_shape_clip_is_cancellable() {
+    let mut s = String::from(
+        r#"<svg viewBox="0 0 1024 1024"><clipPath id="dots"><rect width="0.2" height="0.2"/><rect x="1023.8" y="1023.8" width="0.2" height="0.2"/></clipPath><clipPath id="c">"#,
+    );
+    for _ in 0..10_000 {
+        s.push_str(r#"<rect width="1024" height="1024" clip-path="url(#dots)"/>"#);
+    }
+    s.push_str(r#"</clipPath><rect width="1024" height="1024" clip-path="url(#c)"/></svg>"#);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let cancel = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let opts = RenderOptions::default().cancel(Some(&cancel));
+            let t = std::time::Instant::now();
+            (
+                doc.render_rgba_with_options(1024, 1024, Color::BLACK, &opts),
+                t.elapsed(),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cancel.store(true, Ordering::Relaxed);
+        worker.join().unwrap()
+    });
+    assert_eq!(result.0, Err(SvgError::Cancelled));
+    assert!(result.1 < common::time_bound() / 10, "took {:?}", result.1);
 }
