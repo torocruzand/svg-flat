@@ -1712,3 +1712,98 @@ fn blur_at_the_canvas_edge_includes_offscreen_content() {
         }
     }
 }
+
+/// A cluster-aware fake shaper: combining marks (U+0300..U+036F) and ZWJ
+/// sequences join the previous character's cluster; every cluster is a
+/// `size/2` wide box with advance `size/2`.
+struct ClusterOutliner;
+
+fn fake_clusters(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = None;
+    for (i, ch) in text.char_indices() {
+        let joins = matches!(ch, '\u{300}'..='\u{36f}' | '\u{200d}') || prev == Some('\u{200d}');
+        if !joins {
+            out.push(i);
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+impl GlyphOutliner for ClusterOutliner {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let w = req.font_size / 2.0;
+        let mut path = Path::new();
+        let starts = fake_clusters(req.text);
+        for (i, &s) in starts.iter().enumerate() {
+            if !req.text[s..].starts_with([' ', '\u{a0}']) {
+                path.extend(&Path::rect(
+                    i as f32 * w,
+                    -req.font_size,
+                    w * 0.8,
+                    req.font_size,
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
+        Some(TextOutline::new(path, w * starts.len() as f32))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        fake_clusters(text)
+    }
+}
+
+fn cluster_opts() -> RenderOptions<'static> {
+    RenderOptions::default().glyph_outliner(Some(&ClusterOutliner))
+}
+
+#[test]
+fn text_positions_apply_per_cluster() {
+    // "e + combining acute" is one cluster: the x value of the mark is
+    // consumed but ignored (SVG 2), so "b" takes the third value. A ZWJ
+    // emoji sequence is 5 UTF-16 code units and one cluster.
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"40\">\
+           <text x=\"10 30 50\" y=\"15\" font-size=\"10\" fill=\"red\">e\u{301}b</text>\
+           <text x=\"0 10 20 30 40 60\" y=\"35\" font-size=\"10\" fill=\"blue\">\u{1f469}\u{200d}\u{1f4bb}c</text>\
+         </svg>"
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &cluster_opts())
+        .unwrap();
+    assert_eq!(px(&pm, 11, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 31, 10)[3], 0, "the mark is not moved to x=30");
+    assert_eq!(px(&pm, 51, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 30), [0, 0, 255, 255]);
+    for x in [11, 21, 31, 41] {
+        assert_eq!(px(&pm, x, 30)[3], 0, "no glyph at {x}");
+    }
+    assert_eq!(px(&pm, 61, 30), [0, 0, 255, 255]);
+}
+
+#[test]
+fn text_spacing_counts_clusters_and_word_separators() {
+    let doc = SvgDocument::parse(&format!(
+        "<svg {SVG} width=\"100\" height=\"40\">\
+           <text x=\"10\" y=\"15\" font-size=\"10\" letter-spacing=\"3\" fill=\"red\">e\u{301}e\u{301}b</text>\
+           <text x=\"10\" y=\"35\" font-size=\"10\" word-spacing=\"20\" fill=\"blue\">a\u{a0}b\u{1361}c</text>\
+         </svg>"
+    ))
+    .unwrap();
+    let pm = doc
+        .render_rgba_with_options(100, 40, Color::BLACK, &cluster_opts())
+        .unwrap();
+    // Clusters at 10, 18, 26 (advance 5 + spacing 3), not 10, 16, …
+    assert_eq!(px(&pm, 19, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 27, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 25, 10)[3], 0);
+    // a at 10; NBSP at 15 advances 5 + 20; b at 40; U+1361 at 45; c at 70.
+    assert_eq!(px(&pm, 41, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 71, 30), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 21, 30)[3], 0);
+    assert_eq!(px(&pm, 66, 30)[3], 0);
+}

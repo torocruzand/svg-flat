@@ -7,9 +7,11 @@ impl Builder<'_, '_> {
     /// Lays out a `<text>` element into positioned outlines (paths in the
     /// text element's user space, each with the style of its run).
     ///
-    /// Consecutive characters without individual positioning, rotation or
+    /// Text is laid out in grapheme clusters (from the outliner), so a
+    /// cluster's characters are never shaped or positioned apart.
+    /// Consecutive clusters without individual positioning, rotation or
     /// spacing are shaped as one run (keeping kerning and ligatures); the
-    /// others are shaped one character at a time.
+    /// others are shaped one cluster at a time.
     pub(super) fn text_paths(&self, id: NodeId, style: &Style, vp: Viewport) -> Vec<(Path, Style)> {
         let Some(outliner) = self.outliner else {
             return Vec::new();
@@ -27,6 +29,8 @@ impl Builder<'_, '_> {
             }
         }
         let TextCollect { runs, chars, .. } = layout;
+        let text: String = chars.iter().map(|c| c.ch).collect();
+        let clusters = text_clusters(outliner, &text, &chars);
         let shape = |text: &str, st: &Style| -> Option<(Path, f32)> {
             let req = TextRequest {
                 text,
@@ -38,85 +42,57 @@ impl Builder<'_, '_> {
             let o = outliner.outline(&req)?;
             Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
         };
+        let ctx = LayoutCtx {
+            runs: &runs,
+            chars: &chars,
+            text: &text,
+            shape: &shape,
+        };
 
         let mut out = Vec::new();
-        let mut chunk: Vec<(Path, usize)> = Vec::new();
-        let mut chunk_start = 0.0f32;
         let (mut pen_x, mut pen_y) = (0.0f32, 0.0f32);
-        let flush = |chunk: &mut Vec<(Path, usize)>, width: f32, out: &mut Vec<(Path, Style)>| {
-            let Some(&(_, first_run)) = chunk.first() else { return };
-            let shift = match runs[first_run].style.anchor {
-                Anchor::Start => 0.0,
-                Anchor::Middle => -width / 2.0,
-                Anchor::End => -width,
-            };
-            for (path, run) in chunk.drain(..) {
-                out.push((
-                    path.transform(&Transform::translate(shift, 0.0)),
-                    runs[run].style.clone(),
-                ));
-            }
-        };
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            let run = &runs[c.run];
+        let mut k = 0;
+        while let Some(cluster) = clusters.get(k) {
+            let first = ctx.first(cluster);
+            let run = &runs[first.run];
+            let same_run = |c: &Cluster| ctx.first(c).run == first.run;
             if let Some(tp) = run.path {
-                // All characters of this textPath run are placed along the path.
-                let mut j = i;
-                while j < chars.len() && chars[j].run == c.run {
-                    j += 1;
-                }
-                flush(&mut chunk, pen_x - chunk_start, &mut out);
-                if let Some((end_x, end_y)) = self.place_on_path(tp, &chars[i..j], run, vp, &shape, &mut out) {
+                // All clusters of this textPath run are placed along the path.
+                let m = k + clusters[k..].iter().take_while(|c| same_run(c)).count();
+                if let Some((end_x, end_y)) = self.place_on_path(tp, &ctx, &clusters[k..m], run, vp, &mut out) {
                     pen_x = end_x;
                     pen_y = end_y;
                 }
-                chunk_start = pen_x;
-                i = j;
+                k = m;
                 continue;
             }
-            if c.x.is_some() || c.y.is_some() {
-                flush(&mut chunk, pen_x - chunk_start, &mut out);
-                pen_x = c.x.unwrap_or(pen_x);
-                pen_y = c.y.unwrap_or(pen_y);
-                chunk_start = pen_x;
-            }
-            pen_x += c.dx;
-            pen_y += c.dy;
-            let st = &run.style;
-            let spaced = st.letter_spacing != 0.0 || st.word_spacing != 0.0;
-            let mut j = i + 1;
-            if c.rotate == 0.0 && !spaced {
-                while j < chars.len() && chars[j].run == c.run && chars[j].is_plain() {
-                    j += 1;
-                }
-            }
-            let text: String = chars[i..j].iter().map(|c| c.ch).collect();
-            if let Some((path, adv)) = shape(&text, st) {
-                let mut t = Transform::translate(pen_x, pen_y);
-                if c.rotate != 0.0 {
-                    t = t * Transform::rotate(c.rotate);
-                }
-                chunk.push((path.transform(&t), c.run));
-                let spaces = text.chars().filter(|ch| *ch == ' ').count() as f32;
-                pen_x += adv + st.letter_spacing * (j - i) as f32 + st.word_spacing * spaces;
-            }
-            i = j;
+            // A text chunk runs up to the next absolutely positioned cluster.
+            let m = k
+                + 1
+                + clusters[k + 1..]
+                    .iter()
+                    .take_while(|c| {
+                        let f = ctx.first(c);
+                        f.x.is_none() && f.y.is_none() && runs[f.run].path.is_none()
+                    })
+                    .count();
+            pen_x = first.x.unwrap_or(pen_x);
+            pen_y = first.y.unwrap_or(pen_y);
+            (pen_x, pen_y) = ctx.layout_chunk(&clusters[k..m], (pen_x, pen_y), &mut out);
+            k = m;
         }
-        flush(&mut chunk, pen_x - chunk_start, &mut out);
         out
     }
 
-    /// Places a run of characters along a `<textPath>`. Returns the final
-    /// pen position, or `None` if the path is missing.
+    /// Places a run of clusters along a `<textPath>`. Returns the final pen
+    /// position, or `None` if the path is missing.
     fn place_on_path(
         &self,
         text_path: NodeId,
-        chars: &[TextChar],
+        ctx: &LayoutCtx<'_>,
+        clusters: &[Cluster],
         run: &TextRun,
         vp: Viewport,
-        shape: &ShapeFn<'_>,
         out: &mut Vec<(Path, Style)>,
     ) -> Option<(f32, f32)> {
         let doc = self.doc;
@@ -138,15 +114,21 @@ impl Builder<'_, '_> {
             .attr(text_path, "startOffset")
             .and_then(Length::parse)
             .map_or(0.0, |l| l.resolve(st.font_size, total));
-        // Shape every character first (needed for text-anchor).
-        let glyphs: Vec<(Option<(Path, f32)>, &TextChar)> =
-            chars.iter().map(|c| (shape(&c.ch.to_string(), st), c)).collect();
-        let width: f32 = glyphs
+        // Shape every cluster first (needed for text-anchor).
+        let glyphs: Vec<_> = clusters
             .iter()
-            .map(|(g, c)| {
-                g.as_ref().map_or(0.0, |g| g.1) + st.letter_spacing + if c.ch == ' ' { st.word_spacing } else { 0.0 }
+            .map(|c| {
+                let first = ctx.first(c);
+                let spacing = st.letter_spacing
+                    + if is_word_separator(first.ch) {
+                        st.word_spacing
+                    } else {
+                        0.0
+                    };
+                ((ctx.shape)(ctx.cluster_text(c, c), st), first, spacing)
             })
-            .sum();
+            .collect();
+        let width: f32 = glyphs.iter().map(|(g, _, s)| g.as_ref().map_or(0.0, |g| g.1) + s).sum();
         let mut along = start
             + match st.anchor {
                 Anchor::Start => 0.0,
@@ -155,7 +137,7 @@ impl Builder<'_, '_> {
             };
         let mut offset_y = 0.0f32;
         let mut last = None;
-        for (g, c) in glyphs {
+        for (g, c, spacing) in glyphs {
             along += c.dx;
             offset_y += c.dy;
             let Some((path, adv)) = g else { continue };
@@ -170,7 +152,7 @@ impl Builder<'_, '_> {
                 out.push((path.transform(&t), st.clone()));
                 last = Some(t.apply(Point::new(adv, 0.0)));
             }
-            along += adv + st.letter_spacing + if c.ch == ' ' { st.word_spacing } else { 0.0 };
+            along += adv + spacing;
         }
         last.map(|p| (p.x, p.y))
     }
@@ -203,7 +185,7 @@ impl Builder<'_, '_> {
             })
         };
         let ctx = PositionLists {
-            start: acc.chars.len(),
+            start: acc.units,
             x: list("x", vp.w),
             y: list("y", vp.h),
             dx: list("dx", vp.w),
@@ -242,7 +224,8 @@ impl Builder<'_, '_> {
                     } else {
                         acc.prev_space = false;
                     }
-                    let i = acc.chars.len();
+                    // Lists index addressable characters in UTF-16 code units (SVG 2).
+                    let i = acc.units;
                     let pick = |f: fn(&PositionLists) -> &Vec<f32>| {
                         acc.lists.iter().rev().find_map(|l| f(l).get(i - l.start).copied())
                     };
@@ -265,6 +248,7 @@ impl Builder<'_, '_> {
                         dy: pick(|l| &l.dy).unwrap_or(0.0),
                         rotate,
                     });
+                    acc.units = acc.units.saturating_add(ch.len_utf16());
                 }
             } else if matches!(doc.name(c), "tspan" | "textPath") {
                 if doc.prop(c, "display") == Some("none") || !self.conditions_pass(c) {
@@ -323,7 +307,8 @@ impl TextChar {
     }
 }
 
-/// Positioning lists of one element, indexed from its first character.
+/// Positioning lists of one element, indexed in UTF-16 code units from its
+/// first character.
 struct PositionLists {
     start: usize,
     x: Vec<f32>,
@@ -339,6 +324,8 @@ struct TextCollect {
     chars: Vec<TextChar>,
     lists: Vec<PositionLists>,
     prev_space: bool,
+    /// UTF-16 code units collected so far (positioning list index).
+    units: usize,
 }
 
 /// Arc-length parameterisation of a flattened path (for `<textPath>`).
@@ -390,5 +377,131 @@ impl PathMeasure {
         };
         let dir = b - a;
         Some((a.lerp(b, k), dir.y.atan2(dir.x).to_degrees()))
+    }
+}
+
+/// Characters CSS Text 3 treats as word separators for `word-spacing`.
+fn is_word_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\u{a0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039f}' | '\u{1091f}'
+    )
+}
+
+/// A grapheme cluster: half-open char and byte ranges into the laid-out
+/// text. Its first character carries its positioning.
+#[derive(Clone, Copy, Debug)]
+struct Cluster {
+    chars: (usize, usize),
+    bytes: (usize, usize),
+}
+
+/// Splits the laid-out text into grapheme clusters at the outliner's
+/// boundaries and wherever the run (style) changes. The boundaries are
+/// untrusted: only the first `text.len() + 2` are read, and those out of
+/// range, inside a `char`, duplicated or unsorted are sorted out, so a
+/// hostile host costs O(n log n) at most.
+fn text_clusters(outliner: &dyn GlyphOutliner, text: &str, chars: &[TextChar]) -> Vec<Cluster> {
+    let mut bounds: Vec<usize> = outliner
+        .grapheme_boundaries(text)
+        .into_iter()
+        .take(text.len().saturating_add(2))
+        .filter(|&b| b > 0 && b < text.len() && text.is_char_boundary(b))
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut bounds = bounds.into_iter().peekable();
+    let mut out: Vec<Cluster> = Vec::new();
+    let mut prev_run = None;
+    for (i, ((off, ch), c)) in text.char_indices().zip(chars).enumerate() {
+        while bounds.next_if(|&b| b < off).is_some() {}
+        let at_bound = bounds.next_if_eq(&off).is_some();
+        let end = off + ch.len_utf8();
+        match out.last_mut() {
+            Some(last) if !at_bound && prev_run == Some(c.run) => {
+                last.chars.1 = i + 1;
+                last.bytes.1 = end;
+            }
+            _ => out.push(Cluster {
+                chars: (i, i + 1),
+                bytes: (off, end),
+            }),
+        }
+        prev_run = Some(c.run);
+    }
+    out
+}
+
+/// Shared state for laying out the clusters of one `<text>` element.
+struct LayoutCtx<'a> {
+    runs: &'a [TextRun],
+    chars: &'a [TextChar],
+    text: &'a str,
+    shape: &'a ShapeFn<'a>,
+}
+
+impl LayoutCtx<'_> {
+    /// The cluster's first character, which carries its positioning (SVG 2
+    /// ignores the values given to the rest of a typographic character).
+    fn first(&self, c: &Cluster) -> TextChar {
+        self.chars[c.chars.0]
+    }
+
+    /// The text from the start of `a` to the end of `b`.
+    fn cluster_text(&self, a: &Cluster, b: &Cluster) -> &str {
+        self.text.get(a.bytes.0..b.bytes.1).unwrap_or("")
+    }
+
+    /// Lays out one text chunk (clusters up to the next absolute position)
+    /// from `pen`, applies its `text-anchor` and returns the end pen.
+    fn layout_chunk(&self, clusters: &[Cluster], pen: (f32, f32), out: &mut Vec<(Path, Style)>) -> (f32, f32) {
+        let Some(head) = clusters.first() else { return pen };
+        let anchor = self.runs[self.first(head).run].style.anchor;
+        let (mut x, mut y) = pen;
+        let mark = out.len();
+        let mut k = 0;
+        while let Some(c) = clusters.get(k) {
+            let first = self.first(c);
+            let st = &self.runs[first.run].style;
+            x += first.dx;
+            y += first.dy;
+            let spaced = st.letter_spacing != 0.0 || st.word_spacing != 0.0;
+            let mut m = k + 1;
+            if first.rotate == 0.0 && !spaced {
+                m += clusters[m..]
+                    .iter()
+                    .take_while(|n| {
+                        let f = self.first(n);
+                        f.run == first.run && f.is_plain()
+                    })
+                    .count();
+            }
+            let group = &clusters[k..m];
+            if let Some(last) = group.last()
+                && let Some((path, adv)) = (self.shape)(self.cluster_text(c, last), st)
+            {
+                let mut t = Transform::translate(x, y);
+                if first.rotate != 0.0 {
+                    t = t * Transform::rotate(first.rotate);
+                }
+                out.push((path.transform(&t), st.clone()));
+                let separators = group.iter().filter(|g| is_word_separator(self.first(g).ch)).count();
+                x += adv + st.letter_spacing * group.len() as f32 + st.word_spacing * separators as f32;
+            }
+            k = m;
+        }
+        let width = x - pen.0;
+        let shift = match anchor {
+            Anchor::Start => 0.0,
+            Anchor::Middle => -width / 2.0,
+            Anchor::End => -width,
+        };
+        if shift != 0.0 {
+            let t = Transform::translate(shift, 0.0);
+            for (path, _) in &mut out[mark..] {
+                *path = path.transform(&t);
+            }
+        }
+        (x, y)
     }
 }
