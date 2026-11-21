@@ -271,7 +271,11 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         tiles: HashMap::new(),
         floor: 0,
         nesting: 0,
-        threads: opts.threads.clamp(1, MAX_THREADS),
+        threads: if THREADS_SUPPORTED {
+            opts.threads.clamp(1, MAX_THREADS)
+        } else {
+            1
+        },
     };
     let base = r.render_isolated(commands, view, world)?;
     let Some(base) = base else {
@@ -324,6 +328,20 @@ const MIN_PARALLEL_PIXELS: usize = 1 << 16;
 /// thread has not started (or could not be created), so the work always
 /// completes. Returns the first error in job order.
 fn run_jobs<T: Send>(jobs: Vec<T>, f: impl Fn(T) -> Result<(), SvgError> + Sync) -> Result<(), SvgError> {
+    run_jobs_with(jobs, f, THREADS_SUPPORTED)
+}
+
+/// Whether the target can start threads. On `wasm32-unknown-unknown`
+/// (no atomics) `std::thread` always fails, so threads are not even tried.
+const THREADS_SUPPORTED: bool = !cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
+/// [`run_jobs`], spawning threads only when `spawn` is set (tests use
+/// `false` to take the path where every spawn fails).
+fn run_jobs_with<T: Send>(
+    jobs: Vec<T>,
+    f: impl Fn(T) -> Result<(), SvgError> + Sync,
+    spawn: bool,
+) -> Result<(), SvgError> {
     if jobs.len() <= 1 {
         return jobs.into_iter().try_for_each(f);
     }
@@ -339,8 +357,10 @@ fn run_jobs<T: Send>(jobs: Vec<T>, f: impl Fn(T) -> Result<(), SvgError> + Sync)
         }
     };
     std::thread::scope(|scope| {
-        for i in 1..slots.len() {
-            // A thread that cannot be created leaves its job to this one.
+        // `Builder::spawn_scoped` reports failure instead of panicking
+        // (as `Scope::spawn` would); a thread that cannot be created leaves
+        // its job to this one.
+        for i in (1..slots.len()).filter(|_| spawn) {
             let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(i));
         }
         for i in 0..slots.len() {
@@ -2797,6 +2817,31 @@ mod tests {
         let png = pm.encode_png();
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn jobs_complete_when_threads_cannot_start() {
+        use std::sync::atomic::AtomicUsize;
+        for spawn in [false, true] {
+            let done = AtomicUsize::new(0);
+            let jobs: Vec<usize> = (0..9).collect();
+            let r = run_jobs_with(
+                jobs,
+                |i| {
+                    done.fetch_add(1, Ordering::Relaxed);
+                    if i == 4 || i == 7 {
+                        Err(SvgError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                spawn,
+            );
+            // Every job runs exactly once, and the error is reported.
+            assert_eq!(done.load(Ordering::Relaxed), 9);
+            assert_eq!(r, Err(SvgError::Cancelled));
+        }
+        assert_eq!(run_jobs_with(vec![1, 2, 3], |_| Ok(()), false), Ok(()));
     }
 
     #[test]
