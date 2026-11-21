@@ -44,7 +44,7 @@ fn path_data(r: &mut Rng) -> String {
 
 fn attrs(r: &mut Rng, tag: &str) -> String {
     let mut a = String::new();
-    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "targetX"];
+    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
         let val = match name {
@@ -68,6 +68,13 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
             "gradientUnits" | "clipPathUnits" => r.pick(&["userSpaceOnUse", "objectBoundingBox", "x"]).to_string(),
             "spreadMethod" => r.pick(&["pad", "reflect", "repeat"]).to_string(),
             "class" => r.pick(&["a", "b", "a b", ""]).to_string(),
+            "direction" => r.pick(&["rtl", "ltr", "x"]).to_string(),
+            "unicode-bidi" => r.pick(&["embed", "isolate", "bidi-override", "isolate-override", "plaintext", "normal"]).to_string(),
+            "writing-mode" => r.pick(&["tb", "vertical-rl", "vertical-lr", "lr"]).to_string(),
+            "glyph-orientation-vertical" => r.pick(&["0", "90", "auto", "45"]).to_string(),
+            "baseline-shift" => r.pick(&["sub", "super", "50%", "-1e38", "3em"]).to_string(),
+            "text-decoration" => r.pick(&["underline", "overline line-through", "none", "blink"]).to_string(),
+            "xml:space" => "preserve".to_string(),
             _ => num(r),
         };
         let _ = write!(a, " {name}=\"{}\"", val.replace('"', "'"));
@@ -98,7 +105,7 @@ fn element(r: &mut Rng, out: &mut String, depth: usize) {
     }
     let _ = write!(out, "<{tag}{a}>");
     for _ in 0..r.below(5) {
-        if r.chance(15) { out.push_str(r.pick(&["text &amp; ", "&#x41;", "&#0;", "&bogus;", "<![CDATA[x]]>", "<!-- c -->"])); }
+        if r.chance(15) { out.push_str(r.pick(&["text &amp; ", "\u{5d0}\u{5d1} a\u{301}", "\u{1f469}\u{200d}\u{1f4bb}\u{a0}x", "&#x41;", "&#0;", "&bogus;", "<![CDATA[x]]>", "<!-- c -->"])); }
         element(r, out, depth + 1);
     }
     let _ = write!(out, "</{tag}>");
@@ -131,6 +138,41 @@ fn mutate(r: &mut Rng, s: &str) -> Vec<u8> {
 /// Inputs slower than this are saved and fail the run.
 const SLOW: Duration = Duration::from_secs(2);
 
+/// A fake shaper whose Unicode answers are sometimes garbage: it drives
+/// text layout (clusters, bidi, vertical runs, decorations).
+struct FuzzOutliner;
+
+impl svg_flat::GlyphOutliner for FuzzOutliner {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        let n = req.text.chars().count() as f32;
+        let fs = req.font_size;
+        let advance = if req.text.contains('x') { f32::NAN } else { n * fs / 2.0 };
+        Some(svg_flat::TextOutline::new(svg_flat::Path::rect(0.0, -fs, n * fs / 2.0, fs, 0.0, 0.0), advance))
+    }
+
+    fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
+        let mut b: Vec<usize> = text
+            .char_indices()
+            .filter(|(_, c)| !matches!(c, '\u{300}'..='\u{36f}' | '\u{200d}'))
+            .map(|(i, _)| i)
+            .collect();
+        if text.len().is_multiple_of(3) {
+            b.reverse();
+            b.extend([usize::MAX, text.len() + 7, 1, 1]);
+        }
+        b
+    }
+
+    fn bidi_levels(&self, text: &str, rtl: bool) -> Vec<u8> {
+        let levels = text.chars().map(|c| match c {
+            '\u{5d0}'..='\u{5ea}' => 1 | u8::from(rtl),
+            '\u{2066}'..='\u{2069}' | '\u{202a}'..='\u{202e}' => 200,
+            _ => u8::from(rtl) * 2,
+        });
+        if text.len().is_multiple_of(5) { levels.skip(1).collect() } else { levels.collect() }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let iters: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(100_000);
@@ -151,7 +193,7 @@ fn main() {
         let res = catch_unwind(AssertUnwindSafe(|| {
             if let Ok(doc) = SvgDocument::from_bytes_with_options(&input, &opts) {
                 let _ = doc.flatten(size, size, Color::BLACK);
-                let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default());
+                let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner)));
                 true
             } else {
                 false
