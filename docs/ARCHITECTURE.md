@@ -68,6 +68,31 @@ The resulting `VectorScene` is the public GPU-facing contract: paths are in
 user space with a full user→device transform, gradients carry their own
 gradient→user transform, and strokes carry their style in user units.
 
+### Text (`scene/text.rs`)
+
+The host's `GlyphOutliner` shapes text and answers the Unicode questions;
+svg-flat embeds no Unicode tables. Every answer is untrusted.
+
+1. **Collect.** Whitespace is collapsed and positioning lists are indexed
+   in UTF-16 code units (SVG 2 addressable characters), at most
+   `MAX_TEXT_CHARS` characters per `<text>`. `unicode-bidi` on the text
+   and its tspans becomes explicit bidi controls (at most
+   `MAX_BIDI_CONTROLS`).
+2. **Clusters and levels.** `grapheme_boundaries` splits the text into
+   clusters (also split where the style changes); boundaries are read up
+   to `len + 2`, then filtered, sorted and deduplicated. `bidi_levels`
+   gives one level per character of the paragraph; a wrong-length answer
+   means all left-to-right, and levels are clamped to 125. A cluster takes
+   the positioning and level of its first character.
+3. **Chunks.** Each absolutely positioned cluster starts a chunk. Its
+   clusters are grouped into shaping runs (one style, one level, no
+   individual positioning or spacing), reordered by UAX #9 rule L2 (at
+   most 125 linear passes) and shaped whole, so the shaper never sees a run
+   cut apart. `text-anchor` follows the base direction and, in vertical
+   writing modes, the y axis.
+4. **Decorations** are rectangles in each run's glyph frame, merged per
+   chunk and declaring element, and capped by `MAX_DECORATION_RECTS`.
+
 ## 5. Rasterization (`raster.rs`)
 
 1. **Layer bounds pass.** One linear pass computes each layer's device

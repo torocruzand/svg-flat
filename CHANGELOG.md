@@ -11,6 +11,60 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 12: text)
+- `GlyphOutliner::grapheme_boundaries` and `GlyphOutliner::bidi_levels`,
+  with defaults that keep the old behaviour (every `char` a cluster,
+  everything left-to-right). The host's shaper supplies the Unicode
+  answers, so the crate stays free of Unicode tables and dependencies;
+  the trait docs show `unicode-segmentation` / `unicode-bidi` /
+  cosmic-text implementations.
+- Bidi: the `<text>` element is one paragraph with its `direction` as
+  base direction; `unicode-bidi` (`embed`, `isolate`, `bidi-override`,
+  `isolate-override`, `plaintext`) becomes explicit controls in the text
+  given to the host. Chunks are reordered by the levels (UAX #9 rule L2)
+  and every bidi run is shaped in one call with `TextRequest::rtl`.
+  `text-anchor` start and end follow the base direction.
+- Vertical text: `writing-mode` `vertical-rl`, `vertical-lr`, `tb`,
+  `tb-rl`, with `text-orientation` and `glyph-orientation-vertical`.
+  Upright and mixed runs are requested with the new
+  `TextRequest::orientation` (`TextOrientation`); sideways runs are shaped
+  horizontally and rotated onto the central baseline.
+- `baseline-shift` (`sub`, `super`, lengths, percentages; nested shifts
+  add up) and `text-decoration` (`underline`, `overline`,
+  `line-through`, drawn as geometry with the declaring element's paint).
+- `direction`, `unicode-bidi`, `writing-mode`,
+  `glyph-orientation-vertical`, `baseline-shift` and `text-decoration`
+  presentation attributes; `text-orientation` as a CSS property.
+
+### Changed (phase 12)
+- Text is laid out in grapheme clusters: `x`/`y`/`dx`/`dy`/`rotate` lists
+  index UTF-16 code units (SVG 2 addressable characters) and apply to
+  whole clusters, ignoring the values given to the rest of a cluster, so
+  combining marks and emoji sequences are never shaped apart.
+  `letter-spacing` counts clusters, and `word-spacing` applies to every
+  CSS word separator (U+0020, U+00A0, U+1361, U+10100, U+10101, U+1039F,
+  U+1091F), not only U+0020.
+- `TextRequest` has new `rtl` and `orientation` fields.
+- Text layout moved to `src/scene/text.rs`.
+
+### Fixed (phase 12)
+- `Path::rect` panicked on a negative or NaN width or height.
+
+### Security (phase 12)
+- Outliner answers are untrusted: cluster boundaries out of range,
+  inside a `char`, unsorted or duplicated are dropped (O(n log n) at
+  most, reading at most text length + 2 entries); bidi levels of the
+  wrong length are ignored and levels are clamped to 125, which bounds
+  reordering to 125 linear passes; non-finite advances count as zero.
+  `MAX_BIDI_CONTROLS` bounds the inserted controls, `MAX_DECORATIONS`
+  the decorations per run and `MAX_DECORATION_RECTS` the decoration
+  rectangles per `<text>`. Tested with hostile outliners and texts past
+  `MAX_TEXT_CHARS`.
+
+The resvg reference suite is unchanged (1216 of 1754 match, identical
+scores per test); it renders without an outliner, so `text/` tests show
+no text and do not measure this phase.
+
 ### Added (phase 11: speed)
 - Opt-in multithreaded rasterization: `RasterOptions::threads` and
   `RenderOptions::threads` (default 1, clamped to `MAX_THREADS` = 64).
