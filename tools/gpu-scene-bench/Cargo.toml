@@ -1,0 +1,20 @@
+[package]
+name = "gpu-scene-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Frame-reuse benchmarks for svg-flat (development only, never published)"
+
+# A standalone crate: its dependencies never reach the library.
+[workspace]
+
+[dependencies]
+svg-flat = { path = "../.." }
+stats_alloc = "0.1"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "frames"
+harness = false
