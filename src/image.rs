@@ -128,6 +128,16 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [
     (0, 1, 1, 2),
 ];
 
+/// The dimensions a PNG declares in its leading `IHDR` chunk, read without
+/// decompressing anything (`None` if `data` does not start like a PNG).
+pub(crate) fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let rest = data.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    if rest.len() < 16 || &rest[4..8] != b"IHDR" {
+        return None;
+    }
+    Some((be32(&rest[8..12]), be32(&rest[12..16])))
+}
+
 /// Decodes a PNG into a straight-alpha RGBA pixmap. Returns `None` for
 /// malformed, unsupported or oversized images.
 #[must_use]

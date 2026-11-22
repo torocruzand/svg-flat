@@ -173,6 +173,12 @@ pub struct RenderLimits {
     /// Bounds amplification (markers on every vertex, `<use>` fan-out); the
     /// rest of the document is dropped once it is reached.
     pub max_scene_commands: usize,
+    /// Maximum bytes of decoded image pixels (RGBA, 4 bytes per pixel) a
+    /// document build may hold at once, nested SVG images included.
+    /// Identical `data:` URIs are decoded once and counted once; images
+    /// that would exceed the budget are not drawn. PNG sizes are checked
+    /// from the header, before anything is decompressed.
+    pub max_image_bytes: usize,
 }
 
 impl Default for RenderLimits {
@@ -182,6 +188,7 @@ impl Default for RenderLimits {
             max_layer_depth: 64,
             max_layer_bytes: 1 << 30,
             max_scene_commands: 1_000_000,
+            max_image_bytes: 256 << 20,
         }
     }
 }
@@ -191,6 +198,7 @@ setters!(RenderLimits {
     max_layer_depth: usize,
     max_layer_bytes: usize,
     max_scene_commands: usize,
+    max_image_bytes: usize,
 });
 
 /// Options for [`render_scene_with_options`].

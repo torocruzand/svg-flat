@@ -11,6 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   infinity or a hand-built `FilterKind::ConvolveMatrix` holds NaN or
   infinite values: a non-finite sum or bias is ignored and NaN results
   become 0 instead of reaching a `clamp` bound.
+- Decoded images share a byte budget per document build: new
+  `RenderLimits::max_image_bytes` (default 256 MiB, nested SVG images
+  included). PNG sizes are charged from the header before inflating, and
+  identical `data:` URIs are decoded once. Twenty-four copies of a 4096²
+  PNG in a 20 KB `.svgz` previously held 1.7 GB.
 
 ## [0.1.0] - unreleased
 

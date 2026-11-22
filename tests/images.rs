@@ -158,3 +158,45 @@ fn image_bombs_and_recursion_are_bounded() {
     let _ = SvgDocument::parse(&s).unwrap().render_rgba(256, 256, Color::BLACK);
     assert!(t.elapsed() < common::time_bound(), "{:?}", t.elapsed());
 }
+
+/// Distinct decoded images share one byte budget; identical `data:` URIs
+/// decode once and are charged once (phase 18, C2: 24 copies of a 4096²
+/// PNG in a 20 KB `.svgz` once held 1.7 GB).
+#[test]
+fn decoded_images_share_a_byte_budget() {
+    use svg_flat::{RenderLimits, RenderOptions, SceneCommand};
+    let png = |v: u8| {
+        svg_flat::Pixmap::from_rgba(256, 256, vec![v; 256 * 256 * 4])
+            .unwrap()
+            .encode_png()
+    };
+    let doc_of = |pngs: &[Vec<u8>]| {
+        let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">"#);
+        for p in pngs {
+            let _ = write!(
+                s,
+                r#"<image width="1" height="1" href="data:image/png;base64,{}"/>"#,
+                b64(p)
+            );
+        }
+        s.push_str("</svg>");
+        SvgDocument::parse(&s).unwrap()
+    };
+    let images = |doc: &SvgDocument, budget: usize| {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(budget));
+        let scene = doc.flatten_with_options(10, 10, Color::BLACK, &opts);
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::Image(_)))
+            .count()
+    };
+    let one = 256 * 256 * 4;
+    let distinct: Vec<Vec<u8>> = (1..=6).map(png).collect();
+    let doc = doc_of(&distinct);
+    assert_eq!(images(&doc, 6 * one), 6);
+    assert_eq!(images(&doc, 4 * one), 4, "images past the budget are not drawn");
+    assert_eq!(images(&doc, one - 1), 0);
+    let same: Vec<Vec<u8>> = (0..6).map(|_| png(7)).collect();
+    assert_eq!(images(&doc_of(&same), one), 6, "identical URIs are charged once");
+}

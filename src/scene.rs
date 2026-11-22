@@ -270,7 +270,7 @@ impl VectorScene {
             },
             ..*options
         };
-        let commands = build_commands(doc, pw, ph, current_color, &opts, 0, Vec::new());
+        let (commands, _) = build_commands(doc, pw, ph, current_color, &opts, 0, Vec::new());
         if options
             .cancel
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
@@ -1831,7 +1831,11 @@ struct Builder<'d, 'o> {
     image_depth: usize,
     /// Nesting of `feImage` content (capped at `MAX_FE_IMAGE_NESTING`).
     fe_image_depth: usize,
-    image_cache: HashMap<NodeId, Option<ImageSource>>,
+    /// Decoded images keyed by their `href` text: identical `data:` URIs
+    /// are decoded (and charged to `image_bytes_left`) once.
+    image_cache: HashMap<&'d str, Option<ImageSource>>,
+    /// Remaining decoded-image budget (`RenderLimits::max_image_bytes`).
+    image_bytes_left: usize,
     doc: &'d SvgDocument,
     outliner: Option<&'o dyn GlyphOutliner>,
     commands: Vec<SceneCommand>,
@@ -1928,11 +1932,12 @@ pub(crate) fn build_scene_into(
     scene.width = width;
     scene.height = height;
     let commands = std::mem::take(&mut scene.commands);
-    scene.commands = build_commands(doc, width, height, current_color, options, 0, commands);
+    scene.commands = build_commands(doc, width, height, current_color, options, 0, commands).0;
     scene.recount();
 }
 
 /// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.
+/// Also returns the decoded image bytes the scene holds.
 fn build_scene_at(
     doc: &SvgDocument,
     width: u32,
@@ -1940,13 +1945,16 @@ fn build_scene_at(
     current_color: Color,
     options: &RenderOptions<'_>,
     image_depth: usize,
-) -> VectorScene {
-    let commands = build_commands(doc, width, height, current_color, options, image_depth, Vec::new());
-    VectorScene::new(width, height, commands).with_limits(options.limits)
+) -> (VectorScene, usize) {
+    let (commands, image_bytes) = build_commands(doc, width, height, current_color, options, image_depth, Vec::new());
+    (
+        VectorScene::new(width, height, commands).with_limits(options.limits),
+        image_bytes,
+    )
 }
 
 /// Builds the commands of a scene into `commands` (empty, possibly with
-/// capacity to reuse).
+/// capacity to reuse). Also returns the decoded image bytes they hold.
 fn build_commands(
     doc: &SvgDocument,
     width: u32,
@@ -1955,12 +1963,13 @@ fn build_commands(
     options: &RenderOptions<'_>,
     image_depth: usize,
     commands: Vec<SceneCommand>,
-) -> Vec<SceneCommand> {
+) -> (Vec<SceneCommand>, usize) {
     let mut b = Builder {
         options: *options,
         image_depth,
         fe_image_depth: 0,
         image_cache: HashMap::new(),
+        image_bytes_left: options.limits.max_image_bytes,
         doc,
         outliner: options.glyph_outliner,
         commands,
@@ -1992,7 +2001,8 @@ fn build_commands(
         // Cancelled: return no commands rather than a misleading partial scene.
         b.commands.clear();
     }
-    b.commands
+    let image_bytes = options.limits.max_image_bytes.saturating_sub(b.image_bytes_left);
+    (b.commands, image_bytes)
 }
 
 impl<'d> Builder<'d, '_> {
@@ -3583,41 +3593,68 @@ impl<'d> Builder<'d, '_> {
         ClipPath { shapes, clip: nested }
     }
 
-    /// Decodes (once per element) the `data:` URI of an `<image>`.
+    /// Decodes the `data:` URI of an `<image>` (once per distinct URI),
+    /// within the decoded-image budget.
     fn image_source(&mut self, id: NodeId) -> Option<ImageSource> {
-        if let Some(hit) = self.image_cache.get(&id) {
+        let doc = self.doc;
+        let href = doc.href(id)?;
+        if let Some(hit) = self.image_cache.get(href) {
             return hit.clone();
         }
-        let doc = self.doc;
-        let limit = doc.options.max_input_bytes;
-        let decoded = doc
-            .href(id)
-            .and_then(|h| crate::image::parse_data_uri(h, limit))
-            .and_then(|uri| {
-                // Charge decoding work to the budget.
-                for _ in 0..uri.data.len() / 4096 {
-                    if !self.spend() {
-                        return None;
-                    }
-                }
-                let png = uri.data.starts_with(b"\x89PNG");
-                if png || uri.mime == "image/png" {
-                    crate::image::decode_png(&uri.data).map(|p| ImageSource::Raster(Arc::new(p)))
-                } else if uri.mime == "image/svg+xml" || (uri.mime == "text/plain" && looks_like_svg(&uri.data)) {
-                    if self.image_depth > 0 {
-                        return None; // SVG images inside SVG images are not rendered
-                    }
-                    SvgDocument::from_bytes_with_options(&uri.data, &doc.options)
-                        .ok()
-                        .map(|d| ImageSource::Svg(Arc::new(d)))
-                } else {
-                    let p = self.options.image_decoder?.decode(&uri.mime, &uri.data)?;
-                    let pixels = p.width() as u64 * p.height() as u64;
-                    (pixels > 0 && pixels <= crate::image::MAX_IMAGE_PIXELS).then(|| ImageSource::Raster(Arc::new(p)))
-                }
-            });
-        self.image_cache.insert(id, decoded.clone());
+        let decoded = self.decode_image(href);
+        self.image_cache.insert(href, decoded.clone());
         decoded
+    }
+
+    /// Charges `bytes` of decoded pixels; `false` (nothing charged) if they
+    /// do not fit the remaining budget.
+    fn charge_image(&mut self, bytes: u64) -> bool {
+        match usize::try_from(bytes) {
+            Ok(b) if b <= self.image_bytes_left => {
+                self.image_bytes_left -= b;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn decode_image(&mut self, href: &str) -> Option<ImageSource> {
+        let doc = self.doc;
+        let uri = crate::image::parse_data_uri(href, doc.options.max_input_bytes)?;
+        // Charge decoding work to the budget.
+        for _ in 0..uri.data.len() / 4096 {
+            if !self.spend() {
+                return None;
+            }
+        }
+        let png = uri.data.starts_with(b"\x89PNG");
+        if png || uri.mime == "image/png" {
+            // Size the pixels from the header before inflating anything.
+            let (w, h) = crate::image::png_dimensions(&uri.data)?;
+            let pixels = w as u64 * h as u64;
+            if pixels == 0 || pixels > crate::image::MAX_IMAGE_PIXELS || !self.charge_image(pixels * 4) {
+                return None;
+            }
+            match crate::image::decode_png(&uri.data) {
+                Some(p) => Some(ImageSource::Raster(Arc::new(p))),
+                None => {
+                    self.image_bytes_left += (pixels * 4) as usize;
+                    None
+                }
+            }
+        } else if uri.mime == "image/svg+xml" || (uri.mime == "text/plain" && looks_like_svg(&uri.data)) {
+            if self.image_depth > 0 {
+                return None; // SVG images inside SVG images are not rendered
+            }
+            SvgDocument::from_bytes_with_options(&uri.data, &doc.options)
+                .ok()
+                .map(|d| ImageSource::Svg(Arc::new(d)))
+        } else {
+            let p = self.options.image_decoder?.decode(&uri.mime, &uri.data)?;
+            let pixels = p.width() as u64 * p.height() as u64;
+            (pixels > 0 && pixels <= crate::image::MAX_IMAGE_PIXELS && self.charge_image(pixels * 4))
+                .then(|| ImageSource::Raster(Arc::new(p)))
+        }
     }
 
     // Kept out of line so its locals don't enlarge the
@@ -3705,12 +3742,15 @@ impl<'d> Builder<'d, '_> {
                 let opts = RenderOptions {
                     limits: RenderLimits {
                         max_scene_commands: self.draw_budget,
+                        max_image_bytes: self.image_bytes_left,
                         ..self.options.limits
                     },
                     ..self.options
                 };
                 let (pw, ph) = (iw.ceil().max(1.0) as u32, ih.ceil().max(1.0) as u32);
-                let scene = build_scene_at(&nested, pw, ph, self.current_color, &opts, self.image_depth + 1);
+                let (scene, image_bytes) =
+                    build_scene_at(&nested, pw, ph, self.current_color, &opts, self.image_depth + 1);
+                self.image_bytes_left = self.image_bytes_left.saturating_sub(image_bytes);
                 let scale = Transform::scale(iw / pw as f32, ih / ph as f32);
                 for cmd in crate::raster::prefix_transform(&scene.commands, &(placement * scale)) {
                     if matches!(
