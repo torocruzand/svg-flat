@@ -106,6 +106,10 @@ fn over(p: &[u8; 4], bg: u8) -> [u8; 3] {
 
 /// Black-body ramp: `t` in 0..=1 runs red, yellow, white.
 fn ramp(t: f32) -> [u8; 3] {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "constant bounds cannot panic; the root clippy.toml ban targets the library"
+    )]
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
     [c(3.0 * t), c(3.0 * t - 1.0), c(3.0 * t - 2.0)]
 }
