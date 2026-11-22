@@ -293,3 +293,41 @@ fn cached_gradient_tables_never_outlive_their_stops() {
         assert_eq!(pm.pixel(2, 2), Some(c), "frame {i}");
     }
 }
+
+#[test]
+fn documents_embed_into_scenes_at_a_transform() {
+    let icon = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="-5" width="20" height="10" fill="blue"/></svg>"#,
+    )
+    .unwrap();
+    let opts = svg_flat::RenderOptions::default();
+    let mut scene = VectorScene::new(40, 20, Vec::new());
+    scene
+        .push_document(
+            &icon,
+            Transform::translate(20.0, 0.0) * Transform::scale(2.0, 2.0),
+            Color::BLACK,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(scene.open_layers(), 0);
+    let pm = scene.render();
+    assert_eq!(pm.pixel(19, 10).unwrap().a, 0, "clipped to the document's viewport");
+    assert_eq!(pm.pixel(20, 10), Some(Color::rgb(0, 0, 255)));
+    assert_eq!(pm.pixel(39, 19), Some(Color::rgb(0, 0, 255)));
+
+    // Embedding the same document repeatedly runs into the budget, and a
+    // document that does not fit leaves the scene unchanged.
+    let mut scene = VectorScene::new(10, 10, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(7));
+    for _ in 0..3 {
+        scene
+            .push_document(&icon, Transform::IDENTITY, Color::BLACK, &opts)
+            .unwrap();
+    }
+    let before = scene.commands().len();
+    assert_eq!(
+        scene.push_document(&icon, Transform::IDENTITY, Color::BLACK, &opts),
+        Err(SvgError::SceneCommandLimit { limit: 7 })
+    );
+    assert_eq!(scene.commands().len(), before);
+}

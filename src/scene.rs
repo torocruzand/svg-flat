@@ -135,6 +135,89 @@ impl VectorScene {
         Ok(())
     }
 
+    /// Appends `doc` drawn at its intrinsic size ([`SvgDocument::size`],
+    /// in CSS pixels) and mapped into the scene by `transform`, clipped to
+    /// its viewport like an SVG `<image>`. Use it to place icons or charts
+    /// in a scene built by hand.
+    ///
+    /// The document is flattened with `options` (its glyph outliner, image
+    /// decoder and cancellation flag apply), and its commands count against
+    /// this scene's limits: either it fits whole, or the scene is left
+    /// unchanged. As when flattening, content beyond `options`' own
+    /// `max_scene_commands` is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::SceneCommandLimit`] or [`SvgError::LayerNesting`] when
+    /// the document does not fit, [`SvgError::Cancelled`] when the cancel
+    /// flag is set.
+    pub fn push_document(
+        &mut self,
+        doc: &SvgDocument,
+        transform: Transform,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) -> Result<(), SvgError> {
+        let limit = self.limits.max_scene_commands;
+        // One command for the clip layer, the rest for the document. Its
+        // build may emit one draw more than fits, which reveals overflow
+        // without building anything larger.
+        let room = limit.saturating_sub(self.used).saturating_sub(1);
+        if self.used >= limit {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        let (iw, ih) = doc.size();
+        let (pw, ph) = (iw.ceil().max(1.0) as u32, ih.ceil().max(1.0) as u32);
+        let opts = RenderOptions {
+            limits: RenderLimits {
+                max_scene_commands: options.limits.max_scene_commands.min(room.saturating_add(1)),
+                ..options.limits
+            },
+            ..*options
+        };
+        let commands = build_commands(doc, pw, ph, current_color, &opts, 0, Vec::new());
+        if options
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(SvgError::Cancelled);
+        }
+        let (mut used, mut depth, mut deepest) = (1usize, 0usize, 0usize);
+        for c in &commands {
+            match c {
+                SceneCommand::PushLayer(_) => {
+                    used += 1;
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                SceneCommand::PopLayer => depth = depth.saturating_sub(1),
+                _ => used += 1,
+            }
+        }
+        if used > limit.saturating_sub(self.used) {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        if self.open_layers.saturating_add(1).saturating_add(deepest) > MAX_LAYER_NESTING {
+            return Err(SvgError::LayerNesting {
+                limit: MAX_LAYER_NESTING,
+            });
+        }
+        let placement = transform * Transform::scale(iw / pw as f32, ih / ph as f32);
+        let mut clip = LayerCommand::new(1.0);
+        clip.clip = Some(ClipPath::new(vec![ClipShape::new(
+            Path::rect(0.0, 0.0, iw, ih, 0.0, 0.0),
+            transform,
+            FillRule::NonZero,
+        )]));
+        self.commands.reserve(commands.len() + 2);
+        self.commands.push(SceneCommand::PushLayer(clip));
+        self.commands
+            .extend(crate::raster::prefix_transform(&commands, &placement));
+        self.commands.push(SceneCommand::PopLayer);
+        self.used += used;
+        Ok(())
+    }
+
     /// Layers opened by [`push_layer`](Self::push_layer) (or a command
     /// list) and not yet closed. The rasterizer closes any left open.
     pub fn open_layers(&self) -> usize {
