@@ -2296,3 +2296,19 @@ fn symbol_x_and_y_position_its_viewport() {
     assert_eq!(px(&pm, 4, 4)[3], 0);
     assert_eq!(px(&pm, 7, 5)[3], 0);
 }
+
+#[test]
+fn image_bounding_box_is_its_viewport() {
+    // An objectBoundingBox clip keeps the left half of the image viewport.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+            <clipPath id="c" clipPathUnits="objectBoundingBox"><rect width="0.5" height="1"/></clipPath>
+            <image width="10" height="10" clip-path="url(#c)" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCI+PHJlY3Qgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiBmaWxsPSIjMGYwIi8+PC9zdmc+"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}

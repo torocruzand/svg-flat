@@ -3347,6 +3347,17 @@ impl Builder<'_, '_> {
                     },
                 })
             }
+            // An image's box is its viewport. Sizes that follow the
+            // intrinsic size would need a decode here, so those have none.
+            "image" => {
+                let len = |n: &str, r: f32| self.length_attr(id, n, 16.0, r);
+                Ok(match (len("width", vp.w), len("height", vp.h)) {
+                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() => Some(
+                        Rect::from_xywh(len("x", vp.w).unwrap_or(0.0), len("y", vp.h).unwrap_or(0.0), w, h),
+                    ),
+                    _ => None,
+                })
+            }
             "text" => {
                 let style = Style::initial(Color::BLACK);
                 let mut r: Option<Rect> = None;
