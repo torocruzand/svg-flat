@@ -31,6 +31,7 @@ pub mod geometry;
 pub mod image;
 mod inflate;
 mod lexer;
+mod num;
 pub mod path;
 pub mod raster;
 pub mod scene;

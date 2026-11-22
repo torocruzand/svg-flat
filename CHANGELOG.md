@@ -12,6 +12,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compounds were free, so one rule could make parsing take seconds per
   thousand elements (audit H2). Selectors with more than 1024 compounds
   in all, nested ones included, are skipped.
+- `feConvolveMatrix` no longer panics when the kernel sum overflows or a
+  kernel, divisor or bias value is huge, infinite or NaN (audit C1). An
+  overflowing kernel sum now falls back to a divisor of 1, like a zero
+  sum, and every output channel is finite and in range. `f32::clamp` and
+  `f64::clamp` are banned in the crate in favour of a panic-free helper.
 
 ## [0.1.0] - unreleased
 

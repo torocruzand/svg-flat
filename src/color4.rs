@@ -3,6 +3,7 @@
 //! `xyz-d50`, `xyz-d65`). Out-of-gamut results are clamped to sRGB.
 
 use crate::lexer::{Lexer, Progress, is_ws};
+use crate::num::ClampSafe as _;
 use crate::style::Color;
 
 /// One numeric component: value and unit (`""`, `"%"`, or an angle unit).
@@ -106,7 +107,7 @@ fn hue(c: Comp) -> f32 {
 
 fn alpha_u8(a: Option<Comp>) -> u8 {
     let v = a.map_or(1.0, |c| num(c, 1.0));
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    (v.clamp_safe(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn gamma_encode(c: f32) -> f32 {
@@ -146,7 +147,7 @@ const LINEAR_P3_TO_XYZ_D65: [[f32; 3]; 3] = [
 ];
 
 fn from_linear_srgb(rgb: [f32; 3], alpha: u8) -> Option<Color> {
-    let [r, g, b] = rgb.map(|c| (gamma_encode(c.clamp(0.0, 1.0)) * 255.0).round());
+    let [r, g, b] = rgb.map(|c| (gamma_encode(c.clamp_safe(0.0, 1.0)) * 255.0).round());
     if !(r.is_finite() && g.is_finite() && b.is_finite()) {
         return None;
     }
@@ -190,7 +191,7 @@ pub(crate) fn oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
     if !(l.is_finite() && a.is_finite() && b.is_finite() && alpha.is_finite()) {
         return Color::rgba(0, 0, 0, 0);
     }
-    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let alpha = (alpha.clamp_safe(0.0, 1.0) * 255.0).round() as u8;
     from_linear_srgb(oklab_to_linear_srgb(l, a, b), alpha).unwrap_or(Color::rgba(0, 0, 0, 0))
 }
 
@@ -213,8 +214,8 @@ pub(crate) fn parse_function(name: &str, args: &str) -> Option<Color> {
     match name {
         "hwb" => {
             let (h, mut w, mut bl) = (hue(c[0]), num(c[1], 1.0), num(c[2], 1.0));
-            w = w.clamp(0.0, 1.0);
-            bl = bl.clamp(0.0, 1.0);
+            w = w.clamp_safe(0.0, 1.0);
+            bl = bl.clamp_safe(0.0, 1.0);
             if w + bl >= 1.0 {
                 let g = (w / (w + bl) * 255.0).round() as u8;
                 return Some(Color::rgba(g, g, g, a));

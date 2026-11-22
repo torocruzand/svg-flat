@@ -14,6 +14,7 @@
 use crate::SvgError;
 use crate::filter::{linear_to_srgb, srgb_to_linear};
 use crate::geometry::{Point, Polyline, Rect};
+use crate::num::ClampSafe as _;
 use crate::path::{Path, PathSegment};
 use crate::scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
@@ -347,7 +348,7 @@ impl Rasterizer {
 impl<'a> Renderer<'a> {
     fn new(opts: &RasterOptions<'a>, scratch: Scratch) -> Renderer<'a> {
         let tol = if opts.tolerance.is_finite() && opts.tolerance > 0.0 {
-            opts.tolerance.clamp(0.01, 10.0)
+            opts.tolerance.clamp_safe(0.01, 10.0)
         } else {
             0.1
         };
@@ -607,7 +608,7 @@ impl IRect {
             if v.is_nan() {
                 lo
             } else {
-                v.clamp(lo as f32, hi as f32) as usize
+                v.clamp_safe(lo as f32, hi as f32) as usize
             }
         };
         let out = IRect {
@@ -1009,7 +1010,7 @@ impl Layer {
 }
 
 fn sanitize_opacity(o: f32) -> f32 {
-    if o.is_finite() { o.clamp(0.0, 1.0) } else { 1.0 }
+    if o.is_finite() { o.clamp_safe(0.0, 1.0) } else { 1.0 }
 }
 
 /// A layer that did not fit the limits: its opacity and clip are applied
@@ -1087,7 +1088,7 @@ const MAX_CACHED_LUTS: usize = 1024;
 impl LutCache {
     fn get(&mut self, stops: &Arc<[GradientStop]>, opacity: f32, linear_rgb: bool) -> Arc<[[f32; 4]]> {
         let o = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
+            opacity.clamp_safe(0.0, 1.0)
         } else {
             1.0
         };
@@ -1196,8 +1197,8 @@ impl Renderer<'_> {
         if !(tw.is_finite() && th.is_finite()) {
             return Ok(None);
         }
-        tw = tw.clamp(1.0, MAX_TILE_DIM as f32);
-        th = th.clamp(1.0, MAX_TILE_DIM as f32);
+        tw = tw.clamp_safe(1.0, MAX_TILE_DIM as f32);
+        th = th.clamp_safe(1.0, MAX_TILE_DIM as f32);
         let area = tw * th;
         if area > MAX_TILE_PIXELS as f32 {
             let k = (MAX_TILE_PIXELS as f32 / area).sqrt();
@@ -1226,7 +1227,7 @@ impl Renderer<'_> {
                     return Ok(None);
                 };
                 let o = if p.opacity.is_finite() {
-                    p.opacity.clamp(0.0, 1.0)
+                    p.opacity.clamp_safe(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -1769,7 +1770,7 @@ impl Renderer<'_> {
                     }
                     MaskKind::Alpha => p[3] as f32 / U16_SCALE,
                 };
-                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                (v.clamp_safe(0.0, 1.0) * 255.0 + 0.5) as u8
             })
             .collect();
         drop(layer);
@@ -1933,7 +1934,7 @@ impl Renderer<'_> {
             }
         }
         acc.into_iter()
-            .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+            .map(|v| (v.clamp_safe(0.0, 1.0) * 255.0 + 0.5) as u8)
             .collect()
     }
 }
@@ -2150,8 +2151,8 @@ impl ScanSetup {
                     if !was_inside && is_inside {
                         span_start = x;
                     } else if was_inside && !is_inside {
-                        let a = (span_start - left).clamp(0.0, right);
-                        let b = (x - left).clamp(0.0, right);
+                        let a = (span_start - left).clamp_safe(0.0, right);
+                        let b = (x - left).clamp_safe(0.0, right);
                         if b > a {
                             add_span(direct, delta, a, b, w_sub, mw);
                             lo = lo.min(a as usize);
@@ -2162,7 +2163,7 @@ impl ScanSetup {
                 // Edges right of the rect were dropped: a span still open here
                 // extends to the right border.
                 if inside(winding, rule) {
-                    let a = (span_start - left).clamp(0.0, right);
+                    let a = (span_start - left).clamp_safe(0.0, right);
                     if right > a {
                         add_span(direct, delta, a, right, w_sub, mw);
                         lo = lo.min(a as usize);
@@ -2175,7 +2176,7 @@ impl ScanSetup {
                 let mut acc = 0.0f32;
                 for x in lo..hi {
                     acc += delta[x];
-                    row[x] = (direct[x] + acc).clamp(0.0, 1.0);
+                    row[x] = (direct[x] + acc).clamp_safe(0.0, 1.0);
                 }
                 emit(py, rect.x0 + lo, &row[lo..hi]);
                 direct[lo..=hi.min(mw)].fill(0.0);
@@ -2288,7 +2289,7 @@ const U16_SCALE: f32 = 65535.0;
 
 #[inline]
 fn to_u16(v: f32) -> u16 {
-    (v.clamp(0.0, 1.0) * U16_SCALE + 0.5) as u16
+    (v.clamp_safe(0.0, 1.0) * U16_SCALE + 0.5) as u16
 }
 
 /// Source-over blends a coverage row painted with `shader` into `layer`.
@@ -2480,7 +2481,7 @@ pub(crate) fn blend_premul(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], b
 fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
     let un = |c: [f32; 3], a: f32| {
         if a > 0.0 {
-            c.map(|v| (v / a).clamp(0.0, 1.0))
+            c.map(|v| (v / a).clamp_safe(0.0, 1.0))
         } else {
             [0.0; 3]
         }
@@ -2775,7 +2776,7 @@ fn build_lut(stops: &[GradientStop], linear_rgb: bool) -> Vec<[f32; 4]> {
         let (s0, s1) = (stops[j], stops[(j + 1).min(stops.len() - 1)]);
         let span = s1.offset - s0.offset;
         let k = if span > 1e-6 {
-            ((t - s0.offset) / span).clamp(0.0, 1.0)
+            ((t - s0.offset) / span).clamp_safe(0.0, 1.0)
         } else {
             1.0
         };
@@ -2805,7 +2806,7 @@ fn build_lut(stops: &[GradientStop], linear_rgb: bool) -> Vec<[f32; 4]> {
 
 fn apply_spread(t: f32, spread: SpreadMethod) -> f32 {
     match spread {
-        SpreadMethod::Pad => t.clamp(0.0, 1.0),
+        SpreadMethod::Pad => t.clamp_safe(0.0, 1.0),
         SpreadMethod::Repeat => t - t.floor(),
         SpreadMethod::Reflect => {
             let m = t.rem_euclid(2.0);
@@ -2816,7 +2817,7 @@ fn apply_spread(t: f32, spread: SpreadMethod) -> f32 {
 
 fn lut_lookup(lut: &[[f32; 4]], t: f32) -> [f32; 4] {
     let t = if t.is_finite() { t } else { 0.0 };
-    let i = (t.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32 + 0.5) as usize;
+    let i = (t.clamp_safe(0.0, 1.0) * (LUT_SIZE - 1) as f32 + 0.5) as usize;
     lut[i.min(LUT_SIZE - 1)]
 }
 

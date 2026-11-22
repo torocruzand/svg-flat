@@ -8,6 +8,7 @@
 use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_number_list_strict, parse_single_number};
+use crate::num::ClampSafe as _;
 use crate::path::Path;
 use crate::raster::{Pixmap, RenderLimits, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
@@ -1791,7 +1792,7 @@ fn parse_opacity(v: &str) -> Option<f32> {
     } else {
         parse_single_number(v)?
     };
-    Some(n.clamp(0.0, 1.0))
+    Some(n.clamp_safe(0.0, 1.0))
 }
 
 fn parse_font_size(v: &str, parent: f32) -> Option<f32> {
@@ -3073,7 +3074,7 @@ impl<'d> Builder<'d, '_> {
             transform,
             commands,
             opacity: if opacity.is_finite() {
-                opacity.clamp(0.0, 1.0)
+                opacity.clamp_safe(0.0, 1.0)
             } else {
                 1.0
             },
@@ -3157,7 +3158,7 @@ impl<'d> Builder<'d, '_> {
             }
         }?;
         let opacity = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
+            opacity.clamp_safe(0.0, 1.0)
         } else {
             1.0
         };
@@ -4129,7 +4130,7 @@ impl<'d> Builder<'d, '_> {
                     let values = fa("values").map(parse_number_list).unwrap_or_default();
                     let matrix = match fa("type").map(str::trim).unwrap_or("matrix") {
                         // The SVG range is 0 to 1 (as resvg and browsers clamp).
-                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0).clamp(0.0, 1.0)),
+                        "saturate" => saturate_matrix(values.first().copied().unwrap_or(1.0).clamp_safe(0.0, 1.0)),
                         "hueRotate" => hue_rotate_matrix(values.first().copied().unwrap_or(0.0)),
                         "luminanceToAlpha" => {
                             let mut m = [0.0; 20];
@@ -4269,7 +4270,7 @@ impl<'d> Builder<'d, '_> {
                     FilterKind::Turbulence {
                         base_freq_x: fx,
                         base_freq_y: fy,
-                        octaves: num("numOctaves", 1.0).clamp(0.0, 10.0) as u32,
+                        octaves: num("numOctaves", 1.0).clamp_safe(0.0, 10.0) as u32,
                         seed: num("seed", 0.0),
                         stitch: fa("stitchTiles").map(str::trim) == Some("stitch"),
                         fractal_noise: fa("type").map(str::trim) == Some("fractalNoise"),
@@ -4282,7 +4283,7 @@ impl<'d> Builder<'d, '_> {
                         [a, b, ..] => (*a, *b),
                         _ => (3.0, 3.0),
                     };
-                    let (ox, oy) = (ox.clamp(0.0, 1000.0) as usize, oy.clamp(0.0, 1000.0) as usize);
+                    let (ox, oy) = (ox.clamp_safe(0.0, 1000.0) as usize, oy.clamp_safe(0.0, 1000.0) as usize);
                     let kernel: Vec<f32> = fa("kernelMatrix")
                         .map(parse_number_list)
                         .unwrap_or_default()
@@ -4309,8 +4310,8 @@ impl<'d> Builder<'d, '_> {
                             kernel,
                             divisor: num("divisor", 0.0),
                             bias: num("bias", 0.0),
-                            target_x: num("targetX", (ox / 2) as f32).clamp(0.0, 1000.0) as usize,
-                            target_y: num("targetY", (oy / 2) as f32).clamp(0.0, 1000.0) as usize,
+                            target_x: num("targetX", (ox / 2) as f32).clamp_safe(0.0, 1000.0) as usize,
+                            target_y: num("targetY", (oy / 2) as f32).clamp_safe(0.0, 1000.0) as usize,
                             edge: match fa("edgeMode").map(str::trim) {
                                 Some("wrap") => EdgeMode::Wrap,
                                 Some("none") => EdgeMode::None,
@@ -4500,11 +4501,11 @@ impl<'d> Builder<'d, '_> {
                     0.0,
                 )
             }
-            "grayscale" => (matrix(saturate_matrix(1.0 - amount(1.0).clamp(0.0, 1.0))), 0.0),
+            "grayscale" => (matrix(saturate_matrix(1.0 - amount(1.0).clamp_safe(0.0, 1.0))), 0.0),
             "saturate" => (matrix(saturate_matrix(amount(1.0))), 0.0),
             "hue-rotate" => (matrix(hue_rotate_matrix(parse_angle(args).unwrap_or(0.0))), 0.0),
             "sepia" => {
-                let a = amount(1.0).clamp(0.0, 1.0);
+                let a = amount(1.0).clamp_safe(0.0, 1.0);
                 let k = 1.0 - a;
                 (
                     matrix([
@@ -4533,7 +4534,7 @@ impl<'d> Builder<'d, '_> {
                 )
             }
             "invert" => {
-                let a = amount(1.0).clamp(0.0, 1.0);
+                let a = amount(1.0).clamp_safe(0.0, 1.0);
                 let f = TransferFn::Table(vec![a, 1.0 - a]);
                 (
                     FilterKind::ComponentTransfer {
@@ -4544,7 +4545,7 @@ impl<'d> Builder<'d, '_> {
                 )
             }
             "opacity" => {
-                let a = amount(1.0).clamp(0.0, 1.0);
+                let a = amount(1.0).clamp_safe(0.0, 1.0);
                 (
                     FilterKind::ComponentTransfer {
                         input,
@@ -4726,7 +4727,7 @@ fn normalized_dash(d: &[f32]) -> Arc<[f32]> {
 
 /// Replaces a color's alpha with a 0..=1 float.
 fn set_alpha(c: Color, a: f32) -> Color {
-    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+    let a = if a.is_finite() { a.clamp_safe(0.0, 1.0) } else { 0.0 };
     Color {
         a: (a * 255.0).round() as u8,
         ..c

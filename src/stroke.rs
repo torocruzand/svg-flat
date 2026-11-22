@@ -6,6 +6,7 @@
 //! all polygons share the same orientation, overlaps never cancel out.
 
 use crate::geometry::{Point, Polyline, signed_area};
+use crate::num::ClampSafe as _;
 use crate::path::Path;
 use std::sync::Arc;
 
@@ -246,7 +247,7 @@ fn arc_step(r: f32, tolerance: f32) -> f32 {
     if r <= tol {
         return std::f32::consts::TAU / 16.0;
     }
-    let step = 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos();
+    let step = 2.0 * (1.0 - tol / r).clamp_safe(-1.0, 1.0).acos();
     step.max(std::f32::consts::TAU / MAX_CIRCLE_SEGMENTS as f32)
 }
 
@@ -379,7 +380,7 @@ fn add_join(
     tolerance: f32,
 ) -> bool {
     let cross = d_in.cross(d_out);
-    let dot = d_in.dot(d_out).clamp(-1.0, 1.0);
+    let dot = d_in.dot(d_out).clamp_safe(-1.0, 1.0);
     if cross.abs() < 1e-6 && dot > 0.0 {
         return true; // collinear, the segment quads already meet
     }

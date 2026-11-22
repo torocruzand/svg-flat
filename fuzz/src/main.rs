@@ -13,10 +13,11 @@ use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 use std::sync::Arc;
+use svg_flat::filter::{EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive};
 use svg_flat::{
     BlendMode, ClipPath, ClipShape, Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint,
     ParseOptions, Path, Pixmap, RadialGradient, RasterOptions, Rasterizer, RenderLimits, RenderOptions, StrokeCommand,
-    StrokeStyle, SvgDocument, Transform, VectorScene,
+    Rect, StrokeStyle, SvgDocument, Transform, VectorScene,
 };
 
 struct Rng(u64);
@@ -36,6 +37,35 @@ fn num(r: &mut Rng) -> String {
     if r.chance(70) { format!("{}", (r.next() % 2000) as f32 / 10.0 - 50.0) } else { r.pick(NUMS).to_string() }
 }
 
+/// A `kernelMatrix` of `n` entries, often all extreme: a single huge entry
+/// cannot make the kernel sum overflow (audit C1).
+fn kernel_list(r: &mut Rng, n: usize) -> String {
+    let v = r.pick(&["3e38", "-3e38", "3.4e38", "1e-45", "0", "1"]);
+    match r.below(3) {
+        0 => vec![v; n].join(" "),
+        1 => (0..n).map(|i| if i % 2 == 0 { v.to_string() } else { format!("-{v}") }).collect::<Vec<_>>().join(" "),
+        _ => (0..n).map(|i| if i % 2 == 0 { v.to_string() } else { num(r) }).collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// A referenced `feConvolveMatrix` filter with an extreme kernel, divisor
+/// and bias: the grammar alone rarely wires one up.
+fn convolve_filter(r: &mut Rng) -> String {
+    let order = 1 + r.below(3);
+    let mut attrs = format!(r#" order="{order}" kernelMatrix="{}""#, kernel_list(r, order * order));
+    for name in ["divisor", "bias", "preserveAlpha", "edgeMode"] {
+        if r.chance(40) {
+            let v = match name {
+                "preserveAlpha" => r.pick(&["true", "false"]).to_string(),
+                "edgeMode" => r.pick(&["duplicate", "wrap", "none"]).to_string(),
+                _ => num(r),
+            };
+            let _ = write!(attrs, r#" {name}="{v}""#);
+        }
+    }
+    format!(r#"<filter id="cm"><feConvolveMatrix{attrs}/></filter><rect width="60" height="60" fill="{}" filter="url(#cm)"/>"#, r.pick(COLORS))
+}
+
 fn path_data(r: &mut Rng) -> String {
     let mut d = String::from("M");
     for _ in 0..r.below(12) {
@@ -49,7 +79,7 @@ fn path_data(r: &mut Rng) -> String {
 
 fn attrs(r: &mut Rng, tag: &str) -> String {
     let mut a = String::new();
-    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
+    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "bias", "preserveAlpha", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
         let val = match name {
@@ -80,6 +110,10 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
             "baseline-shift" => r.pick(&["sub", "super", "50%", "-1e38", "3em"]).to_string(),
             "text-decoration" => r.pick(&["underline", "overline line-through", "none", "blink"]).to_string(),
             "xml:space" => "preserve".to_string(),
+            // Whole lists of extreme values: a single huge entry cannot make
+            // the kernel sum overflow (audit C1).
+            "kernelMatrix" => kernel_list(r, 9),
+            "preserveAlpha" => r.pick(&["true", "false", "x"]).to_string(),
             _ => num(r),
         };
         let _ = write!(a, " {name}=\"{}\"", val.replace('"', "'"));
@@ -119,6 +153,7 @@ fn element(r: &mut Rng, out: &mut String, depth: usize) {
 fn generate(r: &mut Rng) -> String {
     let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">"#);
     for _ in 0..r.below(8) + 1 { element(r, &mut s, 0); }
+    if r.chance(10) { s.push_str(&convolve_filter(r)); }
     s.push_str("</svg>");
     s
 }
@@ -225,6 +260,9 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
                 if r.chance(20) {
                     layer.blend = BlendMode::Multiply;
                 }
+                if r.chance(15) {
+                    layer.filter = Some(Box::new(convolve_layer_filter(r, size)));
+                }
                 scene.push_layer(layer)
             }
             4 | 5 => scene.pop_layer(),
@@ -239,6 +277,28 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
     }
     let raster_opts = RasterOptions::default().limits(limits).threads(1 + r.below(3));
     let _ = raster.render_into(scene, pm, &raster_opts);
+}
+
+/// A `FilterKind::ConvolveMatrix` filter over the canvas with hostile
+/// kernel, divisor and bias values (NaN, ±inf, ±f32::MAX, …).
+fn convolve_layer_filter(r: &mut Rng, size: u32) -> Filter {
+    let (ox, oy) = (1 + r.below(3), 1 + r.below(3));
+    let v = float(r);
+    let kernel = (0..ox * oy).map(|_| if r.chance(50) { v } else { float(r) }).collect();
+    let kind = FilterKind::ConvolveMatrix {
+        input: FilterInput::SourceGraphic,
+        order_x: ox,
+        order_y: oy,
+        kernel,
+        divisor: float(r),
+        bias: float(r),
+        target_x: r.below(ox),
+        target_y: r.below(oy),
+        edge: [EdgeMode::Duplicate, EdgeMode::Wrap, EdgeMode::None][r.below(3)],
+        preserve_alpha: r.chance(50),
+    };
+    let region = Rect::from_xywh(0.0, 0.0, size as f32, size as f32);
+    Filter::new(region, Transform::IDENTITY, vec![FilterPrimitive::new(kind, region)])
 }
 
 /// A fake shaper whose Unicode answers are sometimes garbage: it drives

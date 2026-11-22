@@ -1634,6 +1634,15 @@ fn convolve_matrix_errors_are_transparent() {
 }
 
 #[test]
+fn convolve_matrix_overflowing_kernel_sum_divides_by_one() {
+    // The kernel sum overflows to +inf, so the default divisor falls back to
+    // 1 (as for a zero sum) and the huge weighted sums saturate: red stays
+    // opaque red. This once panicked on a NaN clamp bound (audit C1).
+    let svg = r#"<svg width="4" height="4"><filter id="f" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 0 0"/></filter><rect width="4" height="4" fill="red" filter="url(#f)"/></svg>"#;
+    assert_eq!(px(&render(svg, 4, 4), 2, 2), [255, 0, 0, 255]);
+}
+
+#[test]
 fn zero_morphology_radius_passes_the_input_through() {
     for r in ["0", "-1", ""] {
         let svg = format!(
