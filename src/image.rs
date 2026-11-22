@@ -379,7 +379,8 @@ mod tests {
     fn png_rejects_corruption() {
         let pm = Pixmap::from_rgba(2, 2, vec![255; 16]).unwrap();
         let png = pm.encode_png();
-        for i in 0..png.len() {
+        // A sample of the offsets under Miri, which is ~1000x slower.
+        for i in (0..png.len()).step_by(if cfg!(miri) { 5 } else { 1 }) {
             let mut m = png.clone();
             m[i] ^= 0x41;
             let _ = decode_png(&m);

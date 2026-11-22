@@ -12,10 +12,14 @@ dependency graph (and none are counted by the unsafe-code check).
 |---|---|---|---|
 | Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | 1.2M cases nightly (`fuzz.yml`) |
 | cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | 30 s per target | 20 min per target |
+| Miri | undefined behaviour, leaks, data races in the interpreter | unit tests | unit + `tests/api.rs` |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
 0.4.10. GitHub Actions in the verification jobs are pinned by commit SHA.
+
+The scheduled workflow also runs on any pull request that changes it, with
+shortened durations, so its jobs are known to work before they are merged.
 
 ## cargo-fuzz (libFuzzer)
 
@@ -71,3 +75,28 @@ Local runs of about 10 minutes per target (2026-11-22; roughly 7M `png`,
   Fixed with saturating neighbour indices; regression test
   `smooth_image_sampling_at_huge_coordinates`.
 - All other targets: no crashes, timeouts or out-of-memory reports.
+
+## Miri
+
+Miri interprets the test suite and reports undefined behaviour, memory
+leaks and data races. The crate has no `unsafe`, so this mainly guards the
+standard library paths it relies on (scoped threads, `Arc`, slices) and
+would catch UB if `unsafe` ever crept in through a toolchain or `std`
+change.
+
+```sh
+rustup toolchain install nightly-2026-11-22 --component miri,rust-src
+cargo +nightly-2026-11-22 miri test --lib                       # ~30 s
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly-2026-11-22 miri test --test api
+```
+
+Miri is roughly a thousand times slower than native code, so three unit
+tests sample their inputs under `cfg(miri)`: the exhaustive single-byte
+corruption loops of the inflate and PNG tests take every 13th / 5th
+offset, and the flattening-tolerance test checks only the coarsest
+tolerance. The other integration suites (`security`, `adversarial`,
+`regressions`, …) render large hostile documents and would take hours;
+the sanitizers below run them instead.
+
+**Findings:** none. All 74 unit tests and the 13 API tests pass with no
+UB, leak or race report.

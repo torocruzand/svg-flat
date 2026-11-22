@@ -12,6 +12,9 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
+  # Nightly for the verification jobs (Miri, sanitizers); keep in sync with
+  # fuzz-libfuzzer/rust-toolchain.toml and verification.yml.
+  NIGHTLY: nightly-2026-11-22
 
 jobs:
   test:
@@ -102,6 +105,16 @@ jobs:
         with:
           name: libfuzzer-smoke-artifacts
           path: fuzz-libfuzzer/artifacts
+
+  miri:
+    name: Miri (unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - run: cargo "+$NIGHTLY" miri setup
+      # Slow loops sample their inputs under cfg(miri).
+      - run: cargo "+$NIGHTLY" miri test --lib
 
   coverage:
     name: Coverage (informational)

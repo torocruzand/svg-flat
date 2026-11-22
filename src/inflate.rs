@@ -472,8 +472,9 @@ mod tests {
         let n = bad.len();
         bad[n - 5] ^= 0xff; // CRC
         assert!(gunzip(&bad, 100).is_err());
-        // Every single-byte corruption and every truncation must be handled.
-        for i in 0..GZ_SVG.len() {
+        // Every single-byte corruption and every truncation must be handled
+        // (a sample of them under Miri, which is ~1000x slower).
+        for i in (0..GZ_SVG.len()).step_by(if cfg!(miri) { 13 } else { 1 }) {
             for flip in [1u8, 0x80, 0xff] {
                 let mut m = GZ_SVG.to_vec();
                 m[i] ^= flip;
