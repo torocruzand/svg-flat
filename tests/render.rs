@@ -2244,3 +2244,18 @@ fn primitive_subregion_defaults_to_its_inputs() {
     // A standard input keeps the filter region as the default.
     assert_eq!(px(&pm, 5, 15), [0, 255, 0, 255]);
 }
+
+#[test]
+fn style_type_is_case_insensitive() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1"><style type="TEXT/CSS">.a {{ fill: lime }}</style>
+            <style type="text/x-other">.b {{ fill: lime }}</style>
+            <rect class="a" width="1" height="1" fill="red"/><rect class="b" x="1" width="1" height="1" fill="red"/></svg>"##
+        ),
+        2,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [255, 0, 0, 255]);
+}

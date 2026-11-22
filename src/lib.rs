@@ -645,7 +645,8 @@ impl SvgDocument {
         for id in 0..self.nodes.len() {
             if self.name(id) == "style" {
                 let ty = self.attr(id, "type").unwrap_or("text/css").trim();
-                if ty.is_empty() || ty == "text/css" {
+                // MIME types are case-insensitive.
+                if ty.is_empty() || ty.eq_ignore_ascii_case("text/css") {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
                     css::parse_stylesheet(&css, self.options.color_scheme, &mut rules);
                 }
