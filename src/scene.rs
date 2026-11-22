@@ -1873,15 +1873,46 @@ struct Builder<'d, 'o> {
 /// stable.
 ///
 /// Only work that does not depend on the render is cached: geometry of
-/// `path` / `polyline` / `polygon` (no units) and stops per (owner,
-/// current color). An entry is stored only once it is complete, so a
-/// cancelled or budget-limited build never leaves a wrong entry behind.
-/// Memory is bounded: one path per node (`max_nodes`) and at most
-/// `MAX_CACHED_GRADIENTS` stop lists.
+/// `path` / `polyline` / `polygon` (no units), stops per (owner,
+/// current color) and decoded `data:` images. An entry is stored only once
+/// it is complete, so a cancelled or budget-limited build never leaves a
+/// wrong entry behind. Memory is bounded: one path per node (`max_nodes`),
+/// at most `MAX_CACHED_GRADIENTS` stop lists, and images within the
+/// `max_image_bytes` of the build that decoded them.
 #[derive(Default)]
 pub(crate) struct DocCache {
     paths: OnceLock<Box<[PathSlot]>>,
     stops: Mutex<HashMap<(NodeId, Color), Option<StopList>>>,
+    images: Mutex<ImageCache>,
+}
+
+/// Decoded `data:` images shared by every build of a document, keyed by
+/// the URI's length and hash (an entry names the node whose `href` it
+/// came from, so a hash collision is detected by comparing the text).
+/// Holds at most the `max_image_bytes` of the build that stored them.
+#[derive(Default)]
+struct ImageCache {
+    map: HashMap<(usize, u64), (NodeId, ImageSource)>,
+    bytes: usize,
+}
+
+/// Decoded bytes an image source holds (nested documents count their
+/// source text; their own images are cached by the nested document).
+fn image_source_bytes(source: &ImageSource, uri_len: usize) -> usize {
+    match source {
+        ImageSource::Raster(p) => (p.width() as usize)
+            .saturating_mul(p.height() as usize)
+            .saturating_mul(4),
+        ImageSource::Svg(_) => uri_len,
+    }
+}
+
+fn uri_key(href: &str) -> (usize, u64) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    (
+        href.len(),
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(href),
+    )
 }
 
 /// Cached geometry of one node: unset until first use, `None` when the
@@ -1915,6 +1946,26 @@ impl DocCache {
         if map.len() < MAX_CACHED_GRADIENTS {
             map.insert(key, stops);
         }
+    }
+
+    /// A previously decoded image with this exact `href` text.
+    fn image(&self, doc: &SvgDocument, href: &str) -> Option<ImageSource> {
+        let cache = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        let (node, source) = cache.map.get(&uri_key(href))?;
+        (doc.href(*node) == Some(href)).then(|| source.clone())
+    }
+
+    /// Keeps a decoded image for later builds while the cache stays within
+    /// `max_bytes` (the build's image budget).
+    fn insert_image(&self, node: NodeId, href: &str, source: &ImageSource, max_bytes: usize) {
+        let bytes = image_source_bytes(source, href.len());
+        let mut cache = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = uri_key(href);
+        if cache.map.contains_key(&key) || cache.bytes.saturating_add(bytes) > max_bytes {
+            return;
+        }
+        cache.bytes += bytes;
+        cache.map.insert(key, (node, source.clone()));
     }
 }
 
@@ -3618,7 +3669,26 @@ impl<'d> Builder<'d, '_> {
         if let Some(hit) = self.image_cache.get(href) {
             return hit.clone();
         }
-        let decoded = self.decode_image(href);
+        // Decoded by an earlier build of this document: charge its pixels to
+        // this build (the scene holds them) without decoding again. Nested
+        // documents are charged for their own images when built, as below.
+        let decoded = match doc.cache().image(doc, href) {
+            Some(source) => {
+                let pixels = match &source {
+                    ImageSource::Raster(_) => image_source_bytes(&source, 0),
+                    ImageSource::Svg(_) => 0,
+                };
+                self.charge_image(pixels as u64).then_some(source)
+            }
+            None => {
+                let decoded = self.decode_image(href);
+                if let Some(source) = &decoded {
+                    doc.cache()
+                        .insert_image(id, href, source, self.options.limits.max_image_bytes);
+                }
+                decoded
+            }
+        };
         self.image_cache.insert(href, decoded.clone());
         decoded
     }

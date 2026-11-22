@@ -40,6 +40,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   million full-canvas draws took an estimated 43 minutes at 1024²; it now
   stops after about 11 s.
 
+### Performance (phase 18)
+- Decoded `data:` images (and parsed SVG images) are cached per document
+  and reused by later flattens; each build still charges their pixels to
+  `max_image_bytes`. Re-flattening a document with a 4096² PNG went from
+  128 ms to 42 µs per frame.
+
 ### Fixed (phase 18)
 - Filtered elements whose filter region exceeds `MAX_FILTER_PIXELS`
   (4096², reached by full-canvas filters at 4096 px outputs and above)
