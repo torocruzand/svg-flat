@@ -58,6 +58,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   128 ms to 42 µs per frame.
 
 ### Fixed (phase 18)
+- Filters on rotated, skewed or mirrored elements run in filter space
+  (the element's user space scaled by the transform's axis lengths) and
+  the result is drawn back through the remaining transform, as resvg and
+  browsers do. Offsets, blurs, lighting and subregions used to follow the
+  device axes: 12 more resvg reference tests match.
 - Filtered elements whose filter region exceeds `MAX_FILTER_PIXELS`
   (4096², reached by full-canvas filters at 4096 px outputs and above)
   or the filter memory budget are filtered at reduced resolution (the

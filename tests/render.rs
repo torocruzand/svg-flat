@@ -2485,6 +2485,40 @@ fn marker_percentages_refer_to_the_viewport() {
 }
 
 #[test]
+fn filters_run_in_user_space_under_rotation_and_mirroring() {
+    // `rotate(90)` maps user +x to device +y: dx="10" moves the square
+    // down. Device space would move it right instead.
+    let svg = |t: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <filter id="f" x="-1" y="-1" width="3" height="3"><feOffset dx="10"/></filter>
+            <g transform="{t}"><rect width="10" height="10" fill="lime" filter="url(#f)"/></g></svg>"#
+        )
+    };
+    let pm = render(&svg("translate(20 0) rotate(90)"), 40, 40);
+    assert_eq!(px(&pm, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5)[3], 0);
+    assert_eq!(px(&pm, 25, 5)[3], 0);
+    // A mirrored x axis moves it left.
+    let pm = render(&svg("translate(30 10) scale(-1 1)"), 40, 40);
+    assert_eq!(px(&pm, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 25, 15)[3], 0);
+    // Skew: the blur follows the element; opaque inside, transparent far
+    // outside, and the layer keeps its opacity.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+        <filter id="b"><feGaussianBlur stdDeviation="0.5"/></filter>
+        <g transform="translate(10 10) skewX(30)" opacity="0.5"><rect width="20" height="20" fill="lime" filter="url(#b)"/></g></svg>"#,
+        60,
+        40,
+    );
+    let c = px(&pm, 25, 20);
+    assert!(c[1] == 255 && c[3].abs_diff(128) <= 2, "{c:?}");
+    assert_eq!(px(&pm, 2, 20)[3], 0);
+    assert_eq!(px(&pm, 55, 20)[3], 0);
+}
+
+#[test]
 fn plus_lighter_adds_premultiplied_colors() {
     // Over opaque rgb(0,128,0): premultiplied (100, 50, 0, 0.5) adds to
     // (100, 178, 0, 1). Over nothing it is plain source. Over itself an
@@ -2501,6 +2535,15 @@ fn plus_lighter_adds_premultiplied_colors() {
     assert!(near(px(&pm, 5, 5), [100, 178, 0, 255]), "{:?}", px(&pm, 5, 5));
     assert!(near(px(&pm, 15, 5), [200, 100, 0, 128]), "{:?}", px(&pm, 15, 5));
     assert!(near(px(&pm, 25, 5), [255, 200, 0, 255]), "{:?}", px(&pm, 25, 5));
+    // `feBlend` has no `plus-lighter`: it falls back to normal.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+        <filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="blue"/><feBlend mode="plus-lighter" in2="SourceGraphic"/></filter>
+        <rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"#,
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 0, 255, 255]);
 }
 
 #[test]

@@ -803,6 +803,13 @@ fn crop_layer(layer: &mut Layer, to: IRect) -> bool {
     true
 }
 
+/// Whether filter effects under `t` (user → device) must run in filter
+/// space: rotation, skew or a mirrored axis. Positive axis-aligned scales
+/// filter correctly in device space.
+fn needs_filter_space(t: &Transform) -> bool {
+    t.b != 0.0 || t.c != 0.0 || t.a < 0.0 || t.d < 0.0
+}
+
 /// Premultiplied `f32` pixels of a 16-bit layer over `r`, averaged over
 /// `k × k` blocks (`k = 1` converts only).
 fn downsample(data: &[u16], r: IRect, k: usize) -> Vec<[f32; 4]> {
@@ -1391,7 +1398,7 @@ impl Renderer<'_> {
         let bounds = layer_bounds(commands, view, world, self.limits.max_layer_bytes);
         let mut push_index = 0usize;
         let mut skip_depth = 0usize;
-        for cmd in commands {
+        for (at, cmd) in commands.iter().enumerate() {
             if self.cancelled() {
                 return Err(SvgError::Cancelled);
             }
@@ -1417,7 +1424,18 @@ impl Renderer<'_> {
                     // Layers count against `max_scene_commands` like draws;
                     // past it, a layer is skipped with its content.
                     match b {
-                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => self.push_layer(l, b)?,
+                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => {
+                            if let Some(f) = l.filter.as_deref()
+                                && needs_filter_space(&f.transform)
+                            {
+                                // Rendered here as a whole; skip the content
+                                // and the matching `PopLayer` below.
+                                self.filtered_in_user_space(&commands[at..], l, f, b)?;
+                                skip_depth = 1;
+                            } else {
+                                self.push_layer(l, b)?;
+                            }
+                        }
                         _ => skip_depth = 1,
                     }
                 }
@@ -1428,6 +1446,113 @@ impl Renderer<'_> {
         if self.cancelled() {
             return Err(SvgError::Cancelled);
         }
+        Ok(())
+    }
+
+    /// A filtered layer whose transform rotates, skews or mirrors: filter
+    /// effects are defined in the element's user space, so the content is
+    /// rendered into an axis-aligned buffer in filter space (user space
+    /// scaled by the transform's axis lengths, as resvg and browsers do),
+    /// filtered there, and drawn back through the remaining rotation or
+    /// skew as a smoothed image inside the layer, which then composites
+    /// with its clip, mask, opacity and blend mode as usual.
+    ///
+    /// `from` starts at the layer's `PushLayer`. The buffer is the filter
+    /// region within the layer's device rectangle mapped back, scaled down
+    /// to fit [`crate::filter::MAX_FILTER_PIXELS`]; the filter itself keeps
+    /// every budget and fallback of [`apply_filter`](Self::apply_filter).
+    fn filtered_in_user_space(
+        &mut self,
+        from: &[SceneCommand],
+        l: &LayerCommand,
+        f: &crate::filter::Filter,
+        bounds: LayerRect,
+    ) -> Result<(), SvgError> {
+        let t = f.transform;
+        let (sx, sy) = (t.a.hypot(t.b), t.c.hypot(t.d));
+        let inv = t.invert();
+        // The content between this `PushLayer` and its `PopLayer`.
+        let mut depth = 0usize;
+        let end = from
+            .iter()
+            .position(|c| {
+                match c {
+                    SceneCommand::PushLayer(_) => depth += 1,
+                    SceneCommand::PopLayer => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0
+            })
+            .unwrap_or(from.len());
+        let content = from.get(1..end).unwrap_or_default();
+        let plain = LayerCommand {
+            filter: None,
+            ..l.clone()
+        };
+        let Some(inv) = inv.filter(|_| sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) else {
+            // Degenerate transform: nothing to filter (an empty layer).
+            self.push_layer(&plain, bounds)?;
+            self.pop_layer();
+            return Ok(());
+        };
+        // Filter space: device → user → scaled. The buffer covers the filter
+        // region where it can reach the layer's device rectangle.
+        let to_filter = Transform::scale(sx, sy) * inv;
+        let reach = bounds.rect.to_rect().transform(&to_filter);
+        let region = f.region.transform(&Transform::scale(sx, sy));
+        let area = region
+            .intersection(&reach)
+            .filter(|r| r.width() >= 0.5 && r.height() >= 0.5);
+        let mut k = 1.0f64;
+        let mut px = None;
+        if let Some(a) = area {
+            let pixels = a.width() as f64 * a.height() as f64;
+            let max = crate::filter::MAX_FILTER_PIXELS as f64;
+            if pixels.is_finite() {
+                k = (pixels / max).sqrt().max(1.0);
+                let s = 1.0 / k as f32;
+                let (x0, y0) = ((a.x0 * s).floor(), (a.y0 * s).floor());
+                let (x1, y1) = ((a.x1 * s).ceil(), (a.y1 * s).ceil());
+                let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+                if w > 0 && h > 0 && w.saturating_mul(h) <= crate::filter::MAX_FILTER_PIXELS {
+                    px = Some((x0, y0, w, h));
+                }
+            }
+        }
+        self.push_layer(&plain, bounds)?;
+        if let Some((x0, y0, w, h)) = px {
+            // Device → buffer pixels, and the filter's user → buffer pixels.
+            let to_buf = Transform::translate(-x0, -y0) * Transform::scale(1.0 / k, 1.0 / k) * to_filter;
+            let rect = IRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            };
+            let moved = prefix_transform(content, &to_buf);
+            let filter = match prefix_transform(&[SceneCommand::PushLayer(l.clone())], &to_buf).pop() {
+                Some(SceneCommand::PushLayer(pl)) => pl.filter,
+                _ => None,
+            };
+            if let Some(filter) = filter
+                && self.charge_work(rect.area())
+                && let Some(mut layer) = self.render_isolated(&moved, rect, rect)?
+            {
+                self.apply_filter(&mut layer, &filter);
+                let mut rgba = vec![0u8; w * h * 4];
+                to_rgba8(&mut rgba, &layer.data, false);
+                self.recycle(layer.data);
+                if let Some(image) = Pixmap::from_rgba(w as u32, h as u32, rgba) {
+                    let back = to_buf.invert().unwrap_or(Transform::IDENTITY);
+                    self.image(&ImageCommand {
+                        image: Arc::new(image),
+                        transform: back,
+                        smooth: true,
+                    })?;
+                }
+            }
+        }
+        self.pop_layer();
         Ok(())
     }
 
