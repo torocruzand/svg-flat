@@ -2485,6 +2485,54 @@ fn marker_percentages_refer_to_the_viewport() {
 }
 
 #[test]
+fn namespace_prefixes_are_resolved() {
+    // Elements: an explicit `svg:` prefix is SVG; a default namespace that
+    // is not SVG hides unprefixed elements.
+    let pm = render(
+        r#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg" width="20" height="20"><svg:rect width="20" height="20" fill="lime"/></svg:svg>"#,
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 10, 10), [0, 255, 0, 255]);
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <s:g xmlns="http://www.example.org/notsvg" xmlns:s="http://www.w3.org/2000/svg">
+        <s:rect width="20" height="10" fill="lime"/><rect y="10" width="20" height="10" fill="red"/></s:g></svg>"#,
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 10, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 10, 15)[3], 0);
+    // Attributes: any prefix bound to XLink is `xlink:`; `xlink:` bound to
+    // another namespace, or `svg:href`, is not a reference.
+    let gradients = r#"<linearGradient id="red"><stop stop-color="red"/></linearGradient>
+        <linearGradient id="lime"><stop stop-color="lime"/></linearGradient>"#;
+    let pm = render(
+        &format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:d="http://www.w3.org/1999/xlink" xmlns:svg="http://www.w3.org/2000/svg" width="30" height="10">{gradients}
+            <linearGradient id="a" d:href="#lime"/><rect width="10" height="10" fill="url(#a)"/>
+            <linearGradient id="b" href="#lime" svg:href="#red"/><rect x="10" width="10" height="10" fill="url(#b)"/>
+            <g xmlns:xlink="http://example.org/notxlink"><linearGradient id="c" xlink:href="#red"><stop stop-color="lime"/></linearGradient></g>
+            <rect x="20" width="10" height="10" fill="url(#c)"/></svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 25, 5), [0, 255, 0, 255]);
+    // Documents without declarations keep working (`xlink:` included).
+    let pm = render(
+        &format!(
+            r##"<svg width="10" height="10">{gradients}<linearGradient id="a" xlink:href="#lime"/><rect width="10" height="10" fill="url(#a)"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+}
+
+#[test]
 fn filters_past_the_filter_pixel_cap_render_at_reduced_resolution() {
     // At 4200² the default region (the rect plus 10% each side, 2520²
     // pixels) fits `MAX_FILTER_PIXELS` (4096²) and the canvas-wide region

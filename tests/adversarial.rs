@@ -84,6 +84,31 @@ fn attribute_flood_is_rejected() {
     assert_eq!(err, SvgError::TooManyAttributes { limit: 1024 });
 }
 
+/// Namespace declarations are resolved with per-prefix stacks: deep
+/// nesting with a thousand declarations per level stays linear.
+#[test]
+fn namespace_declaration_floods_are_linear() {
+    let decls: String = (0..1000).map(|i| format!(r#" xmlns:p{i}="urn:x{i}""#)).collect();
+    let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+    for _ in 0..100 {
+        let _ = write!(s, "<g{decls}>");
+    }
+    for i in 0..20_000 {
+        let _ = write!(
+            s,
+            r##"<p{}:rect p{}:x="1" xlink:href="#a"/>"##,
+            i % 1000,
+            (i + 7) % 1000
+        );
+    }
+    s.push_str(&"</g>".repeat(100));
+    s.push_str("</svg>");
+    let doc = timed(|| SvgDocument::parse(&s)).unwrap();
+    // Foreign elements draw nothing.
+    let pm = timed(|| doc.render_rgba(16, 16, Color::BLACK));
+    assert!(pm.data().iter().all(|&b| b == 0));
+}
+
 #[test]
 fn ampersand_flood_is_linear() {
     let s = format!(

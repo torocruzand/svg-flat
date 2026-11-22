@@ -4,10 +4,101 @@
 //! instructions and DOCTYPE (skipped). Only the five predefined entities and
 //! numeric character references are expanded: custom `<!ENTITY>` declarations
 //! are never expanded, which makes "billion laughs" style attacks impossible.
+//!
+//! Namespace prefixes are resolved against the `xmlns` / `xmlns:*`
+//! declarations in scope: elements in the SVG namespace keep their local
+//! name, elements bound to another namespace get a name no SVG element
+//! has (`{uri}local`), and attribute prefixes bound to XLink become
+//! `xlink:`. Names without a declaration are taken as SVG (and `xlink:` as
+//! XLink), as browsers do for documents that omit `xmlns`.
 
 use crate::SvgError;
 use crate::lexer::{Progress, is_ws};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+
+/// In-scope namespace declarations: a stack of URIs per prefix (`""` for
+/// the default namespace). Lookups are O(1) and every declaration is pushed
+/// and popped once, so the work is linear in the number of attributes.
+#[derive(Default)]
+struct Namespaces {
+    map: HashMap<String, Vec<String>>,
+}
+
+impl Namespaces {
+    /// Pushes the declarations among `attrs`; returns their prefixes.
+    fn declare(&mut self, attrs: &[Attribute]) -> Vec<String> {
+        let mut declared = Vec::new();
+        for a in attrs {
+            let prefix = if a.name == "xmlns" {
+                ""
+            } else if let Some(p) = a.name.strip_prefix("xmlns:") {
+                p
+            } else {
+                continue;
+            };
+            self.map
+                .entry(prefix.to_string())
+                .or_default()
+                .push(a.value.trim().to_string());
+            declared.push(prefix.to_string());
+        }
+        declared
+    }
+
+    fn undeclare(&mut self, declared: Vec<String>) {
+        for prefix in declared {
+            if let Some(v) = self.map.get_mut(&prefix) {
+                v.pop();
+            }
+        }
+    }
+
+    fn uri(&self, prefix: &str) -> Option<&str> {
+        if self.map.is_empty() {
+            return None;
+        }
+        self.map
+            .get(prefix)?
+            .last()
+            .map(String::as_str)
+            .filter(|u| !u.is_empty())
+    }
+
+    /// The stored name of an element written `qname`.
+    fn element_name(&self, qname: &str) -> String {
+        let (prefix, local) = qname.split_once(':').unwrap_or(("", qname));
+        match self.uri(prefix) {
+            None | Some(SVG_NS) => local.to_string(),
+            Some(uri) => format!("{{{uri}}}{local}"),
+        }
+    }
+
+    /// Normalizes prefixed attribute names: XLink → `xlink:`, other bound
+    /// namespaces (SVG's included: `svg:href` is not `href`) → `{uri}local`.
+    fn rename_attrs(&self, attrs: &mut [Attribute]) {
+        for a in attrs {
+            let Some((prefix, local)) = a.name.split_once(':') else {
+                continue;
+            };
+            if prefix == "xmlns" || prefix == "xml" {
+                continue;
+            }
+            match self.uri(prefix) {
+                None => {}
+                Some(XLINK_NS) => a.name = format!("xlink:{local}"),
+                Some(uri) => a.name = format!("{{{uri}}}{local}"),
+            }
+        }
+    }
+}
+
+/// The local part of a stored element name (`{uri}local` or `local`).
+fn stored_local(name: &str) -> &str {
+    name.rfind('}').map_or(name, |i| &name[i + 1..])
+}
 
 /// Index of a node in [`XmlTree::nodes`].
 pub(crate) type NodeId = usize;
@@ -125,6 +216,9 @@ pub(crate) fn parse(
     let len = b.len();
     let mut nodes: Vec<Node> = Vec::new();
     let mut stack: Vec<NodeId> = Vec::new();
+    // Namespace prefixes declared by each open element (parallel to `stack`).
+    let mut scopes: Vec<Vec<String>> = Vec::new();
+    let mut ns = Namespaces::default();
     let mut root: Option<NodeId> = None;
     let mut element_count = 0usize;
     let mut i = 0usize;
@@ -203,8 +297,11 @@ pub(crate) fn parse(
                     return Err(xml_err(start, "malformed end tag"));
                 }
                 let open = stack.pop().ok_or_else(|| xml_err(start, "unexpected end tag"))?;
-                if element_name(&nodes, open) != name {
+                if stored_local(&element_name(&nodes, open)) != name {
                     return Err(xml_err(start, "mismatched end tag"));
+                }
+                if let Some(declared) = scopes.pop() {
+                    ns.undeclare(declared);
                 }
                 i = j + 1;
             } else {
@@ -217,7 +314,7 @@ pub(crate) fn parse(
                 if j == i + 1 {
                     return Err(xml_err(start, "invalid tag name"));
                 }
-                let name = local_name(&input[i + 1..j]).to_string();
+                let qname = &input[i + 1..j];
                 let mut attrs: Vec<Attribute> = Vec::new();
                 let mut seen: Option<HashSet<String>> = None;
                 let self_closing;
@@ -291,6 +388,14 @@ pub(crate) fn parse(
                         });
                     }
                     j = v_end + 1;
+                }
+                let declared = ns.declare(&attrs);
+                let name = ns.element_name(qname);
+                ns.rename_attrs(&mut attrs);
+                if self_closing {
+                    ns.undeclare(declared);
+                } else {
+                    scopes.push(declared);
                 }
                 element_count += 1;
                 if element_count > max_nodes {

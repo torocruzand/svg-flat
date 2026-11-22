@@ -40,6 +40,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   million full-canvas draws took an estimated 43 minutes at 1024²; it now
   stops after about 11 s.
 
+### Added (phase 18)
+- XML namespace prefixes are resolved against `xmlns` / `xmlns:*`
+  declarations: `svg:rect` under `xmlns:svg` is SVG, elements bound to
+  another namespace are not rendered, any prefix bound to XLink works as
+  `xlink:`, and `xlink:` or `svg:` prefixes bound elsewhere are not
+  references. Documents without declarations behave as before. Entities
+  are still never expanded.
+
 ### Performance (phase 18)
 - Decoded `data:` images (and parsed SVG images) are cached per document
   and reused by later flattens; each build still charges their pixels to
