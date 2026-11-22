@@ -163,12 +163,18 @@ fn nested_pseudo_class_lists_are_charged() {
         let sub = vec![e(k - 1); 16].join(",");
         format!("{}:is({sub})", format!(":not({sub})").repeat(15))
     }
-    let mut s = format!("<svg><style>{}{{fill:red}}</style>", e(2));
-    s.push_str(&"<g/>".repeat(2000));
-    s.push_str("</svg>");
+    let doc = |k: u32, n: usize| {
+        let mut s = format!("<svg><style>{}{{fill:red}}</style>", e(k));
+        s.push_str(&"<g/>".repeat(n));
+        s.push_str("</svg>");
+        s
+    };
     let opts = ParseOptions::default().max_css_work(1_000_000);
-    let err = timed(|| SvgDocument::parse_with_options(&s, &opts)).unwrap_err();
+    // 257 compounds tested per element: 5000 elements exceed the budget.
+    let err = timed(|| SvgDocument::parse_with_options(&doc(1, 5000), &opts)).unwrap_err();
     assert_eq!(err, SvgError::StyleTooComplex { limit: 1_000_000 });
+    // 65,793 compounds exceed the per-selector cap: the rule is skipped.
+    timed(|| SvgDocument::parse_with_options(&doc(2, 5000), &opts)).unwrap();
     // Small nested lists stay cheap.
     let ok = r#"<svg><style>rect:is(.a, .b, :not(.c, .d)) { fill: red }</style><rect class="a"/></svg>"#;
     SvgDocument::parse_with_options(ok, &ParseOptions::default().max_css_work(100)).unwrap();
@@ -568,6 +574,44 @@ fn backtracking_selectors_are_budgeted() {
     s.push_str("</g></svg>");
     let r = timed(|| SvgDocument::parse(&s));
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+}
+
+/// `(:not(L))×15 :is(L)` where `L` is 16 copies of `e`: false for `<g>` only
+/// after testing every compound nested inside it.
+fn nested_logical(e: &str) -> String {
+    let list = [e; 16].join(",");
+    format!("{}:is({list})", format!(":not({list})").repeat(15))
+}
+
+#[test]
+fn nested_logical_pseudo_classes_are_bounded() {
+    // Audit H2: two levels of 16 × 16 nesting (65 536 compounds) in one
+    // rule, matched against every element. This used to be charged ~2 work
+    // units per element while doing 65 536 compound tests.
+    let rule = nested_logical(&nested_logical("a"));
+    let svg = format!(
+        r#"<svg><style>{rule} {{ fill: red }}</style>{}</svg>"#,
+        "<g/>".repeat(10_000)
+    );
+    let r = timed(|| SvgDocument::parse(&svg));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+}
+
+#[test]
+fn nested_compound_work_is_charged() {
+    // One rule of 1 + 16 × 16 compounds (under the per-selector cap), all
+    // tested against each of 1 000 elements: ~257 000 units of real work,
+    // which used to be charged as ~1 000.
+    let rule = format!(":not({})", ["a"; 16].join(",")).repeat(16);
+    let svg = format!(
+        r#"<svg><style>{rule} {{ fill: red }}</style>{}</svg>"#,
+        "<g/>".repeat(1000)
+    );
+    let opts = ParseOptions::default().max_css_work(200_000);
+    let err = timed(|| SvgDocument::parse_with_options(&svg, &opts)).unwrap_err();
+    assert_eq!(err, SvgError::StyleTooComplex { limit: 200_000 });
+    let opts = ParseOptions::default().max_css_work(300_000);
+    timed(|| SvgDocument::parse_with_options(&svg, &opts)).unwrap();
 }
 
 struct TinyOutliner;

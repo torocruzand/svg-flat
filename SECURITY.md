@@ -51,7 +51,8 @@ otherwise.
   example, icons rarely need more than 10k nodes).
 - Run parsing and rendering on a worker thread. Set `RenderOptions::cancel`
   from a timer to enforce a wall-clock deadline on rendering; parsing is
-  bounded by its limits and is not cancellable.
+  bounded by its limits (stylesheet matching by `max_css_work`: lower it
+  if parse latency matters) and is not cancellable.
 - The defaults allow a few GiB at peak for one hostile document (see the
   README "Limits" section). Lower `max_layer_bytes`, `max_image_bytes`,
   `max_scene_commands`, `max_pixel_work` and `max_input_bytes` on

@@ -20,11 +20,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whose results the output never reads are skipped. A chain of 63
   full-size `feConvolveMatrix` primitives used to ignore cancellation for
   15 s per megapixel; it now stops within milliseconds.
-- Every compound selector evaluated inside `:is()`, `:not()` and
-  `:where()` is charged to `ParseOptions::max_css_work`. Tag-only
-  compounds were free, so one 150 KB selector cost 0.4 ms per element
-  (about 400 s at `max_nodes`); such documents now fail with
-  `StyleTooComplex` within the budget.
+- `max_css_work` now charges every compound selector test, including
+  those nested in `:not()`, `:is()` and `:where()`. Before, nested
+  compounds were free, so one rule could make parsing take seconds per
+  thousand elements (audit H2). Selectors with more than 1024 compounds
+  in all, nested ones included, are skipped.
 - Fills, strokes, clip shapes, `stroke::stroke_to_path` and `<textPath>`
   stop flattening once a path exceeds twice `max_path_edges` points,
   instead of flattening it completely and then discarding it: a 61 KB
