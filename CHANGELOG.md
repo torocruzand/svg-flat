@@ -6,7 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing yet.
+### Security
+- `max_css_work` now charges every compound selector test, including
+  those nested in `:not()`, `:is()` and `:where()`. Before, nested
+  compounds were free, so one rule could make parsing take seconds per
+  thousand elements (audit H2). Selectors with more than 1024 compounds
+  in all, nested ones included, are skipped.
 
 ## [0.1.0] - unreleased
 

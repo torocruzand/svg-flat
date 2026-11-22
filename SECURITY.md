@@ -48,6 +48,9 @@ otherwise.
   example, icons rarely need more than 10k nodes).
 - Run rendering on a worker thread and set `RenderOptions::cancel` from a
   timer to enforce a deadline.
+- Parsing takes no cancel flag. Its time is bounded by `ParseOptions`
+  alone, and stylesheet matching by `max_css_work`: lower it if parse
+  latency matters, and parse on a worker thread too.
 - Rendering needs a fixed amount of stack, whatever the nesting depth:
   256 KiB is enough in release and debug builds.
 - Choose the output size yourself: never take it from the document

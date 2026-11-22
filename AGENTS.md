@@ -94,7 +94,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Input size, nodes, depth, attributes | `ParseOptions::{max_input_bytes, max_nodes, max_depth, max_attributes}` |
 | Decompressed `.svgz` size | `max_input_bytes`, enforced inside `inflate` |
 | Reference fan-out (`<use>`, `clip-path`), weighted by geometry size | `ParseOptions::max_expanded_nodes` |
-| CSS matching | `ParseOptions::max_css_work`; values over `style::MAX_PROPERTY_LEN` are ignored |
+| CSS matching | `ParseOptions::max_css_work` (every compound test, nested ones included); selectors over `css::MAX_SELECTOR_WEIGHT` compounds and values over `style::MAX_PROPERTY_LEN` are ignored |
 | Builder work (element visits, bbox walks, gradient resolution) | `Builder::budget` (= `max_expanded_nodes`) |
 | Gradient stops, dash entries, cached gradients | `MAX_GRADIENT_STOPS`, `MAX_DASH_ENTRIES`, `MAX_CACHED_GRADIENTS` |
 | Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` |
