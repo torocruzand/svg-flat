@@ -182,6 +182,10 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
   a weekly workflow runs it (no panics or hangs). 1280 of 1754 tests match
   (1303 of 1798 with `--lenient-cycles`), 91% of the non-text tests; the
   remaining mismatches are listed in `docs/ARCHITECTURE.md`.
+- **Differential testing against resvg**: [`tools/compare-resvg`](https://github.com/torocruzand/svg-flat/blob/main/tools/compare-resvg/README.md)
+  renders any set of SVG files with svg-flat and with resvg and writes a
+  report sorted by discrepancy, with side-by-side and heatmap images and
+  timings for both (a standalone crate; the library stays dependency-free).
 - **Verification tooling** ([docs/verification.md](https://github.com/torocruzand/svg-flat/blob/main/docs/verification.md)):
   coverage-guided cargo-fuzz targets, Miri, AddressSanitizer,
   ThreadSanitizer and MemorySanitizer runs of the test suite, a

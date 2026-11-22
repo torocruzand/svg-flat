@@ -18,6 +18,7 @@ dependency graph (and none are counted by the unsafe-code check).
 | cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
 | Kani 0.68.0 | 9 bounded proofs of small critical functions | yes (~30 s of proving) | — |
 | cargo-mutants 27.1.0 | mutation testing of the parsers and decoders | — (CI only, never locally) | 8 shards |
+| [compare-resvg](../tools/compare-resvg/README.md) | differential rendering against resvg 0.50.0 | builds, lints, smoke run on `tests/data` | resvg suite on demand (`compare-resvg.yml`) |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -260,3 +261,39 @@ Remaining survivors, and why they stay:
   `png` fuzz targets, and remain candidates for future tests. Several
   XML tokenizer survivors change only which error a malformed document
   reports.
+
+## Differential testing against resvg (compare-resvg)
+
+[`tools/compare-resvg`](../tools/compare-resvg/README.md) renders any set
+of SVG files with svg-flat and with resvg 0.50.0 at the same size, and
+writes `comparison-report.md` (sorted worst first, with timings for both)
+plus a `[svg-flat | resvg | heatmap]` image for every file that differs.
+Each renderer runs on each file in its own child process with a time and
+memory limit, so it doubles as a crash and hang detector for both
+libraries. It complements `examples/reference_suite.rs`, which compares
+against the suite's expected images rather than another renderer.
+
+```sh
+cd tools/compare-resvg
+cargo run --release -- --out report path/to/svgs
+```
+
+CI builds and lints it, runs its unit tests and runs it on the
+`tests/data` inputs on every pull request; the manual `compare-resvg`
+workflow runs it on the pinned resvg test suite and uploads the report.
+
+**Findings** (resvg suite at commit 433d021, 1801 files, intrinsic size,
+threshold 3): svg-flat never panicked, crashed or hung; both rendered 1751
+files. 27 are pixel-identical, 1326 differ in at most 1% of pixels
+(anti-aliasing at edges) and 397 in more than 1% (71 with the threshold
+at 40). svg-flat rejects 47 documents resvg renders (reference cycles and
+external references, rejected by design); resvg rejects 3 that svg-flat
+renders (zero and negative size, a non-UTF-8 encoding). Of the non-text
+files differing in more than 1% of pixels, 328 match the suite's
+reference image in svg-flat (resvg 0.50 deviates, or the difference is
+within the reference tolerance) and 53 miss it in both comparisons
+(the known filter-space, JPEG/GIF/WebP and resvg-specific clusters listed
+in `docs/ARCHITECTURE.md`). On the files both rendered, svg-flat took
+0.66× resvg's time (737 ms vs 1110 ms in total). Running the tool on the
+`tests/data` regression inputs found that resvg 0.50 panics
+(`Option::unwrap()` on `None`) on `filter-offset-overflow.svg`.
