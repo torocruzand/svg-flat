@@ -78,6 +78,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tests/regressions.rs` | Replays `tests/data/regressions/*.svg`: every input that ever crashed or hung |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
+| `tools/compare-resvg/` | Differential testing against resvg: report, side-by-side and heatmap images, timings (standalone crate, never a library dependency) |
 | `tools/gpu-scene-bench/` | Frame-reuse benchmarks (criterion, stats_alloc; standalone crate, never a library dependency) and `baseline.md` |
 | `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
 | `fuzz-libfuzzer/` | cargo-fuzz (libFuzzer) targets: standalone nightly-only crate, never a library dependency |
