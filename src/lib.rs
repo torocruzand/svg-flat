@@ -338,9 +338,10 @@ pub struct RenderOptions<'a> {
     pub glyph_outliner: Option<&'a dyn GlyphOutliner>,
     /// Rasterizer resource limits.
     pub limits: RenderLimits,
-    /// Cooperative cancellation flag, checked between draw commands and
-    /// every few rows. Set it from another thread to bound render time;
-    /// the render then fails with [`SvgError::Cancelled`].
+    /// Cooperative cancellation flag, checked while building the scene,
+    /// between draw commands, every few rows of a fill and every few rows
+    /// of each filter primitive. Set it from another thread to bound render
+    /// time; the render then fails with [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
     /// Optional decoder for embedded image formats other than PNG and SVG.
     pub image_decoder: Option<&'a dyn ImageDecoder>,

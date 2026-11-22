@@ -209,6 +209,47 @@ fn rendering_is_cancellable() {
     );
 }
 
+/// A chain of 63 full-size 15×15 convolutions ran for 15 s per Mpx and
+/// ignored the cancel flag (phase 18, H1). Kernels now poll it every few
+/// rows.
+#[test]
+fn filter_kernels_observe_cancellation() {
+    let kernel = vec!["1"; 225].join(" ");
+    let prim = format!(r#"<feConvolveMatrix order="15" kernelMatrix="{kernel}"/>"#);
+    let s = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1">{}</filter><rect width="100" height="100" filter="url(#f)"/></svg>"#,
+        prim.repeat(63)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let cancel = AtomicBool::new(false);
+    let opts = RenderOptions::default().cancel(Some(&cancel));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let r = doc.render_rgba_with_options(512, 512, Color::BLACK, &opts);
+        assert_eq!(r, Err(SvgError::Cancelled));
+        assert!(t.elapsed() < common::time_bound() / 6, "{:?}", t.elapsed());
+    });
+}
+
+/// Primitives whose results nothing reads are not computed: 60 unused
+/// full-size convolutions cost nothing.
+#[test]
+fn unused_filter_primitives_are_skipped() {
+    let kernel = vec!["1"; 225].join(" ");
+    let prim = format!(r#"<feConvolveMatrix order="15" kernelMatrix="{kernel}" result="dead"/>"#);
+    let s = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1">{}<feFlood flood-color="red"/></filter><rect width="100" height="100" filter="url(#f)"/></svg>"#,
+        prim.repeat(60)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let p = timed(|| doc.render_rgba(512, 512, Color::BLACK));
+    assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
+}
+
 #[test]
 fn fill_edge_budget_skips_monster_paths() {
     let mut s = String::from(r#"<svg viewBox="0 0 100 100"><path d="M0 0"#);

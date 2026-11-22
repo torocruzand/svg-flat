@@ -1338,6 +1338,10 @@ impl Renderer<'_> {
                 SceneCommand::PopLayer => self.pop_layer(),
             }
         }
+        // The last command may have been a filtered layer that stopped early.
+        if self.cancelled() {
+            return Err(SvgError::Cancelled);
+        }
         Ok(())
     }
 
@@ -1714,13 +1718,16 @@ impl Renderer<'_> {
             .max_layer_bytes
             .saturating_sub(self.live_bytes)
             .saturating_sub(image_bytes.saturating_mul(used));
-        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget) {
+        let stop = crate::filter::Stop(self.cancel);
+        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget, stop) {
             Some(out) => {
                 for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
                     *d = s.map(to_u16);
                 }
             }
             None => match layer.fallback.take() {
+                // Cancelled: the caller reports it at the next check.
+                _ if stop.hit() => layer.data.fill(0),
                 // Edge bleed made the layer too large for the filter's
                 // buffers: retry on the clipped part (as without bleed).
                 Some(clipped) if crop_layer(layer, clipped) => self.apply_filter(layer, filter),

@@ -16,6 +16,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   included). PNG sizes are charged from the header before inflating, and
   identical `data:` URIs are decoded once. Twenty-four copies of a 4096²
   PNG in a 20 KB `.svgz` previously held 1.7 GB.
+- Filter primitives poll the cancel flag every 16 rows, and primitives
+  whose results the output never reads are skipped. A chain of 63
+  full-size `feConvolveMatrix` primitives used to ignore cancellation for
+  15 s per megapixel; it now stops within milliseconds.
 
 ## [0.1.0] - unreleased
 
