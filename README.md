@@ -148,11 +148,12 @@ fractions, and `textPath` text is always horizontal.
 | Stack overflow | The XML parser, validator and renderer don't recurse per nesting level, so deep documents render on small thread stacks. Nesting depth, including through references, is capped by `max_depth` as a resource bound. |
 | External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes`. CRC-32 is verified and Huffman tables are validated strictly. |
-| Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work`, a 16 KiB value cap |
-| Geometry blow-up | Off-screen culling before flattening, per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
+| Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work` (every compound tried costs a unit, including those inside `:is()` / `:not()`), a 16 KiB value cap |
+| Geometry blow-up | Off-screen culling before flattening, flattening that stops at the per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
+| Image bombs | PNG sizes are read from the header before decompressing; decoded images share `max_image_bytes` per document build (nested SVG images included); identical `data:` URIs decode once |
 | Layer memory | Layers sized to their bounding box, `RenderLimits::{max_layer_depth, max_layer_bytes}`; spare layers kept by a `Rasterizer` count against the same budget |
 | Hand-built scenes | `push_*` methods count draws and layers against `max_scene_commands` and cap nesting at `MAX_LAYER_NESTING`; the rasterizer enforces `max_scene_commands` on any command list |
-| Render time | Cooperative cancellation: `RenderOptions::cancel`, which also stops every rasterizer thread. Clip work tracks each clip shape's own area. |
+| Render time | `RenderLimits::max_pixel_work` bounds the pixel work of a render (draws, layers, clip shapes, filters weighted per primitive) without any host help; cooperative cancellation (`RenderOptions::cancel`) is checked while building the scene, between draws, every 32 rows of a fill and every 16 rows of a filter primitive, and stops every rasterizer thread. Parsing has no cancel flag: its limits bound it (well under a second at the defaults). |
 | Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change; one overflow found by libFuzzer is fixed. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
@@ -160,10 +161,31 @@ All limits are configurable through `ParseOptions` and `RenderLimits`. See
 
 ## Limits
 
-Parsing and rendering never read files, open sockets or run longer or
-allocate more than these bounds allow (wall-clock time is bounded by the
-host through `RenderOptions::cancel`). The defaults suit untrusted input
-on a desktop or server:
+Parsing and rendering never read files or open sockets, and every loop,
+allocation and recursion driven by the input is bounded by the limits
+below (render time by `max_pixel_work`; set `RenderOptions::cancel` for a
+tighter, wall-clock deadline). The defaults suit untrusted input on a
+desktop or server. With them, one parse plus render of a hostile document
+can still use a few GiB at peak (layers and filter buffers up to 1 GiB,
+decoded images 256 MiB, path data and the parsed tree roughly 10-16× the
+64 MiB input) and about ten seconds of CPU. Constrained hosts should
+lower them, for example:
+
+```rust
+use svg_flat::{ParseOptions, RenderLimits, RenderOptions};
+
+let parse = ParseOptions::default()
+    .max_input_bytes(4 << 20)
+    .max_nodes(100_000)
+    .max_expanded_nodes(1_000_000);
+let limits = RenderLimits::default()
+    .max_layer_bytes(128 << 20)
+    .max_image_bytes(32 << 20)
+    .max_scene_commands(100_000)
+    .max_pixel_work(1 << 29);
+let render = RenderOptions::default().limits(limits);
+# let _ = (parse, render);
+```
 
 | Limit | Default | Exceeding it |
 |---|---|---|
@@ -174,11 +196,15 @@ on a desktop or server:
 | `ParseOptions::max_attributes` | 1024 per element | `SvgError::TooManyAttributes` |
 | `ParseOptions::max_css_work` | 50,000,000 matching steps | `SvgError::StyleTooComplex` |
 | `RenderLimits::max_scene_commands` | 1,000,000 draws and layers | the rest of the document is dropped; `push_*` returns `SvgError::SceneCommandLimit` |
-| `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
+| `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke (flattening stops at twice as many points) | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
 | `RenderLimits::max_layer_depth` | 64 layers allocated at once | deeper layers are applied to each draw directly |
-| `RenderLimits::max_layer_bytes` | 1 GiB of layer and clip buffers | as above |
+| `RenderLimits::max_layer_bytes` | 1 GiB of layer, clip and filter buffers | as above; filters run at reduced resolution |
+| `RenderLimits::max_image_bytes` | 256 MiB of decoded image pixels per document build | later images are not drawn |
+| `RenderLimits::max_pixel_work` | 2³² pixel-work units (about ten seconds on a laptop) | the rest of the scene is dropped |
 | `raster::MAX_PIXELS` | 8192 × 8192 output pixels | `SvgError::InvalidSize` |
 | `image::MAX_IMAGE_PIXELS` | 4096 × 4096 per embedded image | the image is not drawn |
+| `filter::MAX_FILTER_PIXELS` | 4096 × 4096 filter working area | the filter runs at reduced resolution |
+| `filter::MAX_PRIMITIVES` | 64 primitives per filter chain | the element is not drawn |
 | `scene::MAX_GRADIENT_STOPS` | 1024 per gradient | later stops are ignored |
 | `raster::MAX_THREADS` | 64 rasterizer threads | clamped |
 

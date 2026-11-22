@@ -97,18 +97,19 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | CSS matching | `ParseOptions::max_css_work`; values over `style::MAX_PROPERTY_LEN` are ignored |
 | Builder work (element visits, bbox walks, gradient resolution) | `Builder::budget` (= `max_expanded_nodes`) |
 | Gradient stops, dash entries, cached gradients | `MAX_GRADIENT_STOPS`, `MAX_DASH_ENTRIES`, `MAX_CACHED_GRADIENTS` |
-| Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` |
+| Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` (flattening stops at 2 × that many points) |
 | Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
 | Output size | `raster::MAX_PIXELS` |
-| Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` (also enforced by the rasterizer on top-level draws) |
+| Emitted draw commands and layers (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` (also enforced by the rasterizer on top-level draws and layers) |
 | Hand-built scenes (`VectorScene::push_*`, `push_document`) | `max_scene_commands` (draws and layers), `scene::MAX_LAYER_NESTING`; `clear` keeps ≤ 2 × `max_scene_commands` capacity |
 | Per-document caches | one path per node (`max_nodes`), `MAX_CACHED_GRADIENTS` stop lists |
 | `Rasterizer` state kept between frames | spare layers within `max_layer_bytes`, buffers trimmed to `max_path_edges`, `MAX_CACHED_LUTS`, `MAX_SPARE_LAYERS` |
 | Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes`; edge bleed past the canvas capped by `raster::MAX_FILTER_BLEED` and an area factor |
-| Images | `image::MAX_IMAGE_PIXELS`, decode once per element, SVG images one level deep |
+| Images | `image::MAX_IMAGE_PIXELS`, `RenderLimits::max_image_bytes` (decoded pixels per build, charged from the PNG header), decode once per distinct `data:` URI, SVG images one level deep |
 | Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |
 | Text | `MAX_TEXT_CHARS` per `<text>` (also bounds outliner calls), cluster boundaries read up to text length + 2, bidi levels clamped to 125 (reordering passes), `MAX_BIDI_CONTROLS`, `MAX_DECORATIONS`, `MAX_DECORATION_RECTS`, tspan nesting 32 |
-| Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`) |
+| Render work | `RenderLimits::max_pixel_work` (scanned draw area, layer and clip area, filter area × `filter::work_per_pixel`) |
+| Wall-clock time | Host-controlled `RenderOptions::cancel` (`AtomicBool`), polled in the builder, between draws, every 32 fill rows and every 16 filter-kernel rows |
 
 A new feature that iterates over input **must** hook into one of these, or
 add a new documented limit with a test.
