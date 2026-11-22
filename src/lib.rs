@@ -180,6 +180,26 @@ impl fmt::Display for SvgError {
 
 impl std::error::Error for SvgError {}
 
+// Documents, scenes and pixmaps can be shared with or moved to other
+// threads (render one document from several threads, build a scene on a
+// worker, hand a pixmap to a UI thread). These assertions make losing
+// that a compile error rather than a silent breaking change.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<SvgDocument>();
+    send_sync::<SvgError>();
+    send_sync::<ParseOptions>();
+    send_sync::<VectorScene>();
+    send_sync::<SceneCommand>();
+    send_sync::<Pixmap>();
+    send_sync::<Rasterizer>();
+    send_sync::<RasterOptions<'static>>();
+    send_sync::<RenderLimits>();
+    send_sync::<Path>();
+    send_sync::<PathError>();
+    send_sync::<filter::Filter>();
+};
+
 /// Hard ceiling for [`ParseOptions::max_depth`].
 ///
 /// Rendering walks the tree with a heap-allocated work list, so thread
