@@ -12,7 +12,12 @@
 use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
-use svg_flat::{Color, ParseOptions, RenderOptions, SvgDocument};
+use std::sync::Arc;
+use svg_flat::{
+    BlendMode, ClipPath, ClipShape, Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint,
+    ParseOptions, Path, Pixmap, RadialGradient, RasterOptions, Rasterizer, RenderLimits, RenderOptions, StrokeCommand,
+    StrokeStyle, SvgDocument, Transform, VectorScene,
+};
 
 struct Rng(u64);
 impl Rng {
@@ -138,6 +143,104 @@ fn mutate(r: &mut Rng, s: &str) -> Vec<u8> {
 /// Inputs slower than this are saved and fail the run.
 const SLOW: Duration = Duration::from_secs(2);
 
+const FLOATS: &[f32] = &[0.0, 1.0, -1.0, 0.5, 2.0, 7.5, 33.0, -0.0, 1e-30, 1e9, -1e9, 1e38, f32::MAX, f32::MIN_POSITIVE, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+fn float(r: &mut Rng) -> f32 {
+    if r.chance(70) { (r.below(4000) as f32 - 1000.0) / 31.0 } else { FLOATS[r.below(FLOATS.len())] }
+}
+
+fn transform(r: &mut Rng) -> Transform {
+    match r.below(4) {
+        0 => Transform::IDENTITY,
+        1 => Transform::translate(float(r), float(r)),
+        2 => Transform::scale(float(r), float(r)),
+        _ => Transform::new(float(r), float(r), float(r), float(r), float(r), float(r)),
+    }
+}
+
+fn color(r: &mut Rng) -> Color {
+    match r.below(3) {
+        0 => Color::rgba(r.below(256) as u8, r.below(256) as u8, r.below(256) as u8, r.below(256) as u8),
+        1 => Color::oklch(float(r), float(r), float(r), float(r)),
+        _ => Color::oklab(float(r), float(r), float(r), float(r)),
+    }
+}
+
+fn path(r: &mut Rng) -> Path {
+    if r.chance(50) {
+        Path::rect(float(r), float(r), float(r), float(r), float(r), float(r))
+    } else {
+        Path::from_svg(&path_data(r))
+    }
+}
+
+fn paint(r: &mut Rng) -> Paint {
+    let stops: Arc<[GradientStop]> = (0..r.below(5)).map(|_| GradientStop::new(float(r), color(r))).collect();
+    match r.below(3) {
+        0 => Paint::Solid(color(r)),
+        1 => {
+            let mut g = LinearGradient::new(float(r), float(r), float(r), float(r), stops);
+            g.opacity = float(r);
+            g.transform = transform(r);
+            g.into()
+        }
+        _ => {
+            let mut g = RadialGradient::new(float(r), float(r), float(r), stops);
+            g.opacity = float(r);
+            g.into()
+        }
+    }
+}
+
+/// Drives the programmatic scene API with hostile values, reusing one
+/// scene, rasterizer and pixmap across cases (as an animation host does).
+fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene, Rasterizer, Pixmap)) {
+    let (scene, raster, pm) = frame;
+    let limits = RenderLimits::default().max_scene_commands(1 + r.below(64)).max_layer_depth(r.below(8)).max_layer_bytes(r.below(1 << 20));
+    let size = 1 + r.below(48) as u32;
+    let opts = RenderOptions::default().limits(limits);
+    match doc {
+        Some(d) if r.chance(50) => d.flatten_into(scene, size, size, color(r), &opts),
+        _ => {
+            *scene = std::mem::take(scene).with_limits(limits);
+            scene.clear();
+            scene.width = size;
+            scene.height = size;
+        }
+    }
+    for _ in 0..r.below(40) {
+        let _ = match r.below(7) {
+            0 => scene.push_fill(FillCommand::new(path(r), transform(r), paint(r), if r.chance(50) { FillRule::NonZero } else { FillRule::EvenOdd })),
+            1 => {
+                let mut style = StrokeStyle::new(float(r));
+                style.miter_limit = float(r);
+                style.dash_array = (0..r.below(4)).map(|_| float(r)).collect();
+                scene.push_stroke(StrokeCommand::new(path(r), transform(r), paint(r), style))
+            }
+            2 | 3 => {
+                let mut layer = LayerCommand::new(float(r));
+                if r.chance(30) {
+                    layer.clip = Some(ClipPath::new(vec![ClipShape::new(path(r), transform(r), FillRule::NonZero)]));
+                }
+                if r.chance(20) {
+                    layer.blend = BlendMode::Multiply;
+                }
+                scene.push_layer(layer)
+            }
+            4 | 5 => scene.pop_layer(),
+            _ => match doc {
+                Some(d) => scene.push_document(d, transform(r), color(r), &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner))),
+                None => Ok(()),
+            },
+        };
+    }
+    for c in scene.commands() {
+        let _ = c.device_bounds();
+    }
+    let raster_opts = RasterOptions::default().limits(limits).threads(1 + r.below(3));
+    let _ = raster.render_into(scene, pm, &raster_opts);
+}
+
 /// A fake shaper whose Unicode answers are sometimes garbage: it drives
 /// text layout (clusters, bidi, vertical runs, decorations).
 struct FuzzOutliner;
@@ -180,9 +283,10 @@ fn main() {
     let outdir = args.get(3).cloned().unwrap_or_else(|| "fuzz-findings".to_string());
     std::fs::create_dir_all(&outdir).expect("create output directory");
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    std::panic::set_hook(Box::new(|_| {}));
+    if std::env::var_os("FUZZ_VERBOSE").is_none() { std::panic::set_hook(Box::new(|_| {})); }
     let (mut crashes, mut slow, mut parsed_ok) = (0u64, 0u64, 0u64);
     let mut slowest = Duration::ZERO;
+    let mut frame = (VectorScene::default(), Rasterizer::new(), Pixmap::empty());
     for i in 0..iters {
         let base = generate(&mut r);
         let input: Vec<u8> = if r.chance(50) { base.into_bytes() } else { mutate(&mut r, &base) };
@@ -194,8 +298,14 @@ fn main() {
             if let Ok(doc) = SvgDocument::from_bytes_with_options(&input, &opts) {
                 let _ = doc.flatten(size, size, Color::BLACK);
                 let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner)));
+                if r.chance(25) {
+                    programmatic(&mut r, Some(&doc), &mut frame);
+                }
                 true
             } else {
+                if r.chance(10) {
+                    programmatic(&mut r, None, &mut frame);
+                }
                 false
             }
         }));

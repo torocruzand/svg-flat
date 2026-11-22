@@ -376,6 +376,75 @@ impl Path {
     }
 }
 
+impl Path {
+    /// Flattens the path mapped by `t` into reusable buffers: the points of
+    /// every polyline go to `points` (cleared first) and the end offset of
+    /// each polyline to `ends`. Gives the same points as
+    /// `self.transform(t).flatten_culled(..)` without allocating per frame.
+    pub(crate) fn flatten_transformed_into(
+        &self,
+        t: &Transform,
+        tolerance: f32,
+        cull: Option<Rect>,
+        points: &mut Vec<Point>,
+        ends: &mut Vec<usize>,
+    ) {
+        points.clear();
+        ends.clear();
+        let identity = t.is_identity();
+        let map = |p: Point| if identity { p } else { t.apply(p) };
+        let flush = |points: &Vec<Point>, ends: &mut Vec<usize>| {
+            if ends.last().copied().unwrap_or(0) < points.len() {
+                ends.push(points.len());
+            }
+        };
+        let open = |points: &Vec<Point>, ends: &Vec<usize>| ends.last().copied().unwrap_or(0) == points.len();
+        let (mut cur, mut start) = (Point::default(), Point::default());
+        for s in &self.segments {
+            match *s {
+                PathSegment::MoveTo(p) => {
+                    flush(points, ends);
+                    cur = map(p);
+                    start = cur;
+                    points.push(cur);
+                }
+                PathSegment::LineTo(p) => {
+                    if open(points, ends) {
+                        points.push(cur);
+                    }
+                    cur = map(p);
+                    points.push(cur);
+                }
+                PathSegment::QuadTo(c, p) => {
+                    if open(points, ends) {
+                        points.push(cur);
+                    }
+                    let (c, p) = (map(c), map(p));
+                    let (c1, c2) = quad_to_cubic(cur, c, p);
+                    flatten_cubic_culled(cur, c1, c2, p, tolerance, cull, points);
+                    cur = p;
+                }
+                PathSegment::CubicTo(c1, c2, p) => {
+                    if open(points, ends) {
+                        points.push(cur);
+                    }
+                    let (c1, c2, p) = (map(c1), map(c2), map(p));
+                    flatten_cubic_culled(cur, c1, c2, p, tolerance, cull, points);
+                    cur = p;
+                }
+                PathSegment::Close => {
+                    if open(points, ends) {
+                        points.push(start);
+                    }
+                    flush(points, ends);
+                    cur = start;
+                }
+            }
+        }
+        flush(points, ends);
+    }
+}
+
 /// Converts an SVG endpoint-parameterised arc into cubic Béziers appended to `path`.
 #[allow(clippy::too_many_arguments)]
 fn arc_to_cubics(path: &mut Path, p0: Point, rx: f32, ry: f32, phi_deg: f32, large: bool, sweep: bool, p1: Point) {

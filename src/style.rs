@@ -34,6 +34,22 @@ impl Color {
         Color { r, g, b, a }
     }
 
+    /// A color from OKLab coordinates: lightness `l` in `0..=1`, `a` and
+    /// `b` roughly in `-0.4..=0.4`, `alpha` in `0..=1` (as CSS `oklab()`).
+    /// Colors outside sRGB are clipped per channel; a non-finite component
+    /// (or one so large the conversion overflows) gives transparent black,
+    /// so hostile input never draws.
+    pub fn oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
+        crate::color4::oklab(l, a, b, alpha)
+    }
+
+    /// A color from OKLCh coordinates: lightness `l` in `0..=1`, chroma `c`
+    /// (about `0..=0.4`), hue `h` in degrees, `alpha` in `0..=1` (as CSS
+    /// `oklch()`). Clipping and non-finite input as for [`oklab`](Self::oklab).
+    pub fn oklch(l: f32, c: f32, h: f32, alpha: f32) -> Color {
+        crate::color4::oklch(l, c, h, alpha)
+    }
+
     /// Returns the color with its alpha multiplied by `opacity` (0..=1).
     pub fn with_opacity(self, opacity: f32) -> Color {
         let o = if opacity.is_finite() {

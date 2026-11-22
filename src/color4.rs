@@ -180,6 +180,25 @@ fn oklab_to_linear_srgb(l: f32, a: f32, b: f32) -> [f32; 3] {
     ]
 }
 
+/// An OKLab color clipped to sRGB; transparent black if any component is
+/// not finite or the conversion overflows.
+pub(crate) fn oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
+    if !(l.is_finite() && a.is_finite() && b.is_finite() && alpha.is_finite()) {
+        return Color::rgba(0, 0, 0, 0);
+    }
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    from_linear_srgb(oklab_to_linear_srgb(l, a, b), alpha).unwrap_or(Color::rgba(0, 0, 0, 0))
+}
+
+/// An OKLCh color (hue in degrees) clipped to sRGB; see [`oklab`].
+pub(crate) fn oklch(l: f32, c: f32, h: f32, alpha: f32) -> Color {
+    if !(c.is_finite() && h.is_finite()) {
+        return Color::rgba(0, 0, 0, 0);
+    }
+    let (c, h) = (c.max(0.0), h.rem_euclid(360.0).to_radians());
+    oklab(l, c * h.cos(), c * h.sin(), alpha)
+}
+
 /// Parses the arguments of a Color 4 function.
 pub(crate) fn parse_function(name: &str, args: &str) -> Option<Color> {
     if name == "color" {
@@ -259,6 +278,25 @@ mod tests {
         assert!(near(parse_color("oklab(0.628 0.2249 0.1258)").unwrap(), red));
         assert!(near(parse_color("oklch(62.8% 0.2577 29.23)").unwrap(), red));
         assert!(near(parse_color("oklch(1 0 none)").unwrap(), Color::rgb(255, 255, 255)));
+        assert_eq!(
+            Color::oklab(0.628, 0.2249, 0.1258, 1.0),
+            parse_color("oklab(0.628 0.2249 0.1258)").unwrap()
+        );
+        assert_eq!(
+            Color::oklch(0.628, 0.2577, 29.23, 0.5),
+            parse_color("oklch(62.8% 0.2577 29.23 / 0.5)").unwrap()
+        );
+        assert!(near(Color::oklch(0.628, 0.2577, 29.23 + 3600.0, 1.0), red));
+        assert_eq!(Color::oklch(2.0, 0.0, 0.0, 7.0), Color::rgb(255, 255, 255), "clipped");
+        let clear = Color::rgba(0, 0, 0, 0);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(Color::oklab(v, 0.0, 0.0, 1.0), clear);
+            assert_eq!(Color::oklab(0.5, v, 0.0, 1.0), clear);
+            assert_eq!(Color::oklab(0.5, 0.0, 0.0, v), clear);
+            assert_eq!(Color::oklch(0.5, v, 0.0, 1.0), clear);
+            assert_eq!(Color::oklch(0.5, 0.1, v, 1.0), clear);
+        }
+        assert_eq!(Color::oklab(1e30, 1e30, -1e30, 1.0), clear, "overflow is not a color");
         assert!(near(parse_color("color(srgb 1 0 0)").unwrap(), red));
         assert!(near(
             parse_color("color(srgb-linear 0.2140 0.2140 0.2140)").unwrap(),

@@ -68,9 +68,9 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `src/path.rs` | Path model and SVG path-data parser (arcs become cubics) |
 | `src/geometry.rs` | Points, rects, adaptive and culled Bézier flattening |
 | `src/stroke.rs` | Stroke expansion: dashes, joins, caps, point budget |
-| `src/scene.rs` | `VectorScene` types and the document → scene builder |
+| `src/scene.rs` | `VectorScene` types, the programmatic builder API, per-document caches and the document → scene builder |
 | `src/scene/text.rs` | Text layout through the host's `GlyphOutliner`: clusters, bidi, vertical text, decorations |
-| `src/raster.rs` | Scanline anti-aliasing rasterizer, layers, `Pixmap`, PNG writer |
+| `src/raster.rs` | Scanline anti-aliasing rasterizer, reusable `Rasterizer`, layers, `Pixmap`, PNG writer |
 | `tests/render.rs` | Analytic pixel tests (expected values derived from geometry) |
 | `tests/golden.rs` | Golden-image regression tests (`tests/golden/*.pam`) |
 | `tests/security.rs` | Malformed / cyclic / external-reference input |
@@ -78,6 +78,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tests/regressions.rs` | Replays `tests/data/regressions/*.svg`: every input that ever crashed or hung |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
+| `tools/gpu-scene-bench/` | Frame-reuse benchmarks (criterion, stats_alloc; standalone crate, never a library dependency) and `baseline.md` |
 | `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
 
 ## Resource limits (where the bounds live)
@@ -93,7 +94,10 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` |
 | Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
 | Output size | `raster::MAX_PIXELS` |
-| Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` |
+| Emitted draw commands (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` (also enforced by the rasterizer on top-level draws) |
+| Hand-built scenes (`VectorScene::push_*`, `push_document`) | `max_scene_commands` (draws and layers), `scene::MAX_LAYER_NESTING`; `clear` keeps ≤ 2 × `max_scene_commands` capacity |
+| Per-document caches | one path per node (`max_nodes`), `MAX_CACHED_GRADIENTS` stop lists |
+| `Rasterizer` state kept between frames | spare layers within `max_layer_bytes`, buffers trimmed to `max_path_edges`, `MAX_CACHED_LUTS`, `MAX_SPARE_LAYERS` |
 | Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes`; edge bleed past the canvas capped by `raster::MAX_FILTER_BLEED` and an area factor |
 | Images | `image::MAX_IMAGE_PIXELS`, decode once per element, SVG images one level deep |
 | Mask / pattern / marker nesting, pattern tile size | `MAX_MASK_NESTING`, `MAX_PATTERN_NESTING`, `MAX_MARKER_NESTING`, `MAX_SUBRENDER_NESTING`, `MAX_TILE_DIM`, `MAX_TILE_PIXELS` |

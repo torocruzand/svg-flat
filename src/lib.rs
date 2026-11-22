@@ -44,11 +44,11 @@ use std::sync::atomic::AtomicBool;
 
 pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
-pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
+pub use raster::{Pixmap, RasterOptions, Rasterizer, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
-    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientStop, ImageCommand, ImageDecoder, LayerCommand,
-    LinearGradient, Mask, MaskKind, Paint, PatternPaint, RadialGradient, SceneCommand, SpreadMethod, StrokeCommand,
-    TextOrientation, TextOutline, TextRequest, VectorScene,
+    BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientId, GradientStop, ImageCommand, ImageDecoder,
+    LayerCommand, LinearGradient, Mask, MaskKind, Paint, PathId, PatternPaint, RadialGradient, SceneCommand,
+    SpreadMethod, StrokeCommand, TextOrientation, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -133,6 +133,20 @@ pub enum SvgError {
         /// Requested height.
         height: u32,
     },
+    /// Adding to a [`VectorScene`] would exceed
+    /// [`RenderLimits::max_scene_commands`] (each draw and each layer counts).
+    SceneCommandLimit {
+        /// The configured limit.
+        limit: usize,
+    },
+    /// A [`VectorScene`] layer would nest deeper than
+    /// [`scene::MAX_LAYER_NESTING`].
+    LayerNesting {
+        /// The nesting limit.
+        limit: usize,
+    },
+    /// [`VectorScene::pop_layer`] was called with no layer open.
+    UnbalancedLayer,
 }
 
 impl fmt::Display for SvgError {
@@ -155,6 +169,9 @@ impl fmt::Display for SvgError {
             SvgError::StyleTooComplex { limit } => write!(f, "stylesheet matching exceeds {limit} steps"),
             SvgError::Cancelled => write!(f, "rendering was cancelled"),
             SvgError::InvalidSize { width, height } => write!(f, "invalid output size {width}x{height}"),
+            SvgError::SceneCommandLimit { limit } => write!(f, "scene exceeds {limit} commands"),
+            SvgError::LayerNesting { limit } => write!(f, "scene layers nest deeper than {limit}"),
+            SvgError::UnbalancedLayer => write!(f, "pop_layer without an open layer"),
         }
     }
 }
@@ -324,6 +341,8 @@ pub struct SvgDocument {
     height: f32,
     view_box: Option<ViewBox>,
     aspect: AspectRatio,
+    /// Work shared by every flatten of this document (clones share it too).
+    cache: Arc<scene::DocCache>,
 }
 
 impl SvgDocument {
@@ -376,6 +395,7 @@ impl SvgDocument {
             height: 100.0,
             view_box: None,
             aspect: AspectRatio::default(),
+            cache: Arc::default(),
         };
         if doc.name(doc.root) != "svg" {
             return Err(SvgError::NotSvg);
@@ -440,7 +460,25 @@ impl SvgDocument {
         current_color: Color,
         options: &RenderOptions<'_>,
     ) -> VectorScene {
-        scene::build_scene(self, target_width, target_height, current_color, options)
+        let mut scene = VectorScene::default();
+        self.flatten_into(&mut scene, target_width, target_height, current_color, options);
+        scene
+    }
+
+    /// Like [`flatten_with_options`](Self::flatten_with_options), but
+    /// writes into `scene`, replacing its contents and reusing its memory:
+    /// a host that redraws every frame keeps one scene and avoids
+    /// reallocating the command list. Geometry and gradient stops are
+    /// cached by the document, so repeated flattens also skip parsing.
+    pub fn flatten_into(
+        &self,
+        scene: &mut VectorScene,
+        target_width: u32,
+        target_height: u32,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) {
+        scene::build_scene_into(scene, self, target_width, target_height, current_color, options);
     }
 
     /// Like [`flatten_with_options`](Self::flatten_with_options), but
@@ -519,6 +557,14 @@ impl SvgDocument {
 
     pub(crate) fn max_expanded(&self) -> usize {
         self.options.max_expanded_nodes
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn cache(&self) -> &scene::DocCache {
+        &self.cache
     }
 
     /// Element name (empty for text nodes).

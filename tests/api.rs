@@ -61,7 +61,7 @@ fn scenes_can_be_built_by_hand() {
             SceneCommand::Fill(FillCommand::new(
                 Path::rect(0.0, 0.0, 10.0, 10.0, 0.0, 0.0),
                 Transform::IDENTITY,
-                Paint::LinearGradient(gradient),
+                Paint::from(gradient),
                 FillRule::NonZero,
             )),
             SceneCommand::PopLayer,
@@ -104,4 +104,261 @@ fn glyph_outliner_unicode_defaults() {
     // Every char is a cluster; everything is left-to-right.
     assert_eq!(NoUnicode.grapheme_boundaries("ae\u{301}👍"), vec![0, 1, 2, 4]);
     assert_eq!(NoUnicode.bidi_levels("ab\u{5d0}", true), vec![0, 0, 0]);
+}
+
+#[test]
+fn scene_command_stays_small() {
+    // Large paints are boxed so a draw list stays cache-friendly; a
+    // regression here doubles the memory traffic of every scene walk.
+    assert!(size_of::<SceneCommand>() <= 112, "{}", size_of::<SceneCommand>());
+    assert!(size_of::<Paint>() <= 16, "{}", size_of::<Paint>());
+}
+
+#[test]
+fn repeated_flattens_share_geometry_and_stops() {
+    use svg_flat::{GradientId, PathId};
+    let doc = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <path id="p" d="M0 0h10v10z" fill="url(#g)"/><use href="#p" x="10"/></svg>"##,
+    )
+    .unwrap();
+    let ids = |scene: &VectorScene| -> Vec<(PathId, Option<GradientId>)> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::Fill(f) => Some((
+                    f.path_id(),
+                    match &f.paint {
+                        Paint::LinearGradient(g) => Some(g.stops_id()),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = ids(&doc.flatten(20, 20, Color::BLACK));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0], first[1], "<use> shares the element's geometry and stops");
+    assert!(first[0].1.is_some());
+    // A later frame (and a clone of the document) reuses the cached work.
+    assert_eq!(ids(&doc.flatten(40, 40, Color::BLACK)), first);
+    let copy = doc.clone();
+    assert_eq!(ids(&copy.flatten(20, 20, Color::BLACK)), first);
+    assert_eq!(ids(&doc.flatten(20, 20, Color::BLACK)), first);
+}
+
+#[test]
+fn flatten_into_reuses_and_bounds_the_command_list() {
+    let doc = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="4" height="4"/><circle cx="6" cy="6" r="2"/></svg>"#,
+    )
+    .unwrap();
+    let mut scene = VectorScene::default();
+    let opts = svg_flat::RenderOptions::default();
+    doc.flatten_into(&mut scene, 8, 8, Color::BLACK, &opts);
+    assert_eq!(scene, doc.flatten(8, 8, Color::BLACK));
+    let cap = scene.capacity();
+    doc.flatten_into(&mut scene, 16, 16, Color::BLACK, &opts);
+    assert_eq!((scene.width, scene.height), (16, 16));
+    assert_eq!(scene, doc.flatten(16, 16, Color::BLACK));
+    assert_eq!(scene.capacity(), cap, "steady-state frames reuse the allocation");
+
+    // A frame far larger than the limits allow is not kept after clear().
+    let mut big =
+        VectorScene::new(1, 1, Vec::with_capacity(4096)).with_limits(RenderLimits::default().max_scene_commands(100));
+    big.clear();
+    assert!(big.capacity() <= big.retained_commands(), "{}", big.capacity());
+    assert_eq!(big.retained_commands(), 200);
+}
+
+#[test]
+fn programmatic_scene_builder_checks_balance_and_limits() {
+    let square = || {
+        FillCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            FillRule::NonZero,
+        )
+    };
+    let mut scene = VectorScene::new(4, 4, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(3));
+    assert_eq!(scene.pop_layer(), Err(SvgError::UnbalancedLayer));
+    scene.push_layer(LayerCommand::new(0.5)).unwrap();
+    assert_eq!(scene.open_layers(), 1);
+    scene.push_fill(square()).unwrap();
+    scene
+        .push_stroke(StrokeCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            StrokeStyle::new(1.0),
+        ))
+        .unwrap();
+    // Draws and layers share the budget; a failed push changes nothing.
+    assert_eq!(scene.push_fill(square()), Err(SvgError::SceneCommandLimit { limit: 3 }));
+    assert_eq!(
+        scene.push_layer(LayerCommand::new(1.0)),
+        Err(SvgError::SceneCommandLimit { limit: 3 })
+    );
+    assert_eq!(scene.open_layers(), 1);
+    scene.pop_layer().unwrap();
+    assert_eq!(scene.pop_layer(), Err(SvgError::UnbalancedLayer));
+    assert_eq!(scene.commands().len(), 4);
+    let px = scene.render().pixel(2, 2).unwrap();
+    assert!((126..=129).contains(&px.a), "{px:?}");
+    scene.clear();
+    assert_eq!(scene.open_layers(), 0);
+    scene.push_fill(square()).unwrap();
+}
+
+#[test]
+fn rasterizer_enforces_the_command_limit_on_hand_built_lists() {
+    // Pushing straight into a command list cannot lift the draw limit.
+    let fill = |x: f32| {
+        SceneCommand::Fill(FillCommand::new(
+            Path::rect(x, 0.0, 1.0, 1.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            FillRule::NonZero,
+        ))
+    };
+    let scene = VectorScene::new(4, 1, (0..4).map(|x| fill(x as f32)).collect());
+    let opts = RasterOptions::default().limits(RenderLimits::default().max_scene_commands(2));
+    let pm = svg_flat::render_scene_with_options(&scene, &opts).unwrap();
+    let alphas: Vec<u8> = (0..4).map(|x| pm.pixel(x, 0).unwrap().a).collect();
+    assert_eq!(alphas, [255, 255, 0, 0]);
+}
+
+#[test]
+fn render_into_reuses_buffers_and_matches_render() {
+    use svg_flat::Rasterizer;
+    let doc = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <g opacity="0.5"><rect width="20" height="20" fill="url(#g)"/><circle cx="20" cy="20" r="9"/></g>
+        <path d="M2 30 Q16 0 30 30" stroke="green" fill="none" stroke-width="3"/></svg>"##,
+    )
+    .unwrap();
+    let mut raster = Rasterizer::new();
+    let mut scene = VectorScene::default();
+    let mut pm = Pixmap::empty();
+    let opts = RasterOptions::default();
+    for size in [32, 32, 17, 32] {
+        doc.flatten_into(
+            &mut scene,
+            size,
+            size,
+            Color::BLACK,
+            &svg_flat::RenderOptions::default(),
+        );
+        raster.render_into(&scene, &mut pm, &opts).unwrap();
+        assert_eq!(pm, scene.render(), "frame at {size} px");
+    }
+    assert!(raster.retained_bytes() > 0);
+    // Invalid sizes fail and leave the target untouched.
+    let before = pm.clone();
+    let empty = VectorScene::new(0, 5, Vec::new());
+    assert_eq!(
+        raster.render_into(&empty, &mut pm, &opts),
+        Err(SvgError::InvalidSize { width: 0, height: 5 })
+    );
+    assert_eq!(pm, before);
+    // Tight limits trim what is kept.
+    let tight = RasterOptions::default().limits(RenderLimits::default().max_layer_bytes(0).max_path_edges(4));
+    raster.render_into(&scene, &mut pm, &tight).unwrap();
+    assert!(raster.retained_bytes() < 64 * 1024, "{}", raster.retained_bytes());
+}
+
+#[test]
+fn cached_gradient_tables_never_outlive_their_stops() {
+    use svg_flat::Rasterizer;
+    // Stop lists are dropped and reallocated between frames; a table keyed
+    // by a stale address must never color a new gradient.
+    let mut raster = Rasterizer::new();
+    let mut pm = Pixmap::empty();
+    for i in 0..64u8 {
+        let c = Color::rgb(i * 4, 255 - i * 4, 0);
+        let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, c)];
+        let fill = FillCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::from(LinearGradient::new(0.0, 0.0, 4.0, 0.0, stops)),
+            FillRule::NonZero,
+        );
+        let scene = VectorScene::new(4, 4, vec![SceneCommand::Fill(fill)]);
+        raster.render_into(&scene, &mut pm, &RasterOptions::default()).unwrap();
+        assert_eq!(pm.pixel(2, 2), Some(c), "frame {i}");
+    }
+}
+
+#[test]
+fn documents_embed_into_scenes_at_a_transform() {
+    let icon = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect x="-5" width="20" height="10" fill="blue"/></svg>"#,
+    )
+    .unwrap();
+    let opts = svg_flat::RenderOptions::default();
+    let mut scene = VectorScene::new(40, 20, Vec::new());
+    scene
+        .push_document(
+            &icon,
+            Transform::translate(20.0, 0.0) * Transform::scale(2.0, 2.0),
+            Color::BLACK,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(scene.open_layers(), 0);
+    let pm = scene.render();
+    assert_eq!(pm.pixel(19, 10).unwrap().a, 0, "clipped to the document's viewport");
+    assert_eq!(pm.pixel(20, 10), Some(Color::rgb(0, 0, 255)));
+    assert_eq!(pm.pixel(39, 19), Some(Color::rgb(0, 0, 255)));
+
+    // Embedding the same document repeatedly runs into the budget, and a
+    // document that does not fit leaves the scene unchanged.
+    let mut scene = VectorScene::new(10, 10, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(7));
+    for _ in 0..3 {
+        scene
+            .push_document(&icon, Transform::IDENTITY, Color::BLACK, &opts)
+            .unwrap();
+    }
+    let before = scene.commands().len();
+    assert_eq!(
+        scene.push_document(&icon, Transform::IDENTITY, Color::BLACK, &opts),
+        Err(SvgError::SceneCommandLimit { limit: 7 })
+    );
+    assert_eq!(scene.commands().len(), before);
+}
+
+#[test]
+fn draw_commands_report_device_bounds() {
+    use svg_flat::Rect;
+    let fill = SceneCommand::Fill(FillCommand::new(
+        Path::rect(1.0, 2.0, 3.0, 4.0, 0.0, 0.0),
+        Transform::scale(2.0, 2.0),
+        Paint::Solid(Color::BLACK),
+        FillRule::NonZero,
+    ));
+    assert_eq!(fill.device_bounds(), Some(Rect::from_xywh(2.0, 4.0, 6.0, 8.0)));
+    let mut style = StrokeStyle::new(2.0);
+    style.join = svg_flat::LineJoin::Bevel;
+    let stroke = SceneCommand::Stroke(StrokeCommand::new(
+        Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+        Transform::IDENTITY,
+        Paint::Solid(Color::BLACK),
+        style,
+    ));
+    let b = stroke.device_bounds().unwrap();
+    assert!(b.x0 < -1.0 && b.x1 > 5.0, "grown by the stroke's reach: {b:?}");
+    assert_eq!(SceneCommand::PopLayer.device_bounds(), None);
+    assert_eq!(SceneCommand::PushLayer(LayerCommand::new(1.0)).device_bounds(), None);
+    let nan = SceneCommand::Fill(FillCommand::new(
+        Path::rect(0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+        Transform::scale(f32::NAN, 1.0),
+        Paint::Solid(Color::BLACK),
+        FillRule::NonZero,
+    ));
+    assert_eq!(nan.device_bounds(), None);
 }

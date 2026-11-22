@@ -497,7 +497,7 @@ fn scene_output_structure() {
     let scene = doc.flatten(20, 20, Color::BLACK);
     assert_eq!((scene.width, scene.height), (20, 20));
     let kinds: Vec<&str> = scene
-        .commands
+        .commands()
         .iter()
         .map(|c| match c {
             SceneCommand::Fill(_) => "fill",
@@ -508,7 +508,7 @@ fn scene_output_structure() {
         })
         .collect();
     assert_eq!(kinds, ["push", "fill", "stroke", "pop"]);
-    if let SceneCommand::Fill(f) = &scene.commands[1] {
+    if let SceneCommand::Fill(f) = &scene.commands()[1] {
         assert_eq!(f.transform.apply(Point::new(10.0, 10.0)), Point::new(20.0, 20.0));
         assert_eq!(f.paint, Paint::Solid(Color::rgb(255, 0, 0)));
     }
@@ -1991,4 +1991,51 @@ fn text_decorations_are_geometry() {
     // The overline sits under the glyphs: visible in the gap between them.
     assert_eq!(px(&pm, 17, 55), [0, 0, 255, 255]);
     assert_eq!(px(&pm, 17, 50)[3], 0);
+}
+
+#[test]
+fn single_child_group_opacity_folds_into_the_child() {
+    use svg_flat::{Paint, SceneCommand};
+    let layers = |scene: &svg_flat::VectorScene| {
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::PushLayer(_)))
+            .count()
+    };
+    let one = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <linearGradient id="g"><stop stop-color="#00f"/></linearGradient>
+        <g opacity="0.5"><rect width="4" height="2" fill="#f00"/></g>
+        <g opacity="0.5"><rect y="2" width="4" height="2" fill="url(#g)"/></g></svg>"##,
+    )
+    .unwrap();
+    let scene = one.flatten(4, 4, Color::BLACK);
+    assert_eq!(layers(&scene), 0, "{:?}", scene.commands());
+    // Red at half alpha (rounded once) and blue through the gradient opacity.
+    assert_eq!(scene.render().pixel(1, 0), Some(Color::rgba(255, 0, 0, 128)));
+    assert_eq!(scene.render().pixel(1, 3), Some(Color::rgba(0, 0, 255, 128)));
+    assert!(scene.commands().iter().any(|c| matches!(
+        c,
+        SceneCommand::Fill(f) if matches!(&f.paint, Paint::LinearGradient(g) if g.opacity == 0.5)
+    )));
+    // Nested groups fold an opaque color once; the outer group keeps its
+    // 16-bit layer, so deep chains never stall on 8-bit rounding.
+    let nested = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <g opacity="0.5"><g opacity="0.5"><rect width="4" height="4"/></g></g></svg>"#,
+    )
+    .unwrap();
+    let scene = nested.flatten(4, 4, Color::BLACK);
+    assert_eq!(layers(&scene), 1);
+    assert_eq!(scene.render().pixel(1, 1).map(|c| c.a), Some(64));
+    // Two overlapping children must stay a group: folding would double-blend.
+    let two = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <g opacity="0.5"><rect width="4" height="4"/><rect width="4" height="4"/></g></svg>"#,
+    )
+    .unwrap();
+    let scene = two.flatten(4, 4, Color::BLACK);
+    assert_eq!(layers(&scene), 1);
+    assert_eq!(scene.render().pixel(1, 1).map(|c| c.a), Some(128));
 }

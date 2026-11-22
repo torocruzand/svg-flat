@@ -23,8 +23,9 @@ use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
 use crate::style::{Color, FillRule};
 use crate::transform::Transform;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Number of sub-scanlines per pixel row.
 const SUBSAMPLES: usize = 8;
@@ -224,80 +225,214 @@ pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
 
 /// Renders a scene into a pixmap.
 pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) -> Result<Pixmap, SvgError> {
-    let invalid = SvgError::InvalidSize {
-        width: scene.width,
-        height: scene.height,
-    };
-    let mut pm = Pixmap::new(scene.width, scene.height).ok_or(invalid)?;
-    let tol = if opts.tolerance.is_finite() && opts.tolerance > 0.0 {
-        opts.tolerance.clamp(0.01, 10.0)
-    } else {
-        0.1
-    };
-    let (w, h) = (scene.width as usize, scene.height as usize);
-    // Filters near an edge must see content just outside the canvas: shift
-    // the scene so the canvas sits inside a larger "world" whose margins
-    // only filtered layers may use. The base layer stays canvas-sized.
-    let [left, top, right, bottom] = filter_bleed(&scene.commands, w, h);
-    let shifted;
-    let commands = if left > 0 || top > 0 {
-        shifted = prefix_transform(&scene.commands, &Transform::translate(left as f32, top as f32));
-        &shifted
-    } else {
-        &scene.commands
-    };
-    let view = IRect {
-        x0: left,
-        y0: top,
-        x1: left + w,
-        y1: top + h,
-    };
-    let world = IRect {
-        x0: 0,
-        y0: 0,
-        x1: left + w + right,
-        y1: top + h + bottom,
-    };
-    let mut r = Renderer {
-        tol,
-        limits: opts.limits,
-        cancel: opts.cancel,
-        stack: Vec::new(),
-        live_bytes: 0,
-        real_layers: 0,
-        edges: Vec::new(),
-        crossings: Vec::new(),
-        luts: LutCache::default(),
-        tiles: HashMap::new(),
-        floor: 0,
-        nesting: 0,
-        threads: if THREADS_SUPPORTED {
-            opts.threads.clamp(1, MAX_THREADS)
-        } else {
-            1
-        },
-    };
-    let base = r.render_isolated(commands, view, world)?;
-    let Some(base) = base else {
-        return Ok(pm);
-    };
-    // Convert to straight 8-bit RGBA, in bands of rows when threaded.
-    let stride = w * 4;
-    let rows_per = h.div_ceil(r.bands(h, w, 0)).max(1);
-    let jobs: Vec<_> = pm
-        .data
-        .chunks_mut(rows_per * stride)
-        .zip(base.data.chunks(rows_per * stride))
-        .collect();
-    run_jobs(jobs, |(dst, src)| {
-        to_rgba8(dst, src);
-        Ok(())
-    })?;
+    let mut pm = Pixmap::empty();
+    Rasterizer::new().render_into(scene, &mut pm, opts)?;
     Ok(pm)
 }
 
+/// Rasterizer state kept between frames: edge, crossing and row buffers,
+/// spare layer buffers and gradient lookup tables. A host that renders
+/// every frame keeps one `Rasterizer` and one [`Pixmap`] and calls
+/// [`render_into`](Self::render_into), so steady-state frames do not
+/// reallocate them.
+///
+/// Kept memory is bounded by the limits of the last render: layer buffers
+/// by [`RenderLimits::max_layer_bytes`] (counted with the live layers),
+/// edge and point buffers by [`RenderLimits::max_path_edges`], lookup
+/// tables by a fixed count. Pattern tiles are not kept between frames.
+#[derive(Default)]
+pub struct Rasterizer {
+    scratch: Scratch,
+}
+
+impl fmt::Debug for Rasterizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rasterizer")
+            .field("retained_bytes", &self.retained_bytes())
+            .finish()
+    }
+}
+
+/// Buffers a render borrows from its [`Rasterizer`].
+#[derive(Default)]
+struct Scratch {
+    edges: Vec<Edge>,
+    crossings: Vec<u64>,
+    rows: RowBufs,
+    points: Vec<Point>,
+    ends: Vec<usize>,
+    luts: LutCache,
+    spare: Vec<Vec<u16>>,
+}
+
+impl Rasterizer {
+    /// A rasterizer with no buffers yet.
+    pub fn new() -> Rasterizer {
+        Rasterizer::default()
+    }
+
+    /// Approximate bytes of buffers kept for the next frame.
+    pub fn retained_bytes(&self) -> usize {
+        let s = &self.scratch;
+        s.edges.capacity() * size_of::<Edge>()
+            + s.crossings.capacity() * 8
+            + s.rows.bytes()
+            + s.points.capacity() * size_of::<Point>()
+            + s.ends.capacity() * size_of::<usize>()
+            + s.spare.iter().map(|b| b.capacity() * 2).sum::<usize>()
+            + s.luts.map.len() * LUT_SIZE * 16
+    }
+
+    /// Renders `scene` into `target`, resizing it to the scene's size and
+    /// reusing its allocation when the size is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::InvalidSize`] when the scene size is zero or exceeds
+    /// [`MAX_PIXELS`] (`target` is left unchanged), and
+    /// [`SvgError::Cancelled`] when the cancel flag is set.
+    pub fn render_into(
+        &mut self,
+        scene: &VectorScene,
+        target: &mut Pixmap,
+        opts: &RasterOptions<'_>,
+    ) -> Result<(), SvgError> {
+        let n = scene.width as u64 * scene.height as u64;
+        if n == 0 || n > MAX_PIXELS {
+            return Err(SvgError::InvalidSize {
+                width: scene.width,
+                height: scene.height,
+            });
+        }
+        target.width = scene.width;
+        target.height = scene.height;
+        // A reused buffer of the right size keeps its old pixels, which the
+        // conversion overwrites; otherwise start from allocator zeros.
+        let dirty = target.data.len() == n as usize * 4;
+        if !dirty {
+            target.data = vec![0; n as usize * 4];
+        }
+        let mut r = Renderer::new(opts, core::mem::take(&mut self.scratch));
+        let result = r.render_frame(scene, &mut target.data, dirty);
+        self.scratch = r.into_scratch();
+        result
+    }
+}
+
+impl<'a> Renderer<'a> {
+    fn new(opts: &RasterOptions<'a>, scratch: Scratch) -> Renderer<'a> {
+        let tol = if opts.tolerance.is_finite() && opts.tolerance > 0.0 {
+            opts.tolerance.clamp(0.01, 10.0)
+        } else {
+            0.1
+        };
+        let mut luts = scratch.luts;
+        luts.prune();
+        let mut r = Renderer {
+            tol,
+            limits: opts.limits,
+            cancel: opts.cancel,
+            stack: Vec::new(),
+            live_bytes: 0,
+            real_layers: 0,
+            edges: scratch.edges,
+            crossings: scratch.crossings,
+            rows: scratch.rows,
+            points: scratch.points,
+            ends: scratch.ends,
+            luts,
+            tiles: HashMap::new(),
+            spare: scratch.spare,
+            spare_bytes: 0,
+            floor: 0,
+            nesting: 0,
+            threads: if THREADS_SUPPORTED {
+                opts.threads.clamp(1, MAX_THREADS)
+            } else {
+                1
+            },
+            draws_left: opts.limits.max_scene_commands,
+        };
+        r.spare_bytes = r.spare.iter().map(|b| b.capacity() * 2).sum();
+        // The limits may have shrunk since the buffers were kept.
+        r.evict_spare(0);
+        r
+    }
+
+    /// Hands the reusable buffers back, trimmed to the current limits.
+    fn into_scratch(self) -> Scratch {
+        let max_edges = self.limits.max_path_edges;
+        let mut s = Scratch {
+            edges: self.edges,
+            crossings: self.crossings,
+            rows: self.rows,
+            points: self.points,
+            ends: self.ends,
+            luts: self.luts,
+            spare: self.spare,
+        };
+        s.ends.shrink_to(max_edges);
+        s.edges.shrink_to(max_edges);
+        s.crossings.shrink_to(max_edges);
+        s.points.shrink_to(max_edges);
+        s
+    }
+
+    /// Renders a whole scene into straight RGBA8 `out` (`width × height × 4`).
+    /// `out` may hold an old frame when `dirty`.
+    fn render_frame(&mut self, scene: &VectorScene, out: &mut [u8], dirty: bool) -> Result<(), SvgError> {
+        let (w, h) = (scene.width as usize, scene.height as usize);
+        // Filters near an edge must see content just outside the canvas: shift
+        // the scene so the canvas sits inside a larger "world" whose margins
+        // only filtered layers may use. The base layer stays canvas-sized.
+        let [left, top, right, bottom] = filter_bleed(scene.commands(), w, h);
+        let shifted;
+        let commands = if left > 0 || top > 0 {
+            shifted = prefix_transform(scene.commands(), &Transform::translate(left as f32, top as f32));
+            &shifted
+        } else {
+            scene.commands()
+        };
+        let view = IRect {
+            x0: left,
+            y0: top,
+            x1: left + w,
+            y1: top + h,
+        };
+        let world = IRect {
+            x0: 0,
+            y0: 0,
+            x1: left + w + right,
+            y1: top + h + bottom,
+        };
+        let Some(base) = self.render_isolated(commands, view, world)? else {
+            out.fill(0);
+            return Ok(());
+        };
+        // Convert to straight 8-bit RGBA, in bands of rows when threaded.
+        let stride = w * 4;
+        let bands = self.bands(h, w, 0);
+        if bands <= 1 {
+            to_rgba8(out, &base.data, dirty);
+        } else {
+            let rows_per = h.div_ceil(bands).max(1);
+            let jobs: Vec<_> = out
+                .chunks_mut(rows_per * stride)
+                .zip(base.data.chunks(rows_per * stride))
+                .collect();
+            run_jobs(jobs, |(dst, src)| {
+                to_rgba8(dst, src, dirty);
+                Ok(())
+            })?;
+        }
+        self.recycle(base.data);
+        Ok(())
+    }
+}
+
 /// Converts premultiplied 16-bit pixels to straight 8-bit RGBA.
-fn to_rgba8(dst: &mut [u8], src: &[u16]) {
+/// Transparent pixels are written only when `dirty` (`dst` not all zeros).
+fn to_rgba8(dst: &mut [u8], src: &[u16], dirty: bool) {
     for (dst, src) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = src[3] as u32;
         if a == 65535 {
@@ -308,6 +443,9 @@ fn to_rgba8(dst: &mut [u8], src: &[u16]) {
         }
         let a8 = ((a * 255 + 32767) / 65535) as u8;
         if a8 == 0 {
+            if dirty {
+                *dst = [0; 4];
+            }
             continue;
         }
         let k = 255.0 / a as f32;
@@ -475,6 +613,27 @@ fn union_opt(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
         (Some(a), Some(b)) => Some(a.union(&b)),
         (a, None) => a,
         (None, b) => b,
+    }
+}
+
+impl SceneCommand {
+    /// Conservative device-space bounds of what a draw command can paint:
+    /// the control polygon of its path (grown by the stroke's reach for a
+    /// stroke) or the image quad. `None` for layer commands and for draws
+    /// with no finite geometry.
+    ///
+    /// Computed on each call (a pass over the path), not stored: hosts
+    /// that cull or batch by bounds can cache them per [`PathId`](crate::PathId).
+    pub fn device_bounds(&self) -> Option<Rect> {
+        match self {
+            SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
+            SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
+            SceneCommand::Image(i) => {
+                let r = image_rect(i).transform(&i.transform);
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()).then_some(r)
+            }
+            SceneCommand::PushLayer(_) | SceneCommand::PopLayer => None,
+        }
     }
 }
 
@@ -698,9 +857,7 @@ fn layer_bounds(
     };
     for cmd in commands {
         let b = match cmd {
-            SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
-            SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
-            SceneCommand::Image(i) => Some(image_rect(i).transform(&i.transform)),
+            SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_) => cmd.device_bounds(),
             SceneCommand::PushLayer(l) => {
                 let clip = l.clip.as_ref().map(|c| clip_bounds(c, 0));
                 // A mask region limits the layer like a clip does.
@@ -810,10 +967,12 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(rect: IRect, opacity: f32, clip: Option<Vec<u8>>) -> Layer {
+    /// A layer over `rect` backed by `data`: `rect.area() * 4` zeros (see
+    /// [`Renderer::layer_buf`]).
+    fn new(rect: IRect, opacity: f32, clip: Option<Vec<u8>>, data: Vec<u16>) -> Layer {
         Layer {
             rect,
-            data: vec![0; rect.area() * 4],
+            data,
             opacity: sanitize_opacity(opacity),
             clip,
             blend: BlendMode::Normal,
@@ -848,9 +1007,18 @@ struct Renderer<'a> {
     real_layers: usize,
     edges: Vec<Edge>,
     crossings: Vec<u64>,
+    /// Coverage row buffers of the single-threaded scan.
+    rows: RowBufs,
+    /// Flattened fill geometry: points, and the end offset of each polyline.
+    points: Vec<Point>,
+    ends: Vec<usize>,
     luts: LutCache,
     /// Rendered pattern tiles keyed by (content identity, size, opacity).
     tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
+    /// Freed layer buffers, reused by later layers. Their bytes count with
+    /// `live_bytes` against `max_layer_bytes`.
+    spare: Vec<Vec<u16>>,
+    spare_bytes: usize,
     /// Stack depth that `PopLayer` may not go below (the base of the
     /// command list currently being run).
     floor: usize,
@@ -858,7 +1026,12 @@ struct Renderer<'a> {
     nesting: usize,
     /// Rasterizer threads (1 = calling thread only).
     threads: usize,
+    /// Top-level draws still allowed by `limits.max_scene_commands`.
+    draws_left: usize,
 }
+
+/// Maximum number of spare layer buffers kept for reuse.
+const MAX_SPARE_LAYERS: usize = 8;
 
 /// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
 const MAX_SUBRENDER_NESTING: usize = 8;
@@ -869,10 +1042,18 @@ type LutKey = (usize, u32, bool);
 
 /// Gradient lookup tables shared between draws of the same gradient,
 /// keyed by stop-list identity, opacity and interpolation space.
+///
+/// Entries hold a [`Weak`] to their stops, which keeps the allocation (not
+/// the stops) alive: its address cannot be reused while the entry exists,
+/// so a pointer key can never hit a different stop list, even across
+/// frames of a long-lived [`Rasterizer`].
 #[derive(Default)]
 struct LutCache {
-    map: HashMap<LutKey, Arc<[[f32; 4]]>>,
+    map: HashMap<LutKey, (Weak<[GradientStop]>, Lut)>,
 }
+
+/// A gradient lookup table of premultiplied colors.
+type Lut = Arc<[[f32; 4]]>;
 
 /// Maximum number of cached gradient lookup tables.
 const MAX_CACHED_LUTS: usize = 1024;
@@ -893,14 +1074,23 @@ impl LutCache {
             o.to_bits(),
             linear_rgb,
         );
-        if let Some(l) = self.map.get(&key) {
+        if let Some((_, l)) = self.map.get(&key) {
             return Arc::clone(l);
         }
         let lut: Arc<[[f32; 4]]> = build_lut(stops, linear_rgb).into_iter().map(|c| scale4(c, o)).collect();
+        if self.map.len() >= MAX_CACHED_LUTS {
+            self.prune();
+        }
         if self.map.len() < MAX_CACHED_LUTS {
-            self.map.insert(key, Arc::clone(&lut));
+            self.map.insert(key, (Arc::downgrade(stops), Arc::clone(&lut)));
         }
         lut
+    }
+
+    /// Drops the tables of stop lists nobody holds any more (freeing their
+    /// allocations).
+    fn prune(&mut self) {
+        self.map.retain(|_, (stops, _)| stops.strong_count() > 0);
     }
 }
 
@@ -1059,7 +1249,8 @@ impl Renderer<'_> {
         self.nesting += 1;
         self.live_bytes += bytes;
         self.real_layers += 1;
-        self.stack.push(Entry::Real(Layer::new(rect, 1.0, None)));
+        let data = self.layer_buf(rect.area() * 4);
+        self.stack.push(Entry::Real(Layer::new(rect, 1.0, None, data)));
         self.floor = 1;
         let result = self.run(commands, rect, world);
         while self.stack.len() > 1 {
@@ -1098,6 +1289,7 @@ impl Renderer<'_> {
                 continue;
             }
             match cmd {
+                SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_) if !self.take_draw() => {}
                 SceneCommand::Fill(f) => self.fill(f)?,
                 SceneCommand::Stroke(s) => self.stroke(s)?,
                 SceneCommand::Image(i) => self.image(i)?,
@@ -1115,6 +1307,57 @@ impl Renderer<'_> {
         Ok(())
     }
 
+    /// `n` zeros for a layer: a spare buffer if one is large enough, else
+    /// a new one (zeroed by the allocator, which is cheaper than clearing)
+    /// after dropping spares until spare and live bytes stay within
+    /// `max_layer_bytes`.
+    fn layer_buf(&mut self, n: usize) -> Vec<u16> {
+        if let Some(i) = self.spare.iter().position(|b| b.capacity() >= n) {
+            let mut b = self.spare.swap_remove(i);
+            self.spare_bytes -= b.capacity() * 2;
+            b.clear();
+            b.resize(n, 0);
+            return b;
+        }
+        self.evict_spare(n.saturating_mul(2));
+        vec![0; n]
+    }
+
+    /// Drops spare buffers until `extra` more bytes fit the layer budget.
+    fn evict_spare(&mut self, extra: usize) {
+        while self.live_bytes.saturating_add(self.spare_bytes).saturating_add(extra) > self.limits.max_layer_bytes
+            && let Some(b) = self.spare.pop()
+        {
+            self.spare_bytes -= b.capacity() * 2;
+        }
+    }
+
+    /// Keeps a freed layer buffer for reuse if it fits the budget.
+    fn recycle(&mut self, buf: Vec<u16>) {
+        let bytes = buf.capacity() * 2;
+        if self.spare.len() < MAX_SPARE_LAYERS
+            && self.live_bytes.saturating_add(self.spare_bytes).saturating_add(bytes) <= self.limits.max_layer_bytes
+        {
+            self.spare_bytes += bytes;
+            self.spare.push(buf);
+        }
+    }
+
+    /// Spends one top-level draw from [`RenderLimits::max_scene_commands`],
+    /// so a scene built by hand cannot bypass the limit the scene builder
+    /// enforces. Draws inside masks and pattern tiles were already counted
+    /// when they were emitted; they are bounded by their own data.
+    fn take_draw(&mut self) -> bool {
+        if self.nesting > 1 {
+            return true;
+        }
+        if self.draws_left == 0 {
+            return false;
+        }
+        self.draws_left -= 1;
+        true
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
@@ -1129,18 +1372,22 @@ impl Renderer<'_> {
 
     fn fill(&mut self, f: &FillCommand) -> Result<(), SvgError> {
         let Some(rect) = self.target_rect() else { return Ok(()) };
-        let cull = rect.to_rect().outset(1.0);
-        let polys = f.path.transform(&f.transform).flatten_culled(self.tol, Some(cull));
         let Some(shader) = self.shader(&f.paint, &f.transform)? else {
             return Ok(());
         };
-        self.paint_polys(
-            polys.iter().map(|p| p.points.as_slice()),
-            f.rule,
-            rect,
-            &shader,
-            f.anti_alias,
-        )
+        let cull = rect.to_rect().outset(1.0);
+        let (mut points, mut ends) = (core::mem::take(&mut self.points), core::mem::take(&mut self.ends));
+        f.path
+            .flatten_transformed_into(&f.transform, self.tol, Some(cull), &mut points, &mut ends);
+        let mut start = 0;
+        let polys = ends.iter().map(|&end| {
+            let poly = points.get(start..end).unwrap_or_default();
+            start = end;
+            poly
+        });
+        let result = self.paint_polys(polys, f.rule, rect, &shader, f.anti_alias);
+        (self.points, self.ends) = (points, ends);
+        result
     }
 
     fn image(&mut self, img: &ImageCommand) -> Result<(), SvgError> {
@@ -1230,6 +1477,7 @@ impl Renderer<'_> {
         let edges = core::mem::take(&mut self.edges);
         let bands = self.bands(setup.y_end - setup.y_start, setup.rect.w(), edges.len());
         let mut crossings = core::mem::take(&mut self.crossings);
+        let mut rows = core::mem::take(&mut self.rows);
         let cancel = self.cancel;
         let result = match target_and_modifiers(&mut self.stack) {
             Some((layer, mods)) if bands <= 1 => {
@@ -1242,6 +1490,7 @@ impl Renderer<'_> {
                 setup.rows(
                     &edges,
                     &mut crossings,
+                    &mut rows,
                     rule,
                     setup.y_start,
                     setup.y_end,
@@ -1261,7 +1510,8 @@ impl Renderer<'_> {
                     bands,
                     |mut band| {
                         let (y0, y1) = (band.y0, band.y1);
-                        setup.rows(edges, &mut Vec::new(), rule, y0, y1, cancel, |y, x0, row| {
+                        let bufs = &mut RowBufs::default();
+                        setup.rows(edges, &mut Vec::new(), bufs, rule, y0, y1, cancel, |y, x0, row| {
                             blend_row(&mut band, mods, shader, y, x0, row, anti_alias);
                         })
                     },
@@ -1271,6 +1521,7 @@ impl Renderer<'_> {
         };
         self.edges = edges;
         self.crossings = crossings;
+        self.rows = rows;
         result
     }
 
@@ -1354,7 +1605,8 @@ impl Renderer<'_> {
             };
             self.live_bytes += bytes + clip_bytes;
             self.real_layers += 1;
-            let mut layer = Layer::new(rect, l.opacity, clip);
+            let data = self.layer_buf(rect.area() * 4);
+            let mut layer = Layer::new(rect, l.opacity, clip, data);
             layer.blend = l.blend;
             layer.filter = l.filter.clone();
             layer.fallback = bounds.fallback;
@@ -1530,6 +1782,7 @@ impl Renderer<'_> {
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
                     composite(dst, &mods, &layer, bands);
                 }
+                self.recycle(layer.data);
             }
             Some(Entry::Virtual(v)) => {
                 self.live_bytes -= v.clip.as_ref().map_or(0, |(_, m)| m.len());
@@ -1608,30 +1861,40 @@ impl Renderer<'_> {
             };
             let edges = core::mem::take(&mut self.edges);
             let mut crossings = core::mem::take(&mut self.crossings);
+            let mut rows = core::mem::take(&mut self.rows);
             let mut edges = edges;
-            let _ = scan(&mut edges, &mut crossings, shape.rule, sb, self.cancel, |y, x0, row| {
-                let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
-                let Some(cells) = acc.get_mut(base..base + row.len()) else {
-                    return;
-                };
-                match own {
-                    None => cells.iter_mut().zip(row).for_each(|(m, &c)| union_cov(m, c)),
-                    Some((kr, k)) => {
-                        let kb = (y - kr.y0) * kr.w() + (x0 - kr.x0);
-                        let Some(k) = k.get(kb..kb + row.len()) else { return };
-                        cells
-                            .iter_mut()
-                            .zip(row)
-                            .zip(k)
-                            .for_each(|((m, &c), &k)| union_cov(m, c * k as f32 / 255.0));
+            let _ = scan(
+                &mut edges,
+                &mut crossings,
+                &mut rows,
+                shape.rule,
+                sb,
+                self.cancel,
+                |y, x0, row| {
+                    let base = (y - rect.y0) * rect.w() + (x0 - rect.x0);
+                    let Some(cells) = acc.get_mut(base..base + row.len()) else {
+                        return;
+                    };
+                    match own {
+                        None => cells.iter_mut().zip(row).for_each(|(m, &c)| union_cov(m, c)),
+                        Some((kr, k)) => {
+                            let kb = (y - kr.y0) * kr.w() + (x0 - kr.x0);
+                            let Some(k) = k.get(kb..kb + row.len()) else { return };
+                            cells
+                                .iter_mut()
+                                .zip(row)
+                                .zip(k)
+                                .for_each(|((m, &c), &k)| union_cov(m, c * k as f32 / 255.0));
+                        }
                     }
-                }
-                if let Some(run) = full.get_mut(y - rect.y0) {
-                    extend_full_run(run, cells, x0);
-                }
-            });
+                    if let Some(run) = full.get_mut(y - rect.y0) {
+                        extend_full_run(run, cells, x0);
+                    }
+                },
+            );
             self.edges = edges;
             self.crossings = crossings;
+            self.rows = rows;
         }
         if let Some(nested) = &clip.clip {
             if depth < MAX_CLIP_NESTING {
@@ -1694,14 +1957,29 @@ fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
 fn scan(
     edges: &mut [Edge],
     crossings: &mut Vec<u64>,
+    bufs: &mut RowBufs,
     rule: FillRule,
     rect: IRect,
     cancel: Option<&AtomicBool>,
     emit: impl FnMut(usize, usize, &[f32]),
 ) -> Result<(), SvgError> {
     match ScanSetup::new(edges, rect) {
-        Some(setup) => setup.rows(edges, crossings, rule, setup.y_start, setup.y_end, cancel, emit),
+        Some(setup) => setup.rows(edges, crossings, bufs, rule, setup.y_start, setup.y_end, cancel, emit),
         None => Ok(()),
+    }
+}
+
+/// Coverage accumulators of one scan, reused between fills.
+#[derive(Default)]
+struct RowBufs {
+    direct: Vec<f32>,
+    delta: Vec<f32>,
+    row: Vec<f32>,
+}
+
+impl RowBufs {
+    fn bytes(&self) -> usize {
+        (self.direct.capacity() + self.delta.capacity() + self.row.capacity()) * 4
     }
 }
 
@@ -1759,6 +2037,7 @@ impl ScanSetup {
         &self,
         edges: &[Edge],
         crossings: &mut Vec<u64>,
+        bufs: &mut RowBufs,
         rule: FillRule,
         ys: usize,
         ye: usize,
@@ -1767,9 +2046,11 @@ impl ScanSetup {
     ) -> Result<(), SvgError> {
         let rect = self.rect;
         let mw = rect.w();
-        let mut direct = vec![0f32; mw + 1];
-        let mut delta = vec![0f32; mw + 2];
-        let mut row = vec![0f32; mw];
+        let RowBufs { direct, delta, row } = bufs;
+        for (v, n) in [(&mut *direct, mw + 1), (&mut *delta, mw + 2), (&mut *row, mw)] {
+            v.clear();
+            v.resize(n, 0.0);
+        }
         let w_sub = 1.0 / SUBSAMPLES as f32;
         let left = rect.x0 as f32;
         let right = mw as f32;
@@ -1846,7 +2127,7 @@ impl ScanSetup {
                         let a = (span_start - left).clamp(0.0, right);
                         let b = (x - left).clamp(0.0, right);
                         if b > a {
-                            add_span(&mut direct, &mut delta, a, b, w_sub, mw);
+                            add_span(direct, delta, a, b, w_sub, mw);
                             lo = lo.min(a as usize);
                             hi = hi.max((b.ceil() as usize).min(mw));
                         }
@@ -1857,7 +2138,7 @@ impl ScanSetup {
                 if inside(winding, rule) {
                     let a = (span_start - left).clamp(0.0, right);
                     if right > a {
-                        add_span(&mut direct, &mut delta, a, right, w_sub, mw);
+                        add_span(direct, delta, a, right, w_sub, mw);
                         lo = lo.min(a as usize);
                         hi = mw;
                     }
@@ -2544,7 +2825,9 @@ impl Shader {
                     return None;
                 }
                 let last = scale4(premul(g.stops[g.stops.len() - 1].color), g.opacity);
-                if g.stops.len() == 1 || g.r <= 1e-9 {
+                // A NaN radius (from a hand-built scene) would make the
+                // clamp below panic.
+                if g.stops.len() == 1 || g.r.is_nan() || g.r <= 1e-9 {
                     return Some(Shader::Solid(last));
                 }
                 let inv = (*object * g.transform).invert()?;
@@ -2736,21 +3019,7 @@ mod tests {
 
     /// Rasterizes polygons into a dense coverage grid for inspection.
     fn coverage(polys: &[Vec<Point>], rule: FillRule, w: usize, h: usize) -> Vec<f32> {
-        let mut r = Renderer {
-            tol: 0.1,
-            limits: RenderLimits::default(),
-            cancel: None,
-            stack: Vec::new(),
-            live_bytes: 0,
-            real_layers: 0,
-            edges: Vec::new(),
-            crossings: Vec::new(),
-            luts: LutCache::default(),
-            tiles: HashMap::new(),
-            floor: 0,
-            nesting: 0,
-            threads: 1,
-        };
+        let mut r = Renderer::new(&RasterOptions::default(), Scratch::default());
         let rect = IRect {
             x0: 0,
             y0: 0,
@@ -2760,9 +3029,17 @@ mod tests {
         let mut out = vec![0f32; w * h];
         if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
             let mut edges = r.edges.clone();
-            scan(&mut edges, &mut r.crossings, rule, rect, None, |y, x0, row| {
-                out[y * w + x0..y * w + x0 + row.len()].copy_from_slice(row);
-            })
+            scan(
+                &mut edges,
+                &mut r.crossings,
+                &mut r.rows,
+                rule,
+                rect,
+                None,
+                |y, x0, row| {
+                    out[y * w + x0..y * w + x0 + row.len()].copy_from_slice(row);
+                },
+            )
             .unwrap();
         }
         out

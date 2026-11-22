@@ -9,21 +9,25 @@ use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, Filt
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
-use crate::raster::{Pixmap, render_scene};
+use crate::raster::{Pixmap, RenderLimits, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
 use crate::style::{Color, FillRule, Length, SpecPaint, parse_color, parse_url};
 use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
-use crate::{RenderOptions, SvgDocument};
-use std::cell::{Cell, RefCell};
+use crate::{RenderOptions, SvgDocument, SvgError};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod text;
 
 /// A resolved, renderer-agnostic draw list.
-#[derive(Clone, Debug, PartialEq, Default)]
+///
+/// Build one by flattening a document ([`SvgDocument::flatten`],
+/// [`SvgDocument::flatten_into`] to reuse its memory every frame), from a
+/// command list ([`VectorScene::new`]), or command by command.
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct VectorScene {
     /// Target width in pixels.
@@ -31,13 +35,308 @@ pub struct VectorScene {
     /// Target height in pixels.
     pub height: u32,
     /// Draw commands in painter's order.
-    pub commands: Vec<SceneCommand>,
+    commands: Vec<SceneCommand>,
+    /// Limits the scene is built under: they bound the commands that may
+    /// be added and the capacity kept by [`clear`](Self::clear).
+    limits: RenderLimits,
+    /// Layers pushed and not yet popped.
+    open_layers: usize,
+    /// Draws and layer pushes, counted against `limits.max_scene_commands`.
+    used: usize,
+}
+
+/// Closes the layer opened last in `commands` and returns `true`, or, when
+/// it only applies opacity to a single fill or stroke, folds the opacity
+/// into that draw's paint, drops the layer and returns `false`.
+///
+/// The fold is exact: a fill or stroke covers each pixel once (a stroke
+/// outline is filled as one non-zero union), so compositing it through an
+/// opacity layer equals drawing it with that much less paint alpha (up to
+/// one 8-bit rounding of an opaque solid color's alpha, as for shape
+/// opacity; translucent solid colors keep their layer).
+/// Pattern opacity applies to the whole tile, like group opacity.
+fn close_layer(commands: &mut Vec<SceneCommand>) -> bool {
+    if let [.., SceneCommand::PushLayer(l), draw] = commands.as_mut_slice()
+        && l.clip.is_none()
+        && l.mask.is_none()
+        && l.filter.is_none()
+        && l.blend == BlendMode::Normal
+        && (0.0..=1.0).contains(&l.opacity)
+        && fold_opacity(draw, l.opacity)
+    {
+        let n = commands.len();
+        commands.swap(n - 2, n - 1);
+        commands.pop();
+        return false;
+    }
+    commands.push(SceneCommand::PopLayer);
+    true
+}
+
+/// Multiplies a fill or stroke's paint by `opacity` (in `0..=1`); `false`
+/// if the draw cannot take it.
+fn fold_opacity(draw: &mut SceneCommand, opacity: f32) -> bool {
+    let paint = match draw {
+        SceneCommand::Fill(f) => &mut f.paint,
+        SceneCommand::Stroke(s) => &mut s.paint,
+        _ => return false,
+    };
+    let scale = |o: &mut f32| {
+        // A non-finite paint opacity renders as 1; keep that layer as is.
+        if !(0.0..=1.0).contains(o) {
+            return false;
+        }
+        *o *= opacity;
+        true
+    };
+    match paint {
+        // An 8-bit alpha is rounded at most once (from opaque, as shape
+        // opacity is): chained folds would stall deep opacity nesting,
+        // which is what the 16-bit layers are for.
+        Paint::Solid(c) if c.a == 255 => {
+            *c = c.with_opacity(opacity);
+            true
+        }
+        Paint::Solid(_) => false,
+        Paint::LinearGradient(g) => scale(&mut g.opacity),
+        Paint::RadialGradient(g) => scale(&mut g.opacity),
+        Paint::Pattern(p) => scale(&mut p.opacity),
+    }
+}
+
+/// Maximum number of simultaneously open layers in a [`VectorScene`] built
+/// command by command (the same ceiling as document nesting).
+pub const MAX_LAYER_NESTING: usize = crate::MAX_DEPTH_CEILING;
+
+impl PartialEq for VectorScene {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.commands == other.commands
+    }
 }
 
 impl VectorScene {
     /// Rasterizes the scene with the built-in CPU rasterizer.
     pub fn render(&self) -> Pixmap {
         render_scene(self, 0.1)
+    }
+
+    /// Draw commands in painter's order.
+    pub fn commands(&self) -> &[SceneCommand] {
+        &self.commands
+    }
+
+    /// Consumes the scene, returning its commands.
+    pub fn into_commands(self) -> Vec<SceneCommand> {
+        self.commands
+    }
+
+    /// The limits the scene is built under (the defaults unless set by
+    /// [`with_limits`](Self::with_limits) or a flatten).
+    pub fn limits(&self) -> RenderLimits {
+        self.limits
+    }
+
+    /// Sets the limits the scene is built under.
+    pub fn with_limits(mut self, limits: RenderLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Appends a fill.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::SceneCommandLimit`] when the scene already holds
+    /// [`RenderLimits::max_scene_commands`] draws and layers.
+    pub fn push_fill(&mut self, fill: FillCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Fill(fill))
+    }
+
+    /// Appends a stroke (errors as [`push_fill`](Self::push_fill)).
+    pub fn push_stroke(&mut self, stroke: StrokeCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Stroke(stroke))
+    }
+
+    /// Appends an image (errors as [`push_fill`](Self::push_fill)).
+    pub fn push_image(&mut self, image: ImageCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Image(image))
+    }
+
+    /// Opens a layer; draws until the matching [`pop_layer`](Self::pop_layer)
+    /// are composited with its opacity, clip, mask, blend mode and filter.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::LayerNesting`] beyond [`MAX_LAYER_NESTING`] open layers,
+    /// or as [`push_fill`](Self::push_fill) (a layer counts as a command).
+    pub fn push_layer(&mut self, layer: LayerCommand) -> Result<(), SvgError> {
+        if self.open_layers >= MAX_LAYER_NESTING {
+            return Err(SvgError::LayerNesting {
+                limit: MAX_LAYER_NESTING,
+            });
+        }
+        self.push_counted(SceneCommand::PushLayer(layer))?;
+        self.open_layers += 1;
+        Ok(())
+    }
+
+    /// Closes the most recent layer.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::UnbalancedLayer`] when no layer is open.
+    pub fn pop_layer(&mut self) -> Result<(), SvgError> {
+        if self.open_layers == 0 {
+            return Err(SvgError::UnbalancedLayer);
+        }
+        self.open_layers -= 1;
+        if !close_layer(&mut self.commands) {
+            // The layer was folded into its only draw: it no longer counts.
+            self.used = self.used.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Appends `doc` drawn at its intrinsic size ([`SvgDocument::size`],
+    /// in CSS pixels) and mapped into the scene by `transform`, clipped to
+    /// its viewport like an SVG `<image>`. Use it to place icons or charts
+    /// in a scene built by hand.
+    ///
+    /// The document is flattened with `options` (its glyph outliner, image
+    /// decoder and cancellation flag apply), and its commands count against
+    /// this scene's limits: either it fits whole, or the scene is left
+    /// unchanged. As when flattening, content beyond `options`' own
+    /// `max_scene_commands` is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::SceneCommandLimit`] or [`SvgError::LayerNesting`] when
+    /// the document does not fit, [`SvgError::Cancelled`] when the cancel
+    /// flag is set.
+    pub fn push_document(
+        &mut self,
+        doc: &SvgDocument,
+        transform: Transform,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) -> Result<(), SvgError> {
+        let limit = self.limits.max_scene_commands;
+        // One command for the clip layer, the rest for the document. Its
+        // build may emit one draw more than fits, which reveals overflow
+        // without building anything larger.
+        let room = limit.saturating_sub(self.used).saturating_sub(1);
+        if self.used >= limit {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        let (iw, ih) = doc.size();
+        let (pw, ph) = (iw.ceil().max(1.0) as u32, ih.ceil().max(1.0) as u32);
+        let opts = RenderOptions {
+            limits: RenderLimits {
+                max_scene_commands: options.limits.max_scene_commands.min(room.saturating_add(1)),
+                ..options.limits
+            },
+            ..*options
+        };
+        let commands = build_commands(doc, pw, ph, current_color, &opts, 0, Vec::new());
+        if options
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(SvgError::Cancelled);
+        }
+        let (mut used, mut depth, mut deepest) = (1usize, 0usize, 0usize);
+        for c in &commands {
+            match c {
+                SceneCommand::PushLayer(_) => {
+                    used += 1;
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                SceneCommand::PopLayer => depth = depth.saturating_sub(1),
+                _ => used += 1,
+            }
+        }
+        if used > limit.saturating_sub(self.used) {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        if self.open_layers.saturating_add(1).saturating_add(deepest) > MAX_LAYER_NESTING {
+            return Err(SvgError::LayerNesting {
+                limit: MAX_LAYER_NESTING,
+            });
+        }
+        let placement = transform * Transform::scale(iw / pw as f32, ih / ph as f32);
+        let mut clip = LayerCommand::new(1.0);
+        clip.clip = Some(ClipPath::new(vec![ClipShape::new(
+            Path::rect(0.0, 0.0, iw, ih, 0.0, 0.0),
+            transform,
+            FillRule::NonZero,
+        )]));
+        self.commands.reserve(commands.len() + 2);
+        self.commands.push(SceneCommand::PushLayer(clip));
+        self.commands
+            .extend(crate::raster::prefix_transform(&commands, &placement));
+        self.commands.push(SceneCommand::PopLayer);
+        self.used += used;
+        Ok(())
+    }
+
+    /// Layers opened by [`push_layer`](Self::push_layer) (or a command
+    /// list) and not yet closed. The rasterizer closes any left open.
+    pub fn open_layers(&self) -> usize {
+        self.open_layers
+    }
+
+    fn push_counted(&mut self, cmd: SceneCommand) -> Result<(), SvgError> {
+        let limit = self.limits.max_scene_commands;
+        if self.used >= limit {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        self.used += 1;
+        self.commands.push(cmd);
+        Ok(())
+    }
+
+    /// Recomputes the layer and budget counters from the command list.
+    fn recount(&mut self) {
+        let (mut open, mut used) = (0usize, 0usize);
+        for c in &self.commands {
+            match c {
+                SceneCommand::PushLayer(_) => {
+                    open += 1;
+                    used += 1;
+                }
+                SceneCommand::PopLayer => open = open.saturating_sub(1),
+                _ => used += 1,
+            }
+        }
+        self.open_layers = open;
+        self.used = used;
+    }
+
+    /// Removes all commands, keeping the allocation for the next frame.
+    /// Kept capacity is bounded: above
+    /// [`retained_commands`](Self::retained_commands) it shrinks back, so
+    /// one huge frame does not pin its memory forever.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.open_layers = 0;
+        self.used = 0;
+        let keep = self.retained_commands();
+        if self.commands.capacity() > keep {
+            self.commands.shrink_to(keep);
+        }
+    }
+
+    /// Most commands' worth of capacity [`clear`](Self::clear) keeps:
+    /// twice [`RenderLimits::max_scene_commands`] (draws plus the layers
+    /// around them).
+    pub fn retained_commands(&self) -> usize {
+        self.limits.max_scene_commands.saturating_mul(2)
+    }
+
+    /// Capacity of the command list.
+    pub fn capacity(&self) -> usize {
+        self.commands.capacity()
     }
 
     /// Returns `true` if the scene draws nothing.
@@ -254,12 +553,97 @@ pub struct ClipShape {
 pub enum Paint {
     /// A solid color (opacity already folded into alpha).
     Solid(Color),
-    /// A linear gradient.
-    LinearGradient(LinearGradient),
-    /// A radial gradient.
-    RadialGradient(RadialGradient),
-    /// A repeating pattern tile.
-    Pattern(PatternPaint),
+    /// A linear gradient (boxed to keep [`SceneCommand`] small).
+    LinearGradient(Box<LinearGradient>),
+    /// A radial gradient (boxed to keep [`SceneCommand`] small).
+    RadialGradient(Box<RadialGradient>),
+    /// A repeating pattern tile (boxed to keep [`SceneCommand`] small).
+    Pattern(Box<PatternPaint>),
+}
+
+impl From<Color> for Paint {
+    fn from(c: Color) -> Self {
+        Paint::Solid(c)
+    }
+}
+
+impl From<LinearGradient> for Paint {
+    fn from(g: LinearGradient) -> Self {
+        Paint::LinearGradient(Box::new(g))
+    }
+}
+
+impl From<RadialGradient> for Paint {
+    fn from(g: RadialGradient) -> Self {
+        Paint::RadialGradient(Box::new(g))
+    }
+}
+
+/// Identity of shared path geometry, for host-side caches (GPU vertex
+/// buffers, tessellations) that should survive across frames.
+///
+/// Equal ids mean the same shared allocation. A document caches the
+/// geometry of its `path`, `polyline` and `polygon` elements for as long
+/// as it lives, so flattening it again yields the same ids. An id is only
+/// meaningful while its allocation lives: keep a [`Weak`](std::sync::Weak)
+/// to the path next to a cached entry, which also rules out the address
+/// being reused for another path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PathId(usize);
+
+impl PathId {
+    /// The id of `path`'s shared allocation.
+    pub fn of(path: &Arc<Path>) -> PathId {
+        PathId(Arc::as_ptr(path) as usize)
+    }
+}
+
+/// Identity of a shared gradient stop list (see [`PathId`] for the
+/// stability rules): a document resolves the stops of a gradient once per
+/// current color, so a host can key gradient textures or lookup tables by
+/// this id across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GradientId(usize);
+
+impl GradientId {
+    /// The id of a stop list's shared allocation.
+    pub fn of(stops: &Arc<[GradientStop]>) -> GradientId {
+        GradientId(Arc::as_ptr(stops) as *const GradientStop as usize)
+    }
+}
+
+impl FillCommand {
+    /// Identity of the shared geometry (see [`PathId`]).
+    pub fn path_id(&self) -> PathId {
+        PathId::of(&self.path)
+    }
+}
+
+impl StrokeCommand {
+    /// Identity of the shared geometry (see [`PathId`]).
+    pub fn path_id(&self) -> PathId {
+        PathId::of(&self.path)
+    }
+}
+
+impl LinearGradient {
+    /// Identity of the shared stop list (see [`GradientId`]).
+    pub fn stops_id(&self) -> GradientId {
+        GradientId::of(&self.stops)
+    }
+}
+
+impl RadialGradient {
+    /// Identity of the shared stop list (see [`GradientId`]).
+    pub fn stops_id(&self) -> GradientId {
+        GradientId::of(&self.stops)
+    }
+}
+
+impl From<PatternPaint> for Paint {
+    fn from(p: PatternPaint) -> Self {
+        Paint::Pattern(Box::new(p))
+    }
 }
 
 /// A pattern paint: `commands` drawn into a `tile.width() × tile.height()`
@@ -900,12 +1284,21 @@ pub trait GlyphOutliner {
 
 impl VectorScene {
     /// A scene of `width × height` pixels with the given commands.
+    ///
+    /// The list is not checked against the limits (the rasterizer enforces
+    /// them when rendering), but it counts towards them for commands added
+    /// later with [`push_fill`](Self::push_fill) and friends.
     pub fn new(width: u32, height: u32, commands: Vec<SceneCommand>) -> Self {
-        VectorScene {
+        let mut scene = VectorScene {
             width,
             height,
             commands,
-        }
+            limits: RenderLimits::default(),
+            open_layers: 0,
+            used: 0,
+        };
+        scene.recount();
+        scene
     }
 }
 
@@ -1338,21 +1731,75 @@ struct Builder<'d, 'o> {
     /// Remaining fill/stroke commands that may be emitted.
     draw_budget: usize,
     max_depth: usize,
-    /// Parsed geometry of `path` / `polyline` / `polygon` elements, shared
-    /// across `<use>` instances.
-    path_cache: RefCell<HashMap<NodeId, Option<Arc<Path>>>>,
-    /// Resolved gradient stops keyed by (stop owner, current color).
-    stop_cache: RefCell<HashMap<(NodeId, Color), Option<StopList>>>,
 }
 
-pub(crate) fn build_scene(
+/// Per-document caches shared by every flatten of a document, so repeated
+/// renders (animation frames, GPU re-uploads) reuse parsed geometry and
+/// resolved gradient stops, and their [`PathId`]s and [`GradientId`]s stay
+/// stable.
+///
+/// Only work that does not depend on the render is cached: geometry of
+/// `path` / `polyline` / `polygon` (no units) and stops per (owner,
+/// current color). An entry is stored only once it is complete, so a
+/// cancelled or budget-limited build never leaves a wrong entry behind.
+/// Memory is bounded: one path per node (`max_nodes`) and at most
+/// `MAX_CACHED_GRADIENTS` stop lists.
+#[derive(Default)]
+pub(crate) struct DocCache {
+    paths: OnceLock<Box<[PathSlot]>>,
+    stops: Mutex<HashMap<(NodeId, Color), Option<StopList>>>,
+}
+
+/// Cached geometry of one node: unset until first use, `None` when the
+/// element has no valid geometry.
+type PathSlot = OnceLock<Option<Arc<Path>>>;
+
+impl std::fmt::Debug for DocCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DocCache")
+    }
+}
+
+impl DocCache {
+    /// The cache slot of node `id` (`None` for an out-of-range id).
+    fn path_slot(&self, doc: &SvgDocument, id: NodeId) -> Option<&PathSlot> {
+        self.paths
+            .get_or_init(|| (0..doc.node_count()).map(|_| OnceLock::new()).collect())
+            .get(id)
+    }
+
+    fn stops(&self, key: (NodeId, Color)) -> Option<Option<StopList>> {
+        self.stops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_stops(&self, key: (NodeId, Color), stops: Option<StopList>) {
+        let mut map = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() < MAX_CACHED_GRADIENTS {
+            map.insert(key, stops);
+        }
+    }
+}
+
+/// Flattens `doc` into `scene`, reusing its command allocation.
+pub(crate) fn build_scene_into(
+    scene: &mut VectorScene,
     doc: &SvgDocument,
     width: u32,
     height: u32,
     current_color: Color,
     options: &RenderOptions<'_>,
-) -> VectorScene {
-    build_scene_at(doc, width, height, current_color, options, 0)
+) {
+    scene.limits = options.limits;
+    scene.clear();
+    scene.width = width;
+    scene.height = height;
+    let commands = std::mem::take(&mut scene.commands);
+    scene.commands = build_commands(doc, width, height, current_color, options, 0, commands);
+    scene.recount();
 }
 
 /// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.
@@ -1364,6 +1811,21 @@ fn build_scene_at(
     options: &RenderOptions<'_>,
     image_depth: usize,
 ) -> VectorScene {
+    let commands = build_commands(doc, width, height, current_color, options, image_depth, Vec::new());
+    VectorScene::new(width, height, commands).with_limits(options.limits)
+}
+
+/// Builds the commands of a scene into `commands` (empty, possibly with
+/// capacity to reuse).
+fn build_commands(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    current_color: Color,
+    options: &RenderOptions<'_>,
+    image_depth: usize,
+    commands: Vec<SceneCommand>,
+) -> Vec<SceneCommand> {
     let mut b = Builder {
         options: *options,
         image_depth,
@@ -1371,7 +1833,7 @@ fn build_scene_at(
         image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
-        commands: Vec::new(),
+        commands,
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
         clip_shapes: 0,
@@ -1388,8 +1850,6 @@ fn build_scene_at(
         cancelled: Cell::new(false),
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
-        path_cache: RefCell::new(HashMap::new()),
-        stop_cache: RefCell::new(HashMap::new()),
     };
     if width > 0 && height > 0 {
         b.render_root(width as f32, height as f32, current_color);
@@ -1400,17 +1860,9 @@ fn build_scene_at(
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     {
         // Cancelled: return no commands rather than a misleading partial scene.
-        return VectorScene {
-            width,
-            height,
-            commands: Vec::new(),
-        };
+        b.commands.clear();
     }
-    VectorScene {
-        width,
-        height,
-        commands: b.commands,
-    }
+    b.commands
 }
 
 impl Builder<'_, '_> {
@@ -1846,7 +2298,9 @@ impl Builder<'_, '_> {
     fn run(&mut self, mut stack: Vec<Task>) {
         while let Some(task) = stack.pop() {
             match task {
-                Task::PopLayer => self.commands.push(SceneCommand::PopLayer),
+                Task::PopLayer => {
+                    close_layer(&mut self.commands);
+                }
                 Task::PopUse => {
                     self.use_stack.pop();
                 }
@@ -2109,14 +2563,14 @@ impl Builder<'_, '_> {
     fn shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Arc<Path>> {
         // Viewport-independent geometry is parsed once per element.
         let cacheable = matches!(self.doc.name(id), "path" | "polyline" | "polygon");
-        if cacheable && let Some(hit) = self.path_cache.borrow().get(&id) {
-            return hit.clone();
+        if cacheable && let Some(slot) = self.doc.cache().path_slot(self.doc, id) {
+            // Parsing is pure (no budget, no cancellation): the entry is
+            // always complete.
+            return slot
+                .get_or_init(|| self.build_shape_path(id, vp, fs).map(Arc::new))
+                .clone();
         }
-        let result = self.build_shape_path(id, vp, fs).map(Arc::new);
-        if cacheable {
-            self.path_cache.borrow_mut().insert(id, result.clone());
-        }
-        result
+        self.build_shape_path(id, vp, fs).map(Arc::new)
     }
 
     fn build_shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {
@@ -2428,7 +2882,7 @@ impl Builder<'_, '_> {
             _ => ((vp.w, vp.h), (0.0, 0.0)),
         };
         let transform = with_origin(transform, doc.prop(id, "transform-origin"), reference, offset);
-        Some(Paint::Pattern(PatternPaint {
+        Some(Paint::from(PatternPaint {
             tile: Rect::from_xywh(x, y, w, h),
             transform,
             commands,
@@ -2485,7 +2939,7 @@ impl Builder<'_, '_> {
             .copied()
             .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
         let key = (stops_owner, style.color);
-        let cached = self.stop_cache.borrow().get(&key).cloned();
+        let cached = self.doc.cache().stops(key);
         let stops = match cached {
             Some(hit) => hit,
             None => {
@@ -2497,10 +2951,7 @@ impl Builder<'_, '_> {
                         return None;
                     }
                 }
-                let mut cache = self.stop_cache.borrow_mut();
-                if cache.len() < MAX_CACHED_GRADIENTS {
-                    cache.insert(key, built.clone());
-                }
+                self.doc.cache().insert_stops(key, built.clone());
                 built
             }
         }?;
@@ -2546,7 +2997,7 @@ impl Builder<'_, '_> {
         use crate::style::Unit::Percent;
         let pct = |v: f32| Length::new(v, Percent);
         if doc.name(id) == "linearGradient" {
-            Some(Paint::LinearGradient(LinearGradient {
+            Some(Paint::from(LinearGradient {
                 x1: coord("x1", pct(0.0), vp.w),
                 y1: coord("y1", pct(0.0), vp.h),
                 x2: coord("x2", pct(100.0), vp.w),
@@ -2575,7 +3026,7 @@ impl Builder<'_, '_> {
             if r < 0.0 || fr < 0.0 {
                 return None;
             }
-            Some(Paint::RadialGradient(RadialGradient {
+            Some(Paint::from(RadialGradient {
                 cx,
                 cy,
                 r,
@@ -2965,7 +3416,7 @@ impl Builder<'_, '_> {
             }
             ImageSource::Svg(nested) => {
                 let opts = RenderOptions {
-                    limits: crate::raster::RenderLimits {
+                    limits: RenderLimits {
                         max_scene_commands: self.draw_budget,
                         ..self.options.limits
                     },
