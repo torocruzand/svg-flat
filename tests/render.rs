@@ -2312,3 +2312,22 @@ fn image_bounding_box_is_its_viewport() {
     assert_eq!(px(&pm, 2, 5), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 7, 5)[3], 0);
 }
+
+#[test]
+fn pattern_href_skips_invalid_attributes() {
+    // The invalid patternTransform and width fall back to the referenced
+    // pattern's: the 2-unit tile is shifted by 1, so x = 0 is red.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="4" height="1">
+            <pattern id="base" patternUnits="userSpaceOnUse" width="2" height="1" patternTransform="translate(1 0)">
+            <rect width="1" height="1" fill="lime"/><rect x="1" width="1" height="1" fill="red"/></pattern>
+            <pattern id="p" href="#base" width="bogus" patternTransform="nonsense(1)"/>
+            <rect width="4" height="1" fill="url(#p)"/></svg>"##
+        ),
+        4,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [0, 255, 0, 255]);
+}

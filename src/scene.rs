@@ -2902,7 +2902,20 @@ impl Builder<'_, '_> {
         }
         let doc = self.doc;
         let chain = self.ref_chain(id, &["pattern"]);
-        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        // As for gradients, a missing or invalid attribute is inherited
+        // through `href`.
+        let attr = |name: &str| {
+            let ok = |v: &str| match name {
+                "patternUnits" | "patternContentUnits" => matches!(v, "userSpaceOnUse" | "objectBoundingBox"),
+                "patternTransform" => v != "none" && Transform::parse(v).is_some(),
+                "viewBox" => ViewBox::parse(v).is_some(),
+                "x" | "y" | "width" | "height" => Length::parse(v).is_some(),
+                _ => true,
+            };
+            chain
+                .iter()
+                .find_map(|&g| doc.attr(g, name).map(str::trim).filter(|v| ok(v)))
+        };
         let owner = chain
             .iter()
             .copied()
