@@ -2331,3 +2331,20 @@ fn pattern_href_skips_invalid_attributes() {
     assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
     assert_eq!(px(&pm, 1, 0), [0, 255, 0, 255]);
 }
+
+#[test]
+fn gradient_inherits_color_interpolation_from_ancestors() {
+    // linearRGB on <defs>: the red-to-lime midpoint is lighter than the
+    // sRGB one (128).
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="11" height="1"><defs color-interpolation="linearRGB">
+            <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="lime"/></linearGradient></defs>
+            <rect width="11" height="1" fill="url(#g)"/></svg>"##
+        ),
+        11,
+        1,
+    );
+    let [r, g, _, _] = px(&pm, 5, 0);
+    assert!(r > 170 && g > 170, "r={r} g={g}");
+}

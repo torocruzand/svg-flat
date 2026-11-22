@@ -1927,7 +1927,7 @@ fn build_commands(
     b.commands
 }
 
-impl Builder<'_, '_> {
+impl<'d> Builder<'d, '_> {
     fn render_root(&mut self, w: f32, h: f32, color: Color) {
         let doc = self.doc;
         let root = doc.root();
@@ -3103,7 +3103,7 @@ impl Builder<'_, '_> {
         // objectBoundingBox gradients, the viewport otherwise.
         let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
         let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
-        let linear_rgb = doc.prop(id, "color-interpolation").map(str::trim) == Some("linearRGB");
+        let linear_rgb = self.inherited_prop(id, "color-interpolation") == Some("linearRGB");
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
@@ -3172,6 +3172,14 @@ impl Builder<'_, '_> {
                 linear_rgb,
             }))
         }
+    }
+
+    /// An inherited property of `id` as given on it or its nearest ancestor
+    /// (for elements outside the rendering tree, such as paint servers).
+    fn inherited_prop(&self, id: NodeId, name: &str) -> Option<&'d str> {
+        let doc = self.doc;
+        self.ancestors(id)
+            .find_map(|a| doc.prop(a, name).map(str::trim).filter(|v| *v != "inherit"))
     }
 
     /// `id` and its ancestors, nearest first (at most `max_depth + 1`).
