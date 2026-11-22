@@ -61,6 +61,21 @@ use style::parse_url;
 use xml::{NodeId, NodeKind};
 
 /// Errors produced while parsing or rendering an SVG document.
+///
+/// The enum is `#[non_exhaustive]`: match the variants you handle and keep
+/// a wildcard arm. Every variant has a short [`Display`](fmt::Display)
+/// message, and limit variants carry the limit that was hit.
+///
+/// ```
+/// use svg_flat::{ParseOptions, SvgDocument, SvgError};
+///
+/// let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><g><g/></g></g></svg>"#;
+/// match SvgDocument::parse_with_options(svg, &ParseOptions::default().max_depth(2)) {
+///     Err(SvgError::TooDeep { limit }) => assert_eq!(limit, 2),
+///     Err(other) => panic!("unexpected error: {other}"),
+///     Ok(_) => panic!("the document is deeper than 2"),
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SvgError {
@@ -209,6 +224,21 @@ const _: () = {
 pub const MAX_DEPTH_CEILING: usize = 4096;
 
 /// Limits and policies applied while parsing.
+///
+/// The defaults suit untrusted input on a desktop or server; tighten them
+/// for constrained hosts. The struct is `#[non_exhaustive]`, so build it
+/// from [`ParseOptions::default`] with the builder-style setters:
+///
+/// ```
+/// use svg_flat::{ColorScheme, ParseOptions};
+///
+/// let options = ParseOptions::default()
+///     .max_input_bytes(1 << 20)
+///     .max_nodes(10_000)
+///     .color_scheme(ColorScheme::Dark);
+/// assert_eq!(options.max_nodes, 10_000);
+/// assert!(options.reject_external_references);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParseOptions {

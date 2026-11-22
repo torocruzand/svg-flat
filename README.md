@@ -44,7 +44,8 @@ let png: Vec<u8> = pixmap.encode_png(); // e.g. std::fs::write("icon.png", png)
 // GPU: resolved paths, transforms, paints, layers and clips.
 let scene = doc.flatten(64, 64, Color::BLACK);
 for cmd in scene.commands() {
-    // match on SceneCommand::{Fill, Stroke, PushLayer, PopLayer}
+    // match on SceneCommand::{Fill, Stroke, Image, PushLayer, PopLayer}
+    // (the enum is non_exhaustive: keep a wildcard arm)
 }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -70,10 +71,34 @@ for cmd in scene.commands() {
 **Not supported (yet):** external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
 (`:hover`, `:focus`, …; rules using them are skipped).
 
-## Requirements
+## Requirements and MSRV policy
 
-Rust **1.100** or newer (edition 2024). The repository pins the toolchain in
-`rust-toolchain.toml`.
+Rust **1.100** or newer (edition 2024); `rust-version` in `Cargo.toml`
+says the same, and CI builds with exactly that toolchain (pinned in
+`rust-toolchain.toml`). The minimum supported Rust version may rise in a
+minor release (`0.x` → `0.x+1` while the version starts with 0), never in
+a patch release, and every rise is recorded in the changelog.
+
+## Cargo features and `cfg`s
+
+svg-flat has **no Cargo features** and no optional code: every build has
+the same parser, renderer and limits, on every target `std` supports
+(CI also builds `wasm32-unknown-unknown`). Multithreaded rasterizing is a
+run-time option (`RenderOptions::threads`) built on `std::thread::scope`.
+The only `cfg` is `kani`, set by the Kani verifier for the proofs in
+`docs/verification.md`; it never changes normal builds.
+
+## API stability
+
+The public API was frozen for 0.1.0 and follows
+[semantic versioning](https://semver.org): while the version is `0.x`, a
+breaking change bumps the minor version. Structs that may gain fields
+(`ParseOptions`, `RenderOptions`, `RenderLimits`, the scene commands, …)
+and enums that may gain variants (`SvgError`, `SceneCommand`, `Paint`,
+`BlendMode`, …) are `#[non_exhaustive]`: build options from `default()`
+with the builder-style setters, scene commands with their `new`
+constructors, and keep a wildcard arm when matching. Documents, scenes,
+pixmaps and errors are `Send + Sync`.
 
 ## Text
 
@@ -132,6 +157,33 @@ fractions, and `textPath` text is always horizontal.
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
 [SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md) for the full threat model.
+
+## Limits
+
+Parsing and rendering never read files, open sockets or run longer or
+allocate more than these bounds allow (wall-clock time is bounded by the
+host through `RenderOptions::cancel`). The defaults suit untrusted input
+on a desktop or server:
+
+| Limit | Default | Exceeding it |
+|---|---|---|
+| `ParseOptions::max_input_bytes` | 64 MiB (also caps decompressed `.svgz`) | `SvgError::InputTooLarge` |
+| `ParseOptions::max_nodes` | 1,000,000 | `SvgError::TooManyNodes` |
+| `ParseOptions::max_depth` | 128 (never above `MAX_DEPTH_CEILING` = 4096) | `SvgError::TooDeep` |
+| `ParseOptions::max_expanded_nodes` | 8,000,000 (weighted by geometry size) | `SvgError::ExpansionLimit` |
+| `ParseOptions::max_attributes` | 1024 per element | `SvgError::TooManyAttributes` |
+| `ParseOptions::max_css_work` | 50,000,000 matching steps | `SvgError::StyleTooComplex` |
+| `RenderLimits::max_scene_commands` | 1,000,000 draws and layers | the rest of the document is dropped; `push_*` returns `SvgError::SceneCommandLimit` |
+| `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
+| `RenderLimits::max_layer_depth` | 64 layers allocated at once | deeper layers are applied to each draw directly |
+| `RenderLimits::max_layer_bytes` | 1 GiB of layer and clip buffers | as above |
+| `raster::MAX_PIXELS` | 8192 × 8192 output pixels | `SvgError::InvalidSize` |
+| `image::MAX_IMAGE_PIXELS` | 4096 × 4096 per embedded image | the image is not drawn |
+| `scene::MAX_GRADIENT_STOPS` | 1024 per gradient | later stops are ignored |
+| `raster::MAX_THREADS` | 64 rasterizer threads | clamped |
+
+Filters, masks, patterns, markers and text have further fixed caps,
+listed in [AGENTS.md](https://github.com/torocruzand/svg-flat/blob/main/AGENTS.md#resource-limits-where-the-bounds-live).
 
 ## Rasterizer
 

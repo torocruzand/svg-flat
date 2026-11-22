@@ -25,6 +25,21 @@ pub enum PathSegment {
 /// Elliptical arcs are converted to cubic Béziers at parse time, so a path
 /// only ever contains move/line/quad/cubic/close segments, which maps
 /// directly onto GPU path APIs such as `vello`/`kurbo`.
+///
+/// ```
+/// use svg_flat::{Path, PathSegment, Point, Transform};
+///
+/// let mut triangle = Path::new();
+/// triangle.move_to(Point::new(0.0, 0.0));
+/// triangle.line_to(Point::new(10.0, 0.0));
+/// triangle.line_to(Point::new(0.0, 10.0));
+/// triangle.close();
+/// assert_eq!(triangle, Path::parse("M0 0 H10 L0 10 Z")?);
+///
+/// let moved = triangle.transform(&Transform::translate(5.0, 5.0));
+/// assert_eq!(moved.segments()[0], PathSegment::MoveTo(Point::new(5.0, 5.0)));
+/// # Ok::<(), svg_flat::PathError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Path {
     segments: Vec<PathSegment>,

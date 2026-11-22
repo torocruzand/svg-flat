@@ -162,6 +162,8 @@ pub struct RenderLimits {
     /// skipped if that is still too large. Fills exceeding it are skipped.
     pub max_path_edges: usize,
     /// Maximum number of simultaneously allocated compositing layers.
+    /// Layers beyond it are approximated like layers beyond
+    /// [`max_layer_bytes`](Self::max_layer_bytes).
     pub max_layer_depth: usize,
     /// Maximum bytes of simultaneously allocated layer and clip buffers
     /// (the base canvas included). Layers beyond the budget are approximated

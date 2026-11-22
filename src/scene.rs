@@ -26,7 +26,27 @@ mod text;
 ///
 /// Build one by flattening a document ([`SvgDocument::flatten`],
 /// [`SvgDocument::flatten_into`] to reuse its memory every frame), from a
-/// command list ([`VectorScene::new`]), or command by command.
+/// command list ([`VectorScene::new`]), or command by command. The
+/// `push_*` methods enforce the scene's [`RenderLimits`].
+///
+/// ```
+/// use svg_flat::{Color, FillCommand, FillRule, LayerCommand, Paint, Path, Transform, VectorScene};
+///
+/// let mut scene = VectorScene::new(32, 32, Vec::new());
+/// scene.push_layer(LayerCommand::new(0.5))?;
+/// scene.push_fill(FillCommand::new(
+///     Path::rect(4.0, 4.0, 24.0, 24.0, 0.0, 0.0),
+///     Transform::IDENTITY,
+///     Paint::Solid(Color::rgb(0, 0, 255)),
+///     FillRule::NonZero,
+/// ))?;
+/// scene.pop_layer()?;
+///
+/// let pixmap = scene.render();
+/// assert_eq!(pixmap.pixel(16, 16).map(|c| c.b), Some(255));
+/// assert_eq!(pixmap.pixel(16, 16).map(|c| c.a), Some(128));
+/// # Ok::<(), svg_flat::SvgError>(())
+/// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct VectorScene {

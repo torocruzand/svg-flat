@@ -73,6 +73,15 @@ impl Color {
     ///
     /// `currentColor` is not a concrete color and returns `None` here; it is
     /// handled by the paint resolver.
+    ///
+    /// ```
+    /// use svg_flat::Color;
+    ///
+    /// assert_eq!(Color::parse("#f80"), Some(Color::rgb(255, 136, 0)));
+    /// assert_eq!(Color::parse("rgb(0 0 255 / 50%)"), Some(Color::rgba(0, 0, 255, 128)));
+    /// assert_eq!(Color::parse("rebeccapurple"), Some(Color::rgb(102, 51, 153)));
+    /// assert_eq!(Color::parse("currentColor"), None);
+    /// ```
     #[must_use]
     pub fn parse(s: &str) -> Option<Color> {
         parse_color(s)

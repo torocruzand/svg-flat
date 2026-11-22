@@ -14,6 +14,15 @@ use core::ops::Mul;
 /// 1e7 — does not lose precision; points stay `f32`.
 ///
 /// Multiplication composes like matrices: `(A * B).apply(p) == A.apply(B.apply(p))`.
+///
+/// ```
+/// use svg_flat::{Point, Transform};
+///
+/// let t = Transform::translate(10.0, 0.0) * Transform::scale(2.0, 2.0);
+/// assert_eq!(t.apply(Point::new(1.0, 1.0)), Point::new(12.0, 2.0));
+/// assert_eq!(Transform::parse("translate(10) scale(2)"), Some(t));
+/// assert_eq!(t.invert().map(|i| i.apply(Point::new(12.0, 2.0))), Some(Point::new(1.0, 1.0)));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     /// Horizontal scale / x-axis x component.
