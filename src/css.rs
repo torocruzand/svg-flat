@@ -26,6 +26,11 @@ const MAX_SIMPLE: usize = 16;
 const MAX_PSEUDO_NESTING: usize = 4;
 /// Maximum compound selectors in the argument list of a logical pseudo-class.
 const MAX_PSEUDO_ARGS: usize = 16;
+/// Maximum compound selectors in one complex selector, counting every
+/// compound nested inside `:not()` / `:is()` / `:where()`. The caps above
+/// alone allow (16 × 16)^4 nested compounds; this bounds the work of a
+/// single match attempt.
+const MAX_SELECTOR_WEIGHT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttrOp {
@@ -141,6 +146,15 @@ impl Compound {
             s = (s.0 + a, s.1 + b, s.2 + c);
         }
         s
+    }
+
+    /// This compound plus every compound nested in its logical
+    /// pseudo-classes. Recursion is bounded by `MAX_PSEUDO_NESTING`.
+    fn weight(&self) -> usize {
+        self.pseudos.iter().fold(1, |w, p| match p {
+            Pseudo::Not(list) | Pseudo::Is { list, .. } => list.iter().fold(w, |w, c| w.saturating_add(c.weight())),
+            _ => w,
+        })
     }
 
     fn is_bare_universal(&self) -> bool {
@@ -440,6 +454,10 @@ impl<'a> SelParser<'a> {
             self.pos += 1;
             self.skip_ws();
             combinators.push(comb);
+        }
+        let weight = compounds.iter().fold(0usize, |w, c| w.saturating_add(c.weight()));
+        if weight > MAX_SELECTOR_WEIGHT {
+            return None;
         }
         Some(Selector { compounds, combinators })
     }
@@ -1028,6 +1046,20 @@ mod tests {
         let deep = format!("{}a {{ fill: red }}{}", "@media all { ".repeat(20), " }".repeat(20));
         parse_stylesheet(&deep, Light, &mut rules);
         assert!(rules.is_empty()); // nesting beyond the cap is dropped
+    }
+
+    #[test]
+    fn nested_selector_weight_is_capped() {
+        // 16 `:not()`s of 16 compounds each: 257 compounds, accepted.
+        let not16 = format!(":not({})", ["a"; 16].join(","));
+        let wide = not16.repeat(16);
+        assert!(Selector::parse(&wide).is_some());
+        // Four such compounds in one selector: 1028, over the cap.
+        let four = [wide.as_str(); 4].join(" ");
+        assert!(Selector::parse(&four).is_none());
+        // Nesting multiplies: 16 × 16 × 16 compounds.
+        let nested = format!(":is({})", [wide.as_str(); 16].join(","));
+        assert!(Selector::parse(&nested).is_none());
     }
 
     #[test]

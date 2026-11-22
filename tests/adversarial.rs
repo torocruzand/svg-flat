@@ -398,6 +398,27 @@ fn backtracking_selectors_are_budgeted() {
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
 }
 
+/// `(:not(L))×15 :is(L)` where `L` is 16 copies of `e`: false for `<g>` only
+/// after testing every compound nested inside it.
+fn nested_logical(e: &str) -> String {
+    let list = [e; 16].join(",");
+    format!("{}:is({list})", format!(":not({list})").repeat(15))
+}
+
+#[test]
+fn nested_logical_pseudo_classes_are_bounded() {
+    // Audit H2: two levels of 16 × 16 nesting (65 536 compounds) in one
+    // rule, matched against every element. This used to be charged ~2 work
+    // units per element while doing 65 536 compound tests.
+    let rule = nested_logical(&nested_logical("a"));
+    let svg = format!(
+        r#"<svg><style>{rule} {{ fill: red }}</style>{}</svg>"#,
+        "<g/>".repeat(10_000)
+    );
+    let r = timed(|| SvgDocument::parse(&svg));
+    assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
+}
+
 struct TinyOutliner;
 
 impl svg_flat::GlyphOutliner for TinyOutliner {
