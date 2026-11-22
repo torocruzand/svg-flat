@@ -2464,3 +2464,22 @@ fn marker_shorthand_is_css_only() {
     assert_eq!(px(&render(&doc(r#"marker="url(#m)""#), 10, 10), 4, 4)[3], 0);
     assert_eq!(px(&render(&doc(r#"class="m""#), 10, 10), 4, 4), [0, 255, 0, 255]);
 }
+
+#[test]
+fn marker_percentages_refer_to_the_viewport() {
+    // 20% of the 20-unit viewport: a 4x4 marker centred on the vertex.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <marker id="m" markerWidth="20%" markerHeight="20%" refX="10%" refY="10%" markerUnits="userSpaceOnUse">
+            <rect width="100" height="100" fill="lime"/></marker>
+            <path d="M 10 10 h 0.001" marker-start="url(#m)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 11, 11), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 12, 12)[3], 0);
+    assert_eq!(px(&pm, 7, 7)[3], 0);
+}

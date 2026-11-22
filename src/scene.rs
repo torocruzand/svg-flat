@@ -3722,12 +3722,13 @@ impl<'d> Builder<'d, '_> {
         if doc.prop(marker, "display") == Some("none") {
             return true;
         }
-        let num = |name: &str, default: f32| {
+        // Percentages refer to the viewport of the referencing element.
+        let num = |name: &str, default: f32, reference: f32| {
             doc.attr(marker, name)
                 .and_then(Length::parse)
-                .map_or(default, |l| l.resolve(16.0, 1.0))
+                .map_or(default, |l| l.resolve(16.0, reference))
         };
-        let (mw, mh) = (num("markerWidth", 3.0), num("markerHeight", 3.0));
+        let (mw, mh) = (num("markerWidth", 3.0, vp.w), num("markerHeight", 3.0, vp.h));
         if !(mw > 0.0 && mh > 0.0) {
             return true;
         }
@@ -3754,7 +3755,7 @@ impl<'d> Builder<'d, '_> {
             }
             None => Transform::IDENTITY,
         };
-        let r = content.apply(Point::new(num("refX", 0.0), num("refY", 0.0)));
+        let r = content.apply(Point::new(num("refX", 0.0, vp.w), num("refY", 0.0, vp.h)));
         let viewport = t
             * Transform::translate(v.point.x, v.point.y)
             * Transform::rotate(angle)
