@@ -3180,6 +3180,7 @@ mod kani_proofs {
         }
     }
 
+    #[expect(dead_code, reason = "only referenced by `kani::stub`, which rustc does not see")]
     fn no_fallback<T>(_: &mut [T]) {
         panic!("fallback sort reached");
     }
