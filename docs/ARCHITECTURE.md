@@ -191,7 +191,7 @@ svg-flat embeds no Unicode tables. Every answer is untrusted.
 ## Reference-suite mismatches
 
 `examples/reference_suite.rs` against the resvg tests (commit 433d021):
-1280 of 1754 match in strict mode, 1303 of 1798 with `--lenient-cycles`.
+1294 of 1754 match in strict mode, 1317 of 1798 with `--lenient-cycles`.
 What remains, and why:
 
 * **Text (about 385 tests).** The suite renders without a

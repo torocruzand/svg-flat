@@ -257,8 +257,8 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
   comparison with another renderer.
 - **Reference suite**: `examples/reference_suite.rs` compares renders with
   the reference images of the [resvg test suite](https://github.com/linebender/resvg/tree/main/crates/resvg/tests);
-  a weekly workflow runs it (no panics or hangs). 1280 of 1754 tests match
-  (1303 of 1798 with `--lenient-cycles`), 91% of the non-text tests; the
+  a weekly workflow runs it (no panics or hangs). 1294 of 1754 tests match
+  (1317 of 1798 with `--lenient-cycles`); the
   remaining mismatches are listed in `docs/ARCHITECTURE.md`.
 - **Differential testing against resvg**: [`tools/compare-resvg`](https://github.com/torocruzand/svg-flat/blob/main/tools/compare-resvg/README.md)
   renders any set of SVG files with svg-flat and with resvg and writes a
