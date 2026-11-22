@@ -2483,3 +2483,30 @@ fn marker_percentages_refer_to_the_viewport() {
     assert_eq!(px(&pm, 12, 12)[3], 0);
     assert_eq!(px(&pm, 7, 7)[3], 0);
 }
+
+#[test]
+fn filters_past_the_filter_pixel_cap_render_at_reduced_resolution() {
+    // At 4200² the default region (the rect plus 10% each side, 2520²
+    // pixels) fits `MAX_FILTER_PIXELS` (4096²) and the canvas-wide region
+    // does not: that one renders at reduced resolution. Both must draw in
+    // the same place instead of vanishing.
+    for (region, label) in [
+        ("", "object"),
+        (
+            r#" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100""#,
+            "canvas",
+        ),
+    ] {
+        let svg = format!(
+            r##"<svg {SVG} viewBox="0 0 100 100"><filter id="f"{region}><feGaussianBlur stdDeviation="0.5"/></filter>
+            <rect x="25" y="25" width="50" height="50" fill="red" filter="url(#f)"/></svg>"##
+        );
+        let pm = render(&svg, 4200, 4200);
+        // Inside, 1.2 σ from the edge and deep inside: red.
+        assert_eq!(px(&pm, 2100, 2100), [255, 0, 0, 255], "{label}");
+        assert!(px(&pm, 1100, 2100)[3] > 200, "{label}");
+        // Outside, ~2.4 σ from the edge: (almost) nothing.
+        assert!(px(&pm, 1000, 2100)[3] < 16, "{label}");
+        assert_eq!(px(&pm, 400, 400)[3], 0, "{label}");
+    }
+}

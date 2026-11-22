@@ -40,6 +40,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   million full-canvas draws took an estimated 43 minutes at 1024²; it now
   stops after about 11 s.
 
+### Fixed (phase 18)
+- Filtered elements whose filter region exceeds `MAX_FILTER_PIXELS`
+  (4096², reached by full-canvas filters at 4096 px outputs and above)
+  or the filter memory budget are filtered at reduced resolution (the
+  layer averaged down by an integer factor, upsampled afterwards) instead
+  of disappearing.
+
 ## [0.1.0] - unreleased
 
 The first release. It has not been tagged or published yet; see

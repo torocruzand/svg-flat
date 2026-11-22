@@ -803,6 +803,60 @@ fn crop_layer(layer: &mut Layer, to: IRect) -> bool {
     true
 }
 
+/// Premultiplied `f32` pixels of a 16-bit layer over `r`, averaged over
+/// `k × k` blocks (`k = 1` converts only).
+fn downsample(data: &[u16], r: IRect, k: usize) -> Vec<[f32; 4]> {
+    let px = data.as_chunks::<4>().0;
+    if k <= 1 {
+        return px.iter().map(|p| p.map(|c| c as f32 / U16_SCALE)).collect();
+    }
+    let (w, h) = (r.w(), r.h());
+    let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut out = vec![[0f32; 4]; sw * sh];
+    for (y, row) in px.chunks(w.max(1)).enumerate().take(h) {
+        let line = &mut out[(y / k) * sw..(y / k + 1) * sw];
+        for (x, p) in row.iter().enumerate() {
+            let o = &mut line[x / k];
+            for c in 0..4 {
+                o[c] += p[c] as f32;
+            }
+        }
+    }
+    // Each block averages the pixels it holds (edge blocks are partial).
+    for (i, o) in out.iter_mut().enumerate() {
+        let (bx, by) = (i % sw, i / sw);
+        let n = ((w - bx * k).min(k) * (h - by * k).min(k)) as f32 * U16_SCALE;
+        *o = o.map(|v| v / n);
+    }
+    out
+}
+
+/// Writes `src` (the layer at `1/k` resolution) back over the layer,
+/// bilinearly interpolated.
+fn upsample(src: &crate::filter::Buf, data: &mut [u16], r: IRect, k: usize) {
+    let (sw, sh) = (src.w, src.h);
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let kf = k as f32;
+    let at = |x: usize, y: usize| src.px[y.min(sh - 1) * sw + x.min(sw - 1)];
+    let w = r.w();
+    for (y, row) in data.as_chunks_mut::<4>().0.chunks_mut(w.max(1)).enumerate() {
+        let v = ((y as f32 + 0.5) / kf - 0.5).max(0.0);
+        let (y0, fy) = (v as usize, v.fract());
+        for (x, d) in row.iter_mut().enumerate() {
+            let u = ((x as f32 + 0.5) / kf - 0.5).max(0.0);
+            let (x0, fx) = (u as usize, u.fract());
+            let (a, b, c, e) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            *d = [0, 1, 2, 3].map(|i| {
+                let top = a[i] + (b[i] - a[i]) * fx;
+                let bot = c[i] + (e[i] - c[i]) * fx;
+                to_u16(top + (bot - top) * fy)
+            });
+        }
+    }
+}
+
 /// A layer being measured by [`layer_bounds`].
 struct OpenLayer {
     /// Index in the output.
@@ -1742,6 +1796,12 @@ impl Renderer<'_> {
     }
 
     /// Runs a filter over a layer's pixels in place (transparent on failure).
+    ///
+    /// Order of attempts: full resolution; the clipped rectangle when edge
+    /// bleed made the layer too large; then reduced resolution (the layer
+    /// averaged down by an integer factor, filtered with a scaled
+    /// transform and upsampled), so a filtered element at a large output
+    /// size is drawn softer instead of disappearing.
     fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
         let r = layer.rect;
         if !self.charge_work(r.area().saturating_mul(crate::filter::work_per_pixel(filter))) {
@@ -1749,39 +1809,60 @@ impl Renderer<'_> {
             layer.data.fill(0);
             return;
         }
-        let px = layer
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| p.map(|c| c as f32 / U16_SCALE))
-            .collect();
-        let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
+        let stop = crate::filter::Stop(self.cancel);
+        if self.try_filter(layer, filter, 1) {
+            return;
+        }
+        if let Some(clipped) = layer.fallback.take()
+            && !stop.hit()
+            && crop_layer(layer, clipped)
+            && self.try_filter(layer, filter, 1)
+        {
+            return;
+        }
+        let area = layer.rect.area() as f64;
+        let mut k = ((area / crate::filter::MAX_FILTER_PIXELS as f64).sqrt().ceil() as usize).max(2);
+        for _ in 0..3 {
+            if stop.hit() {
+                break;
+            }
+            if self.try_filter(layer, filter, k) {
+                return;
+            }
+            k *= 2;
+        }
+        layer.data.fill(0);
+    }
+
+    /// One filter attempt at `1/k` resolution; `false` if it could not run
+    /// within limits (or was cancelled), leaving the layer unchanged.
+    fn try_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter, k: usize) -> bool {
+        use crate::filter::{Buf, Filter, FilterKind, MAX_FE_IMAGES, MAX_FILTER_PIXELS};
+        let r = layer.rect;
+        let (sw, sh) = (r.w().div_ceil(k), r.h().div_ceil(k));
+        if sw.saturating_mul(sh) > MAX_FILTER_PIXELS {
+            return false;
+        }
+        let src = Buf::from_pixels(sw, sh, downsample(&layer.data, r, k));
         // feImage content is rendered up front, within the memory budget
         // (one f32 buffer each); content that does not fit is transparent.
-        let image_bytes = r.area().saturating_mul(16);
+        let image_bytes = (sw * sh).saturating_mul(16);
         let mut images = Vec::new();
         let mut used = 0usize;
         for p in &filter.primitives {
             let mut img = None;
-            if let crate::filter::FilterKind::Image { commands } = &p.kind
-                && used < crate::filter::MAX_FE_IMAGES
+            if let FilterKind::Image { commands } = &p.kind
+                && used < MAX_FE_IMAGES
                 && self
                     .live_bytes
                     .saturating_add(image_bytes.saturating_mul(used + 1))
-                    .saturating_add(image_bytes)
+                    .saturating_add(r.area().saturating_mul(LAYER_BYTES_PER_PIXEL))
                     <= self.limits.max_layer_bytes
             {
                 used += 1;
-                if let Ok(Some(layer)) = self.render_isolated(commands, r, r) {
-                    let px = layer
-                        .data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|p| p.map(|c| c as f32 / U16_SCALE))
-                        .collect();
-                    img = Some(crate::filter::Buf::from_pixels(r.w(), r.h(), px));
+                if let Ok(Some(content)) = self.render_isolated(commands, r, r) {
+                    img = Some(Buf::from_pixels(sw, sh, downsample(&content.data, r, k)));
+                    self.recycle(content.data);
                 }
             }
             images.push(img);
@@ -1792,21 +1873,29 @@ impl Renderer<'_> {
             .saturating_sub(self.live_bytes)
             .saturating_sub(image_bytes.saturating_mul(used));
         let stop = crate::filter::Stop(self.cancel);
-        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget, stop) {
-            Some(out) => {
-                for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
-                    *d = s.map(to_u16);
-                }
+        let kf = k as f32;
+        let scaled;
+        let f = if k == 1 {
+            filter
+        } else {
+            scaled = Filter {
+                transform: Transform::scale(1.0 / k as f64, 1.0 / k as f64) * filter.transform,
+                ..filter.clone()
+            };
+            &scaled
+        };
+        let origin = (r.x0 as f32 / kf, r.y0 as f32 / kf);
+        let Some(out) = crate::filter::apply(f, &src, &images, origin, budget, stop) else {
+            return false;
+        };
+        if k == 1 {
+            for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
+                *d = s.map(to_u16);
             }
-            None => match layer.fallback.take() {
-                // Cancelled: the caller reports it at the next check.
-                _ if stop.hit() => layer.data.fill(0),
-                // Edge bleed made the layer too large for the filter's
-                // buffers: retry on the clipped part (as without bleed).
-                Some(clipped) if crop_layer(layer, clipped) => self.apply_filter(layer, filter),
-                _ => layer.data.fill(0),
-            },
+        } else {
+            upsample(&out, &mut layer.data, r, k);
         }
+        true
     }
 
     /// Combined clip × mask coverage of a layer over `rect`.
