@@ -3744,7 +3744,25 @@ impl<'d> Builder<'d, '_> {
             * Transform::rotate(angle)
             * Transform::scale(scale, scale)
             * Transform::translate(-r.x, -r.y);
-        let clip = !matches!(doc.attr(marker, "overflow").map(str::trim), Some("visible" | "auto"));
+        // Markers clip by default (UA style sheet); `inherit` takes the
+        // parent's computed value, which is `visible` unless given.
+        let overflow = |id: NodeId| {
+            doc.prop(id, "overflow")
+                .or_else(|| doc.attr(id, "overflow"))
+                .map(str::trim)
+        };
+        let clip = match overflow(marker) {
+            Some("inherit") => doc
+                .parent(marker)
+                .and_then(|p| {
+                    self.ancestors(p)
+                        .map(overflow)
+                        .find(|v| *v != Some("inherit"))
+                        .flatten()
+                })
+                .is_some_and(|v| !matches!(v, "visible" | "auto")),
+            v => !matches!(v, Some("visible" | "auto")),
+        };
         if clip {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,

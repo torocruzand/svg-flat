@@ -2379,3 +2379,28 @@ fn clip_rule_is_inherited_from_the_clip_path_ancestors() {
     assert_eq!(px(&pm, 1, 1), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 5, 5)[3], 0);
 }
+
+#[test]
+fn marker_overflow_inherit_takes_the_parent_value() {
+    // The 2x2 marker draws a 6x6 square around the vertex: clipped by
+    // default, not with inherit (the root's overflow is visible), clipped
+    // again when the parent says hidden.
+    let marker = |id: &str| {
+        format!(
+            r##"<marker id="{id}" markerWidth="2" markerHeight="2" refX="1" refY="1" markerUnits="userSpaceOnUse" overflow="inherit">
+            <rect x="-2" y="-2" width="6" height="6" fill="lime"/></marker>"##
+        )
+    };
+    let (a, b) = (marker("a"), marker("b"));
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">{a}<g overflow="hidden">{b}</g>
+            <path d="M 5 5 h 0.001" marker-start="url(#a)"/><path d="M 15 5 h 0.001" marker-start="url(#b)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 3, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 13, 5)[3], 0);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+}
