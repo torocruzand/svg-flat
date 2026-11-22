@@ -3182,6 +3182,16 @@ impl<'d> Builder<'d, '_> {
             .find_map(|a| doc.prop(a, name).map(str::trim).filter(|v| *v != "inherit"))
     }
 
+    /// A non-inherited property of `id`, with `inherit` taken from the
+    /// parent (repeatedly).
+    fn specified_prop(&self, id: NodeId, name: &str) -> Option<&'d str> {
+        let doc = self.doc;
+        self.ancestors(id)
+            .map(|a| doc.prop(a, name).map(str::trim))
+            .find(|v| *v != Some("inherit"))
+            .flatten()
+    }
+
     /// `id` and its ancestors, nearest first (at most `max_depth + 1`).
     fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         core::iter::successors(Some(id), |&n| self.doc.parent(n)).take(self.max_depth.saturating_add(1))
@@ -3907,12 +3917,17 @@ impl<'d> Builder<'d, '_> {
                 .unwrap_or(self.current_color);
             let flood = |chain: &FilterChain| -> Color {
                 let _ = chain;
-                let c = match doc.prop(fe, "flood-color").map(str::trim) {
+                // Not inherited: `inherit` takes the <filter>'s value.
+                let c = match self.specified_prop(fe, "flood-color") {
                     Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
                     Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                     None => Color::BLACK,
                 };
-                c.with_opacity(doc.prop(fe, "flood-opacity").and_then(parse_opacity).unwrap_or(1.0))
+                c.with_opacity(
+                    self.specified_prop(fe, "flood-opacity")
+                        .and_then(parse_opacity)
+                        .unwrap_or(1.0),
+                )
             };
             let kind = match doc.name(fe) {
                 "feGaussianBlur" => {

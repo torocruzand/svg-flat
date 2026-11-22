@@ -2348,3 +2348,17 @@ fn gradient_inherits_color_interpolation_from_ancestors() {
     let [r, g, _, _] = px(&pm, 5, 0);
     assert!(r > 170 && g > 170, "r={r} g={g}");
 }
+
+#[test]
+fn flood_color_inherit_takes_the_filter_value() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="1" height="1">
+            <filter id="f" flood-color="lime" flood-opacity="0.5"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>
+            <rect width="1" height="1" fill="red" filter="url(#f)"/></svg>"##
+        ),
+        1,
+        1,
+    );
+    assert!(near(px(&pm, 0, 0), [0, 255, 0, 128], 2), "{:?}", px(&pm, 0, 0));
+}
