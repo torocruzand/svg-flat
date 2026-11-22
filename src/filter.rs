@@ -366,7 +366,7 @@ pub enum LightSource {
 }
 
 impl FilterKind {
-    fn inputs(&self) -> Vec<FilterInput> {
+    pub(crate) fn inputs(&self) -> Vec<FilterInput> {
         match self {
             FilterKind::GaussianBlur { input, .. }
             | FilterKind::Offset { input, .. }
@@ -1429,8 +1429,9 @@ impl Noise {
         reason = "mirrors the reference code in the SVG specification"
     )]
     fn new(seed: f32) -> Noise {
-        // Park–Miller "minimal standard" generator, as in the spec.
-        let mut s = seed.round() as i64;
+        // Park–Miller "minimal standard" generator, as in the spec. The
+        // seed is truncated toward zero first (Filter Effects 1).
+        let mut s = seed.trunc() as i64;
         if s <= 0 {
             s = -(s % 2_147_483_646) + 1;
         }
@@ -1603,6 +1604,18 @@ mod tests {
         let mut b = Buf::new(w, h, false);
         b.px.iter_mut().for_each(|p| *p = c);
         b
+    }
+
+    #[test]
+    fn turbulence_seed_is_truncated() {
+        let lattice = |seed: f32| Noise::new(seed).lattice;
+        assert_eq!(lattice(1.5), lattice(1.0));
+        assert_eq!(lattice(-1.9), lattice(-1.0));
+        assert_ne!(lattice(2.0), lattice(1.0));
+        // NaN and huge seeds stay in the generator's range.
+        let _ = lattice(f32::NAN);
+        let _ = lattice(f32::MAX);
+        let _ = lattice(f32::MIN);
     }
 
     #[test]

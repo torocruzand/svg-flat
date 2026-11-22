@@ -153,6 +153,19 @@ pub(crate) fn parse_number_list(s: &str) -> Vec<f32> {
     out
 }
 
+/// Parses a whitespace/comma separated list that must consist of numbers
+/// only (an empty string is an empty list). `None` on any other token.
+pub(crate) fn parse_number_list_strict(s: &str) -> Option<Vec<f32>> {
+    let mut lex = Lexer::new(s);
+    let mut out = Vec::new();
+    lex.skip_ws();
+    while let Some(n) = lex.number() {
+        out.push(n);
+        lex.skip_ws_comma();
+    }
+    lex.at_end().then_some(out)
+}
+
 /// Parses a string that must consist of exactly one number (with optional
 /// surrounding whitespace).
 pub(crate) fn parse_single_number(s: &str) -> Option<f32> {
@@ -178,5 +191,13 @@ mod tests {
         assert_eq!(parse_single_number("3px"), None);
         assert_eq!(parse_single_number("1e999"), None);
         assert_eq!(parse_number_list("-"), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn strict_number_list() {
+        assert_eq!(parse_number_list_strict("1, 2 3"), Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(parse_number_list_strict("  "), Some(vec![]));
+        assert_eq!(parse_number_list_strict("1px"), None);
+        assert_eq!(parse_number_list_strict("1 x 2"), None);
     }
 }

@@ -2039,3 +2039,447 @@ fn single_child_group_opacity_folds_into_the_child() {
     assert_eq!(layers(&scene), 1);
     assert_eq!(scene.render().pixel(1, 1).map(|c| c.a), Some(128));
 }
+
+#[test]
+fn context_fill_and_stroke() {
+    // `<use>` is the context element: its fill and stroke (even through a
+    // nested `<use>` that forwards them) reach the referenced shape.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="10">
+            <defs><rect id="r" width="10" height="10" fill="context-stroke" stroke="context-fill"/>
+            <use id="u" href="#r" fill="context-fill" stroke="context-stroke"/></defs>
+            <use href="#u" fill="blue" stroke="lime" stroke-width="0"/>
+            <rect x="10" width="10" height="10" fill="context-fill"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    // Without a context element the paint is `none`.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn context_gradient_uses_context_element_space() {
+    // The gradient is resolved against the `<use>` bounding box (0..20), not
+    // the 10-unit rect it is drawn on: the left half is red to purple only.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <defs><g id="p"><rect width="10" height="10" fill="context-fill"/>
+            <rect x="10" width="10" height="10" fill="none"/></g></defs>
+            <use href="#p" fill="url(#g)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    let [r, _, b, a] = px(&pm, 9, 5);
+    assert_eq!(a, 255);
+    assert!(r > b, "left half stays red-ish, got r={r} b={b}");
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn context_fill_on_marker() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="context-stroke"/></marker>
+            <path d="M 5 5 h 0.001" stroke="lime" stroke-width="0.001" marker-start="url(#m)"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
+}
+
+#[test]
+fn stop_color_inherit_and_current_color_follow_the_gradient_tree() {
+    // `currentColor` takes the color of the gradient's ancestors, not the
+    // referencing element's; `inherit` takes the parent's (non-inherited)
+    // stop-color only.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+            <g color="lime"><linearGradient id="a"><stop stop-color="currentColor"/></linearGradient></g>
+            <linearGradient id="b" stop-color="blue"><stop stop-color="inherit"/></linearGradient>
+            <g stop-color="blue"><linearGradient id="c"><stop stop-color="inherit"/></linearGradient></g>
+            <rect width="10" height="10" fill="url(#a)" color="red"/>
+            <rect x="10" width="10" height="10" fill="url(#b)"/>
+            <rect x="20" width="10" height="10" fill="url(#c)"/></svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 25, 5), [0, 0, 0, 255]);
+}
+
+#[test]
+fn gradient_href_skips_invalid_and_foreign_attributes() {
+    // Invalid values and `none` fall back to the referenced gradient; a
+    // radial gradient's `y2`-like attributes never reach a linear one.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="base" x2="0" y2="1" gradientTransform="translate(0 0)">
+            <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <linearGradient id="a" href="#base" x2="invalid" y2="nope" gradientTransform="none"/>
+            <radialGradient id="r" x2="0" y2="1"/>
+            <linearGradient id="b" href="#r"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <rect width="10" height="10" fill="url(#a)"/>
+            <rect x="10" width="10" height="10" fill="url(#b)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    // Vertical: the top row is red, the bottom row blue, at any x.
+    let (top, bottom) = (px(&pm, 5, 0), px(&pm, 5, 9));
+    assert!(top[0] > 200 && bottom[2] > 200, "{top:?} {bottom:?}");
+    // Horizontal (default x2 = 100%): the left column is red.
+    let (left, right) = (px(&pm, 10, 5), px(&pm, 19, 5));
+    assert!(left[0] > 200 && right[2] > 200, "{left:?} {right:?}");
+}
+
+#[test]
+fn radial_gradient_svg2_focal_radius_and_cone() {
+    let stops = r##"<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>"##;
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+            <radialGradient id="eq" fr="0.5">{stops}</radialGradient>
+            <radialGradient id="neg" r="-1">{stops}</radialGradient>
+            <radialGradient id="cone" gradientUnits="userSpaceOnUse" cx="25" cy="5" r="2" fx="35" fy="5">{stops}</radialGradient>
+            <rect width="10" height="10" fill="url(#eq)"/>
+            <rect x="10" width="10" height="10" fill="url(#neg)"/>
+            <rect x="20" width="20" height="10" fill="url(#cone)"/></svg>"##
+        ),
+        40,
+        10,
+    );
+    // fr = r: inside the circle is before the start, the corners past the end.
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255]);
+    // A negative r draws as r = 0: the last stop.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+    // A focal point outside the end circle makes a cone: off it, nothing.
+    assert_eq!(px(&pm, 30, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 21, 5)[3], 255);
+}
+
+#[test]
+fn invalid_filter_url_is_skipped_inside_a_list() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <rect width="10" height="10" fill="red" filter="url(#missing) opacity(0.5)"/>
+            <rect x="10" width="10" height="10" fill="red" filter="url(#missing)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert!(near(px(&pm, 5, 5), [255, 0, 0, 128], 2), "{:?}", px(&pm, 5, 5));
+    // A lone invalid reference still disables rendering.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn unusable_paint_server_falls_back() {
+    // No stops, or objectBoundingBox units on a zero-height line: the
+    // fallback color is used.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="empty"/>
+            <linearGradient id="g"><stop stop-color="red"/></linearGradient>
+            <rect width="10" height="10" fill="url(#empty) lime"/>
+            <path d="M 10 5 H 20" stroke="url(#g) blue" stroke-width="4"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+}
+
+#[test]
+fn number_pair_with_too_many_values_is_invalid() {
+    // stdDeviation="2 2 2" is invalid: the default (0) disables the blur
+    // and the input passes through with crisp edges.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <filter id="f"><feGaussianBlur stdDeviation="2 2 2"/></filter>
+            <rect x="5" y="5" width="10" height="10" fill="red" filter="url(#f)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 5, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 4, 10), [0, 0, 0, 0]);
+}
+
+#[test]
+fn primitive_subregion_defaults_to_its_inputs() {
+    // The offset result keeps the flood's 4x4 subregion: shifted by 4 it
+    // leaves that subregion entirely, so nothing is drawn.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="red" x="2" y="2" width="4" height="4"/><feOffset dx="4"/></filter>
+            <filter id="g" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="red" x="2" y="12" width="4" height="4" result="a"/><feOffset in="SourceGraphic" dx="4"/></filter>
+            <rect width="20" height="10" filter="url(#f)"/>
+            <rect y="10" width="2" height="10" fill="lime" filter="url(#g)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(pm.data().chunks(4).take(200).filter(|p| p[3] != 0).count(), 0);
+    // A standard input keeps the filter region as the default.
+    assert_eq!(px(&pm, 5, 15), [0, 255, 0, 255]);
+}
+
+#[test]
+fn style_type_is_case_insensitive() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="2" height="1"><style type="TEXT/CSS">.a {{ fill: lime }}</style>
+            <style type="text/x-other">.b {{ fill: lime }}</style>
+            <rect class="a" width="1" height="1" fill="red"/><rect class="b" x="1" width="1" height="1" fill="red"/></svg>"##
+        ),
+        2,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn switch_chooses_a_display_none_child() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="1" height="1"><switch>
+            <rect width="1" height="1" fill="red" display="none"/>
+            <rect width="1" height="1" fill="red"/></switch></svg>"##
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn conditional_attributes_on_the_root() {
+    let svg = |cond: &str| format!(r##"<svg {SVG} width="1" height="1" {cond}><rect width="1" height="1"/></svg>"##);
+    assert_eq!(px(&render(&svg(r#"requiredExtensions="x""#), 1, 1), 0, 0)[3], 0);
+    assert_eq!(px(&render(&svg(""), 1, 1), 0, 0)[3], 255);
+}
+
+#[test]
+fn symbol_x_and_y_position_its_viewport() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10"><symbol id="s" x="4" y="4" width="2" height="2" overflow="hidden">
+            <rect width="10" height="10" fill="lime"/></symbol><use href="#s" x="1"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 4), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 6, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 4, 4)[3], 0);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}
+
+#[test]
+fn image_bounding_box_is_its_viewport() {
+    // An objectBoundingBox clip keeps the left half of the image viewport.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+            <clipPath id="c" clipPathUnits="objectBoundingBox"><rect width="0.5" height="1"/></clipPath>
+            <image width="10" height="10" clip-path="url(#c)" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCI+PHJlY3Qgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiBmaWxsPSIjMGYwIi8+PC9zdmc+"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 2, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}
+
+#[test]
+fn pattern_href_skips_invalid_attributes() {
+    // The invalid patternTransform and width fall back to the referenced
+    // pattern's: the 2-unit tile is shifted by 1, so x = 0 is red.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="4" height="1">
+            <pattern id="base" patternUnits="userSpaceOnUse" width="2" height="1" patternTransform="translate(1 0)">
+            <rect width="1" height="1" fill="lime"/><rect x="1" width="1" height="1" fill="red"/></pattern>
+            <pattern id="p" href="#base" width="bogus" patternTransform="nonsense(1)"/>
+            <rect width="4" height="1" fill="url(#p)"/></svg>"##
+        ),
+        4,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 1, 0), [0, 255, 0, 255]);
+}
+
+#[test]
+fn gradient_inherits_color_interpolation_from_ancestors() {
+    // linearRGB on <defs>: the red-to-lime midpoint is lighter than the
+    // sRGB one (128).
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="11" height="1"><defs color-interpolation="linearRGB">
+            <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="lime"/></linearGradient></defs>
+            <rect width="11" height="1" fill="url(#g)"/></svg>"##
+        ),
+        11,
+        1,
+    );
+    let [r, g, _, _] = px(&pm, 5, 0);
+    assert!(r > 170 && g > 170, "r={r} g={g}");
+}
+
+#[test]
+fn flood_color_inherit_takes_the_filter_value() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="1" height="1">
+            <filter id="f" flood-color="lime" flood-opacity="0.5"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>
+            <rect width="1" height="1" fill="red" filter="url(#f)"/></svg>"##
+        ),
+        1,
+        1,
+    );
+    assert!(near(px(&pm, 0, 0), [0, 255, 0, 128], 2), "{:?}", px(&pm, 0, 0));
+}
+
+#[test]
+fn clip_rule_is_inherited_from_the_clip_path_ancestors() {
+    // Two nested squares with the same winding: evenodd (from the <g>
+    // around the clipPath) leaves a hole in the middle.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10"><g clip-rule="evenodd"><clipPath id="c">
+            <path d="M 0 0 H 10 V 10 H 0 Z M 3 3 H 7 V 7 H 3 Z"/></clipPath></g>
+            <rect width="10" height="10" fill="lime" clip-path="url(#c)" clip-rule="nonzero"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 1, 1), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+}
+
+#[test]
+fn marker_overflow_inherit_takes_the_parent_value() {
+    // The 2x2 marker draws a 6x6 square around the vertex: clipped by
+    // default, not with inherit (the root's overflow is visible), clipped
+    // again when the parent says hidden.
+    let marker = |id: &str| {
+        format!(
+            r##"<marker id="{id}" markerWidth="2" markerHeight="2" refX="1" refY="1" markerUnits="userSpaceOnUse" overflow="inherit">
+            <rect x="-2" y="-2" width="6" height="6" fill="lime"/></marker>"##
+        )
+    };
+    let (a, b) = (marker("a"), marker("b"));
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">{a}<g overflow="hidden">{b}</g>
+            <path d="M 5 5 h 0.001" marker-start="url(#a)"/><path d="M 15 5 h 0.001" marker-start="url(#b)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 3, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 13, 5)[3], 0);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+}
+
+#[test]
+fn drop_shadow_function_color_units_and_deviation() {
+    // currentColor (and the default color) is the element's color; em
+    // lengths use its font size.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10" font-size="8">
+            <rect width="4" height="4" fill="red" color="lime" filter="drop-shadow(currentColor 0.5em 0)"/>
+            <rect x="20" width="4" height="4" fill="red" color="blue" filter="drop-shadow(4 0)"/></svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 6, 2), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 26, 2), [0, 0, 255, 255]);
+    // The third length is the standard deviation: with 2, a point 6 units
+    // (3 deviations) past the shadow edge still has a trace of it.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="20">
+            <rect x="10" width="10" height="20" fill="red" filter="drop-shadow(blue 0 0 2)"/></svg>"##
+        ),
+        40,
+        20,
+    );
+    let a = px(&pm, 24, 10)[3];
+    assert!(a > 0 && a < 40, "alpha {a}");
+}
+
+#[test]
+fn markers_on_basic_shapes() {
+    // SVG 2: a rect's path starts at its top-left corner.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="lime"/></marker>
+            <rect x="5" y="5" width="10" height="10" fill="none" marker-start="url(#m)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 10, 10)[3], 0);
+}
+
+#[test]
+fn marker_shorthand_is_css_only() {
+    let doc = |how: &str| {
+        format!(
+            r##"<svg {SVG} width="10" height="10"><style>.m {{ marker: url(#m) }}</style>
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="lime"/></marker>
+            <path d="M 5 5 h 0.001" {how}/></svg>"##
+        )
+    };
+    assert_eq!(px(&render(&doc(r#"marker="url(#m)""#), 10, 10), 4, 4)[3], 0);
+    assert_eq!(px(&render(&doc(r#"class="m""#), 10, 10), 4, 4), [0, 255, 0, 255]);
+}
+
+#[test]
+fn marker_percentages_refer_to_the_viewport() {
+    // 20% of the 20-unit viewport: a 4x4 marker centred on the vertex.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <marker id="m" markerWidth="20%" markerHeight="20%" refX="10%" refY="10%" markerUnits="userSpaceOnUse">
+            <rect width="100" height="100" fill="lime"/></marker>
+            <path d="M 10 10 h 0.001" marker-start="url(#m)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 11, 11), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 12, 12)[3], 0);
+    assert_eq!(px(&pm, 7, 7)[3], 0);
+}

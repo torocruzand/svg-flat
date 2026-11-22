@@ -7,7 +7,7 @@
 
 use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};
-use crate::lexer::{parse_number_list, parse_single_number};
+use crate::lexer::{parse_number_list, parse_number_list_strict, parse_single_number};
 use crate::path::Path;
 use crate::raster::{Pixmap, RenderLimits, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
@@ -977,7 +977,8 @@ fn css_filter_syntax_ok(name: &str, args: &str) -> bool {
             for tok in split_css_tokens(a) {
                 if Length::parse(tok).is_some() {
                     lengths += 1;
-                } else if !tok.contains(',') && parse_color(tok).is_some() {
+                } else if !tok.contains(',') && (tok.eq_ignore_ascii_case("currentcolor") || parse_color(tok).is_some())
+                {
                     colors += 1;
                 } else {
                     return false;
@@ -1601,9 +1602,70 @@ struct Style {
     word_spacing: f32,
     /// `image-rendering` allows smoothing.
     smooth_images: bool,
+    /// Fill and stroke of the context element (SVG 2 `context-fill` /
+    /// `context-stroke`): the nearest `<use>` ancestor or the shape a marker
+    /// is drawn on.
+    context: Option<Rc<[ContextPaint; 2]>>,
+}
+
+/// One paint of a context element. A paint server is resolved in the
+/// context element's user space and against its bounding box, so those are
+/// kept with it.
+#[derive(Clone, Debug)]
+struct ContextPaint {
+    /// Never a context paint itself.
+    spec: SpecPaint,
+    transform: Transform,
+    bbox: Option<Rect>,
+    vp: Viewport,
 }
 
 impl Style {
+    /// Replaces a context paint by the context element's color (`none`
+    /// without a context element, as in resvg and browsers). A context paint
+    /// server stays a context paint and is resolved when drawing.
+    fn resolve_context(&self, v: SpecPaint) -> SpecPaint {
+        let slot = match v {
+            SpecPaint::ContextFill => 0,
+            SpecPaint::ContextStroke => 1,
+            v => return v,
+        };
+        match self.context.as_deref().map(|c| &c[slot].spec) {
+            Some(SpecPaint::Url(..)) => v,
+            Some(spec) => spec.clone(),
+            None => SpecPaint::None,
+        }
+    }
+
+    /// Makes this element's (already cascaded) fill and stroke the context
+    /// for its descendants: `transform` is its user space and `bbox` (only
+    /// needed for paint servers) its bounding box there. `currentColor` is
+    /// frozen to this element's color.
+    fn set_context(&mut self, transform: Transform, vp: Viewport, bbox: impl Fn() -> Option<Rect>) {
+        let mut bbox_cache = None;
+        let mut entry = |p: &SpecPaint| match (p, self.context.as_deref()) {
+            // Inherited from an outer context element: keep its space.
+            (SpecPaint::ContextFill, Some(c)) => c[0].clone(),
+            (SpecPaint::ContextStroke, Some(c)) => c[1].clone(),
+            _ => ContextPaint {
+                spec: match p {
+                    SpecPaint::CurrentColor => SpecPaint::Color(self.color),
+                    SpecPaint::ContextFill | SpecPaint::ContextStroke => SpecPaint::None,
+                    p => p.clone(),
+                },
+                transform,
+                bbox: if matches!(p, SpecPaint::Url(..)) {
+                    *bbox_cache.get_or_insert_with(&bbox)
+                } else {
+                    None
+                },
+                vp,
+            },
+        };
+        let paints = [entry(&self.fill), entry(&self.stroke)];
+        self.context = Some(Rc::new(paints));
+    }
+
     fn initial(color: Color) -> Style {
         Style {
             fill: SpecPaint::Color(Color::BLACK),
@@ -1637,6 +1699,7 @@ impl Style {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             smooth_images: true,
+            context: None,
         }
     }
 }
@@ -1865,7 +1928,7 @@ fn build_commands(
     b.commands
 }
 
-impl Builder<'_, '_> {
+impl<'d> Builder<'d, '_> {
     fn render_root(&mut self, w: f32, h: f32, color: Color) {
         let doc = self.doc;
         let root = doc.root();
@@ -1880,7 +1943,8 @@ impl Builder<'_, '_> {
             w: vb.width,
             h: vb.height,
         };
-        if doc.prop(root, "display") == Some("none") {
+        // Conditional attributes apply to the root as to any element.
+        if doc.prop(root, "display") == Some("none") || !self.conditions_pass(root) {
             return;
         }
         let ar = doc.aspect_ratio();
@@ -2082,7 +2146,7 @@ impl Builder<'_, '_> {
             s.font_size = fs;
         }
         if let Some(v) = p("fill").and_then(SpecPaint::parse) {
-            s.fill = v;
+            s.fill = s.resolve_context(v);
         }
         if let Some(v) = p("fill-opacity").and_then(parse_opacity) {
             s.fill_opacity = v;
@@ -2091,7 +2155,7 @@ impl Builder<'_, '_> {
             s.fill_rule = v;
         }
         if let Some(v) = p("stroke").and_then(SpecPaint::parse) {
-            s.stroke = v;
+            s.stroke = s.resolve_context(v);
         }
         if let Some(v) = p("stroke-opacity").and_then(parse_opacity) {
             s.stroke_opacity = v;
@@ -2396,10 +2460,13 @@ impl Builder<'_, '_> {
                 depth: depth + 1,
             }),
             "switch" => {
-                // The first direct child whose conditions pass is rendered.
-                if let Some(child) = doc.element_children(id).find(|&c| {
-                    is_renderable(doc.name(c)) && doc.prop(c, "display") != Some("none") && self.conditions_pass(c)
-                }) {
+                // The first direct child whose conditions pass is rendered;
+                // `display: none` does not take part in the choice, so such
+                // a child is chosen and renders nothing.
+                if let Some(child) = doc
+                    .element_children(id)
+                    .find(|&c| is_renderable(doc.name(c)) && self.conditions_pass(c))
+                {
                     stack.push(Task::Node {
                         id: child,
                         parent: Rc::new(style),
@@ -2422,7 +2489,8 @@ impl Builder<'_, '_> {
             "image" => {}
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
-                    let markers = matches!(name, "path" | "line" | "polyline" | "polygon");
+                    // SVG 2 draws markers on every basic shape.
+                    let markers = is_shape;
                     let non_scaling = doc.prop(id, "vector-effect").map(str::trim) == Some("non-scaling-stroke");
                     for step in style.paint_order {
                         match step {
@@ -2516,6 +2584,8 @@ impl Builder<'_, '_> {
         let x = self.length_attr(id, "x", style.font_size, vp.w).unwrap_or(0.0);
         let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
         let t2 = t * Transform::translate(x, y);
+        let mut style = style;
+        style.set_context(t, vp, || self.node_bbox(id, vp, depth));
         self.use_stack.push(target);
         stack.push(Task::PopUse);
         match doc.name(target) {
@@ -2530,15 +2600,12 @@ impl Builder<'_, '_> {
                         .length_attr(id, "height", style.font_size, vp.h)
                         .or_else(|| self.length_attr(target, "height", style.font_size, vp.h))
                         .unwrap_or(vp.h);
-                    // A referenced `<svg>` keeps its own position.
-                    let (sx, sy) = if doc.name(target) == "svg" {
-                        (
-                            self.length_attr(target, "x", style.font_size, vp.w).unwrap_or(0.0),
-                            self.length_attr(target, "y", style.font_size, vp.h).unwrap_or(0.0),
-                        )
-                    } else {
-                        (0.0, 0.0)
-                    };
+                    // A referenced `<svg>` keeps its own position, and so does
+                    // a `<symbol>` (SVG 2 `x` / `y`).
+                    let (sx, sy) = (
+                        self.length_attr(target, "x", style.font_size, vp.w).unwrap_or(0.0),
+                        self.length_attr(target, "y", style.font_size, vp.h).unwrap_or(0.0),
+                    );
                     let tt = t2 * self.transform_attr(target);
                     // The instantiated symbol is a group: its own opacity,
                     // clip-path, mask and filter apply.
@@ -2670,7 +2737,7 @@ impl Builder<'_, '_> {
         }
         let bbox = path.bounds();
         if style.fill != SpecPaint::None
-            && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp)
+            && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp, t)
         {
             if self.draw_budget == 0 {
                 return;
@@ -2708,7 +2775,7 @@ impl Builder<'_, '_> {
         if style.stroke != SpecPaint::None
             && style.stroke_width > 0.0
             && let Some(paint) =
-                self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
+                self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp, t)
         {
             if self.draw_budget == 0 {
                 return;
@@ -2767,25 +2834,64 @@ impl Builder<'_, '_> {
         style: &Style,
         bbox: Option<Rect>,
         vp: Viewport,
+        t: Transform,
     ) -> Option<Paint> {
         match spec {
             SpecPaint::None => None,
+            // Only paint servers are left as context paints by the cascade.
+            SpecPaint::ContextFill | SpecPaint::ContextStroke => {
+                let slot = usize::from(*spec == SpecPaint::ContextStroke);
+                let entry = style.context.as_deref()?.get(slot)?.clone();
+                if !matches!(entry.spec, SpecPaint::Url(..)) {
+                    return None; // never context paints: no recursion
+                }
+                // Drawn in this element's space: map the context element's
+                // paint space into it.
+                let adjust = t.invert()? * entry.transform;
+                let paint = self.resolve_paint(&entry.spec, opacity, style, entry.bbox, entry.vp, entry.transform)?;
+                Some(match paint {
+                    Paint::LinearGradient(mut g) => {
+                        g.transform = adjust * g.transform;
+                        Paint::LinearGradient(g)
+                    }
+                    Paint::RadialGradient(mut g) => {
+                        g.transform = adjust * g.transform;
+                        Paint::RadialGradient(g)
+                    }
+                    Paint::Pattern(mut p) => {
+                        p.transform = adjust * p.transform;
+                        Paint::Pattern(p)
+                    }
+                    other => other,
+                })
+            }
             SpecPaint::Color(c) => Some(Paint::Solid(c.with_opacity(opacity))),
             SpecPaint::CurrentColor => Some(Paint::Solid(style.color.with_opacity(opacity))),
             SpecPaint::Url(target, fallback) => {
-                if let Some(id) = self.doc.resolve_fragment(target)
-                    && matches!(self.doc.name(id), "linearGradient" | "radialGradient")
-                {
-                    return self.gradient(id, opacity, style, bbox, vp);
+                // A gradient that cannot be used (no stops, objectBoundingBox
+                // units on a zero-size box) gives way to the fallback, as in
+                // resvg; so does a pattern on a zero-size box. A pattern
+                // with an empty tile disables painting (no fallback).
+                match self.doc.resolve_fragment(target) {
+                    Some(id) if matches!(self.doc.name(id), "linearGradient" | "radialGradient") => {
+                        if let Some(paint) = self.gradient(id, opacity, style, bbox, vp) {
+                            return Some(paint);
+                        }
+                    }
+                    Some(id) if self.doc.name(id) == "pattern" => {
+                        let paint = self.pattern(id, opacity, bbox, vp);
+                        if paint.is_some() || bbox.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0) {
+                            return paint;
+                        }
+                    }
+                    _ => {}
                 }
-                if let Some(id) = self.doc.resolve_fragment(target)
-                    && self.doc.name(id) == "pattern"
-                {
-                    return self.pattern(id, opacity, bbox, vp);
-                }
+                // A context paint as fallback is dropped: resolving it
+                // could come back here (`url(#missing) context-fill` as the
+                // context paint itself).
                 match fallback.as_deref() {
-                    Some(SpecPaint::Url(..)) | None => None,
-                    Some(f) => self.resolve_paint(f, opacity, style, bbox, vp),
+                    Some(SpecPaint::Url(..) | SpecPaint::ContextFill | SpecPaint::ContextStroke) | None => None,
+                    Some(f) => self.resolve_paint(f, opacity, style, bbox, vp, t),
                 }
             }
         }
@@ -2798,7 +2904,20 @@ impl Builder<'_, '_> {
         }
         let doc = self.doc;
         let chain = self.ref_chain(id, &["pattern"]);
-        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        // As for gradients, a missing or invalid attribute is inherited
+        // through `href`.
+        let attr = |name: &str| {
+            let ok = |v: &str| match name {
+                "patternUnits" | "patternContentUnits" => matches!(v, "userSpaceOnUse" | "objectBoundingBox"),
+                "patternTransform" => v != "none" && Transform::parse(v).is_some(),
+                "viewBox" => ViewBox::parse(v).is_some(),
+                "x" | "y" | "width" | "height" => Length::parse(v).is_some(),
+                _ => true,
+            };
+            chain
+                .iter()
+                .find_map(|&g| doc.attr(g, name).map(str::trim).filter(|v| ok(v)))
+        };
         let owner = chain
             .iter()
             .copied()
@@ -2932,18 +3051,33 @@ impl Builder<'_, '_> {
     fn gradient(&self, id: NodeId, opacity: f32, style: &Style, bbox: Option<Rect>, vp: Viewport) -> Option<Paint> {
         let doc = self.doc;
         let chain = self.gradient_chain(id);
-        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        // An attribute is inherited through `href` when it is missing or
+        // invalid; geometry only from gradients of the same kind.
+        let valid = |name: &str, kind: Option<&str>, ok: &dyn Fn(&str) -> bool| {
+            chain
+                .iter()
+                .filter(|&&g| kind.is_none_or(|k| doc.name(g) == k))
+                .find_map(|&g| doc.attr(g, name).map(str::trim).filter(|v| ok(v)))
+        };
+        let attr = |name: &str| match name {
+            "gradientUnits" => valid(name, None, &|v| matches!(v, "userSpaceOnUse" | "objectBoundingBox")),
+            "spreadMethod" => valid(name, None, &|v| matches!(v, "pad" | "reflect" | "repeat")),
+            "gradientTransform" => valid(name, None, &|v| v != "none" && Transform::parse(v).is_some()),
+            "x1" | "y1" | "x2" | "y2" => valid(name, Some("linearGradient"), &|v| Length::parse(v).is_some()),
+            _ => valid(name, Some("radialGradient"), &|v| Length::parse(v).is_some()),
+        };
 
         let stops_owner = chain
             .iter()
             .copied()
             .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
-        let key = (stops_owner, style.color);
+        // Stops depend on the document tree only.
+        let key = (stops_owner, self.current_color);
         let cached = self.doc.cache().stops(key);
         let stops = match cached {
             Some(hit) => hit,
             None => {
-                let built = self.build_stops(stops_owner, style);
+                let built = self.build_stops(stops_owner);
                 // Charge the work and bound the cache: varying `color` per
                 // element must not grow memory or time without limit.
                 for _ in 0..built.as_ref().map_or(0, |s| s.len() / 16) {
@@ -2971,7 +3105,7 @@ impl Builder<'_, '_> {
         // objectBoundingBox gradients, the viewport otherwise.
         let reference = if bbox_units { (1.0, 1.0) } else { (vp.w, vp.h) };
         let gt = with_origin(gt, doc.prop(id, "transform-origin"), reference, (0.0, 0.0));
-        let linear_rgb = doc.prop(id, "color-interpolation").map(str::trim) == Some("linearRGB");
+        let linear_rgb = self.inherited_prop(id, "color-interpolation") == Some("linearRGB");
         let spread = match attr("spreadMethod").map(str::trim) {
             Some("reflect") => SpreadMethod::Reflect,
             Some("repeat") => SpreadMethod::Repeat,
@@ -3022,10 +3156,10 @@ impl Builder<'_, '_> {
             } else {
                 cy
             };
-            let fr = coord("fr", pct(0.0), vp.diag());
-            if r < 0.0 || fr < 0.0 {
-                return None;
-            }
+            // Negative radii are errors: like resvg, `r` < 0 draws as
+            // `r` = 0 (the last stop) and `fr` < 0 as 0.
+            let r = r.max(0.0);
+            let fr = coord("fr", pct(0.0), vp.diag()).max(0.0);
             Some(Paint::from(RadialGradient {
                 cx,
                 cy,
@@ -3042,9 +3176,58 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Resolves up to [`MAX_GRADIENT_STOPS`] stops of a gradient element.
-    fn build_stops(&self, owner: NodeId, style: &Style) -> Option<Arc<[GradientStop]>> {
+    /// An inherited property of `id` as given on it or its nearest ancestor
+    /// (for elements outside the rendering tree, such as paint servers).
+    fn inherited_prop(&self, id: NodeId, name: &str) -> Option<&'d str> {
         let doc = self.doc;
+        self.ancestors(id)
+            .find_map(|a| doc.prop(a, name).map(str::trim).filter(|v| *v != "inherit"))
+    }
+
+    /// A non-inherited property of `id`, with `inherit` taken from the
+    /// parent (repeatedly).
+    fn specified_prop(&self, id: NodeId, name: &str) -> Option<&'d str> {
+        let doc = self.doc;
+        self.ancestors(id)
+            .map(|a| doc.prop(a, name).map(str::trim))
+            .find(|v| *v != Some("inherit"))
+            .flatten()
+    }
+
+    /// Computed `font-size` of `id` from the declarations on it and its
+    /// ancestors (for property values resolved outside the cascade).
+    fn font_size_of(&self, id: NodeId) -> f32 {
+        let doc = self.doc;
+        let specified: Vec<&str> = self
+            .ancestors(id)
+            .filter_map(|a| doc.prop(a, "font-size").map(str::trim))
+            .collect();
+        specified
+            .iter()
+            .rev()
+            .fold(16.0, |parent, v| parse_font_size(v, parent).unwrap_or(parent))
+    }
+
+    /// `id` and its ancestors, nearest first (at most `max_depth + 1`).
+    fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        core::iter::successors(Some(id), |&n| self.doc.parent(n)).take(self.max_depth.saturating_add(1))
+    }
+
+    /// Resolves up to [`MAX_GRADIENT_STOPS`] stops of a gradient element.
+    ///
+    /// `stop-color: inherit` and `currentColor` take values from the stop's
+    /// own ancestors (the gradient's place in the
+    /// tree, not the referencing element). Those walks run at most once per
+    /// call.
+    fn build_stops(&self, owner: NodeId) -> Option<Arc<[GradientStop]>> {
+        let doc = self.doc;
+        let is_inherit_color = |v: &str| v == "inherit" || v.eq_ignore_ascii_case("currentcolor");
+        let inherited_color = |from: NodeId| {
+            self.ancestors(from)
+                .find_map(|a| doc.prop(a, "color").map(str::trim).filter(|v| !is_inherit_color(v)))
+        };
+        let mut owner_color: Option<Option<Color>> = None;
+        let mut owner_stop_color: Option<Option<&str>> = None;
         let mut stops = Vec::new();
         let mut prev = 0.0f32;
         for s in doc
@@ -3054,9 +3237,24 @@ impl Builder<'_, '_> {
         {
             let offset = doc.attr(s, "offset").and_then(parse_opacity).unwrap_or(0.0).max(prev);
             prev = offset;
-            let base = match doc.prop(s, "stop-color").map(str::trim) {
+            let spec = match doc.prop(s, "stop-color").map(str::trim) {
+                // Not inherited: `inherit` takes the parent's computed
+                // value, which is only explicit through more `inherit`s.
+                Some("inherit") => *owner_stop_color.get_or_insert_with(|| {
+                    self.ancestors(owner)
+                        .map(|a| doc.prop(a, "stop-color").map(str::trim))
+                        .find(|v| *v != Some("inherit"))
+                        .flatten()
+                }),
+                v => v,
+            };
+            let base = match spec {
                 Some(v) if v.eq_ignore_ascii_case("currentcolor") => {
-                    doc.prop(s, "color").and_then(parse_color).unwrap_or(style.color)
+                    match doc.prop(s, "color").map(str::trim).filter(|v| !is_inherit_color(v)) {
+                        Some(v) => parse_color(v),
+                        None => *owner_color.get_or_insert_with(|| inherited_color(owner).and_then(parse_color)),
+                    }
+                    .unwrap_or(self.current_color)
                 }
                 Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                 None => Color::BLACK,
@@ -3196,6 +3394,17 @@ impl Builder<'_, '_> {
                     },
                 })
             }
+            // An image's box is its viewport. Sizes that follow the
+            // intrinsic size would need a decode here, so those have none.
+            "image" => {
+                let len = |n: &str, r: f32| self.length_attr(id, n, 16.0, r);
+                Ok(match (len("width", vp.w), len("height", vp.h)) {
+                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() => Some(
+                        Rect::from_xywh(len("x", vp.w).unwrap_or(0.0), len("y", vp.h).unwrap_or(0.0), w, h),
+                    ),
+                    _ => None,
+                })
+            }
             "text" => {
                 let style = Style::initial(Color::BLACK);
                 let mut r: Option<Rect> = None;
@@ -3231,7 +3440,18 @@ impl Builder<'_, '_> {
         }
         let mut shapes = Vec::new();
         if valid {
-            let clip_style = self.cascade(&Style::initial(Color::BLACK), clip_id, vp);
+            // clip-rule is inherited: the clipPath's ancestors count, not
+            // the referencing element's.
+            let mut initial = Style::initial(Color::BLACK);
+            if let Some(rule) = self
+                .doc
+                .parent(clip_id)
+                .and_then(|p| self.inherited_prop(p, "clip-rule"))
+                .and_then(FillRule::parse)
+            {
+                initial.clip_rule = rule;
+            }
+            let clip_style = self.cascade(&initial, clip_id, vp);
             for child in doc.element_children(clip_id) {
                 if doc.prop(child, "display") == Some("none") {
                     continue;
@@ -3454,6 +3674,10 @@ impl Builder<'_, '_> {
         }
         let vertices = marker_vertices(path);
         let n = vertices.len();
+        // The shape is the context element of its markers.
+        let mut shape = style.clone();
+        shape.set_context(t, vp, || path.bounds());
+        let context = shape.context;
         for (i, v) in vertices.iter().enumerate() {
             let slot = if i == 0 {
                 0
@@ -3472,7 +3696,7 @@ impl Builder<'_, '_> {
             else {
                 continue;
             };
-            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, t, vp, depth) {
+            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, context.clone(), t, vp, depth) {
                 return; // budget exhausted or recursion
             }
         }
@@ -3486,6 +3710,7 @@ impl Builder<'_, '_> {
         v: &MarkerVertex,
         is_start: bool,
         stroke_width: f32,
+        context: Option<Rc<[ContextPaint; 2]>>,
         t: Transform,
         vp: Viewport,
         depth: usize,
@@ -3497,12 +3722,13 @@ impl Builder<'_, '_> {
         if doc.prop(marker, "display") == Some("none") {
             return true;
         }
-        let num = |name: &str, default: f32| {
+        // Percentages refer to the viewport of the referencing element.
+        let num = |name: &str, default: f32, reference: f32| {
             doc.attr(marker, name)
                 .and_then(Length::parse)
-                .map_or(default, |l| l.resolve(16.0, 1.0))
+                .map_or(default, |l| l.resolve(16.0, reference))
         };
-        let (mw, mh) = (num("markerWidth", 3.0), num("markerHeight", 3.0));
+        let (mw, mh) = (num("markerWidth", 3.0, vp.w), num("markerHeight", 3.0, vp.h));
         if !(mw > 0.0 && mh > 0.0) {
             return true;
         }
@@ -3529,13 +3755,31 @@ impl Builder<'_, '_> {
             }
             None => Transform::IDENTITY,
         };
-        let r = content.apply(Point::new(num("refX", 0.0), num("refY", 0.0)));
+        let r = content.apply(Point::new(num("refX", 0.0, vp.w), num("refY", 0.0, vp.h)));
         let viewport = t
             * Transform::translate(v.point.x, v.point.y)
             * Transform::rotate(angle)
             * Transform::scale(scale, scale)
             * Transform::translate(-r.x, -r.y);
-        let clip = !matches!(doc.attr(marker, "overflow").map(str::trim), Some("visible" | "auto"));
+        // Markers clip by default (UA style sheet); `inherit` takes the
+        // parent's computed value, which is `visible` unless given.
+        let overflow = |id: NodeId| {
+            doc.prop(id, "overflow")
+                .or_else(|| doc.attr(id, "overflow"))
+                .map(str::trim)
+        };
+        let clip = match overflow(marker) {
+            Some("inherit") => doc
+                .parent(marker)
+                .and_then(|p| {
+                    self.ancestors(p)
+                        .map(overflow)
+                        .find(|v| *v != Some("inherit"))
+                        .flatten()
+                })
+                .is_some_and(|v| !matches!(v, "visible" | "auto")),
+            v => !matches!(v, Some("visible" | "auto")),
+        };
         if clip {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,
@@ -3554,7 +3798,9 @@ impl Builder<'_, '_> {
             }));
         }
         self.marker_stack.push(marker);
-        let mstyle = self.cascade(&Style::initial(self.current_color), marker, vp);
+        let mut initial = Style::initial(self.current_color);
+        initial.context = context;
+        let mstyle = self.cascade(&initial, marker, vp);
         let inner = viewport * content;
         let mvp = vb.map_or(Viewport { w: mw, h: mh }, |vb| Viewport {
             w: vb.width,
@@ -3592,6 +3838,7 @@ impl Builder<'_, '_> {
         if !funcs.iter().all(|&(name, args)| css_filter_syntax_ok(name, args)) {
             return Some(None);
         }
+        let list = funcs.len() > 1;
         for (name, args) in funcs {
             if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
                 return None;
@@ -3601,10 +3848,18 @@ impl Builder<'_, '_> {
                 let fid = self
                     .doc
                     .resolve_fragment(target)
-                    .filter(|&f| self.doc.name(f) == "filter")?;
+                    .filter(|&f| self.doc.name(f) == "filter");
+                // A lone invalid reference disables rendering; inside a
+                // list it is skipped (as resvg and Chrome do).
+                let Some(fid) = fid else {
+                    if list {
+                        continue;
+                    }
+                    return None;
+                };
                 self.filter_element(fid, bbox, t, vp, &mut chain)?;
             } else {
-                self.css_filter_function(name, args, bbox, &mut chain)?;
+                self.css_filter_function(name, args, id, bbox, &mut chain)?;
             }
         }
         if chain.prims.is_empty() {
@@ -3674,9 +3929,10 @@ impl Builder<'_, '_> {
             let num = |n: &str, d: f32| fa(n).and_then(parse_single_number).unwrap_or(d);
             let pair = |n: &str, d: f32| -> (f32, f32) {
                 let v = fa(n).map(parse_number_list).unwrap_or_default();
+                // More than two numbers make the attribute invalid.
                 match v.as_slice() {
                     [a] => (*a, *a),
-                    [a, b, ..] => (*a, *b),
+                    [a, b] => (*a, *b),
                     _ => (d, d),
                 }
             };
@@ -3707,12 +3963,17 @@ impl Builder<'_, '_> {
                 .unwrap_or(self.current_color);
             let flood = |chain: &FilterChain| -> Color {
                 let _ = chain;
-                let c = match doc.prop(fe, "flood-color").map(str::trim) {
+                // Not inherited: `inherit` takes the <filter>'s value.
+                let c = match self.specified_prop(fe, "flood-color") {
                     Some(v) if v.eq_ignore_ascii_case("currentcolor") => primitive_color,
                     Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                     None => Color::BLACK,
                 };
-                c.with_opacity(doc.prop(fe, "flood-opacity").and_then(parse_opacity).unwrap_or(1.0))
+                c.with_opacity(
+                    self.specified_prop(fe, "flood-opacity")
+                        .and_then(parse_opacity)
+                        .unwrap_or(1.0),
+                )
             };
             let kind = match doc.name(fe) {
                 "feGaussianBlur" => {
@@ -3829,9 +4090,10 @@ impl Builder<'_, '_> {
                             _ => continue,
                         };
                         let g = |n: &str, d: f32| doc.attr(f, n).and_then(parse_single_number).unwrap_or(d);
+                        // An invalid list (e.g. "1px") is empty: identity.
                         let table = || {
                             doc.attr(f, "tableValues")
-                                .map(parse_number_list)
+                                .and_then(parse_number_list_strict)
                                 .unwrap_or_default()
                                 .into_iter()
                                 .take(1024)
@@ -4011,7 +4273,27 @@ impl Builder<'_, '_> {
                 n if n.starts_with("fe") => FilterKind::Unsupported,
                 _ => continue,
             };
-            // Primitive subregion (defaults to the filter region).
+            // Primitive subregion. Missing values default to the union of
+            // the subregions of the referenced results (SVG 1.1, as resvg
+            // and browsers do), or to the filter region when an input is a
+            // standard one or there is none. feTile always covers the
+            // filter region: it exists to repeat its input there.
+            let inputs = kind.inputs();
+            let region = if doc.name(fe) == "feTile" || inputs.is_empty() {
+                region
+            } else {
+                inputs
+                    .iter()
+                    .try_fold(None::<Rect>, |acc, inp| match inp {
+                        FilterInput::Result(i) => {
+                            let r = chain.prims.get(*i)?.subregion;
+                            Some(Some(acc.map_or(r, |a| a.union(&r))))
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .unwrap_or(region)
+            };
             let sub = |n: &str, d: f32, reference: f32, origin: f32, size: f32| -> f32 {
                 match fa(n).and_then(Length::parse) {
                     Some(l) if prim_bbox => origin + l.resolve(16.0, 1.0) * size,
@@ -4095,10 +4377,12 @@ impl Builder<'_, '_> {
         &mut self,
         name: &str,
         args: &str,
+        id: NodeId,
         bbox: Option<Rect>,
         chain: &mut FilterChain,
     ) -> Option<()> {
         let b = bbox?;
+        let font_size = self.font_size_of(id);
         let source = chain.last_output();
         let input = chain.source(source);
         let amount = |default: f32| -> f32 {
@@ -4117,7 +4401,7 @@ impl Builder<'_, '_> {
         let (kind, margin) = match name {
             "blur" => {
                 let s = Length::parse(args.trim())
-                    .map_or(0.0, |l| l.resolve(16.0, 1.0))
+                    .map_or(0.0, |l| l.resolve(font_size, 1.0))
                     .max(0.0);
                 (
                     FilterKind::GaussianBlur {
@@ -4208,17 +4492,26 @@ impl Builder<'_, '_> {
                 )
             }
             "drop-shadow" => {
-                // <offset-x> <offset-y> [<blur>] [<color>] in any order of color.
+                // <offset-x> <offset-y> [<std-deviation>] [<color>], the color
+                // first or last; it defaults to the element's `color`.
+                let current = self
+                    .inherited_prop(id, "color")
+                    .filter(|v| !v.eq_ignore_ascii_case("currentcolor"))
+                    .and_then(parse_color)
+                    .unwrap_or(self.current_color);
                 let mut lengths = Vec::new();
-                let mut color = self.current_color;
+                let mut color = current;
                 for tok in split_css_tokens(args) {
                     match Length::parse(tok) {
-                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(16.0, 1.0)),
+                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(font_size, 1.0)),
+                        _ if tok.eq_ignore_ascii_case("currentcolor") => color = current,
                         _ => color = parse_color(tok).unwrap_or(color),
                     }
                 }
                 let (dx, dy) = (lengths.first().copied()?, lengths.get(1).copied()?);
-                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0) / 2.0;
+                // The third length is the standard deviation itself (the
+                // SVG equivalent is feGaussianBlur stdDeviation="[radius]").
+                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0);
                 (
                     FilterKind::DropShadow {
                         input,

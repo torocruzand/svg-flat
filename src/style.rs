@@ -237,6 +237,11 @@ pub(crate) enum SpecPaint {
     CurrentColor,
     /// `url(#id)` with an optional fallback.
     Url(Arc<str>, Option<Box<SpecPaint>>),
+    /// SVG 2 `context-fill`: the fill of the context element (the `<use>`
+    /// or the shape a marker is drawn on). Substituted during the cascade.
+    ContextFill,
+    /// SVG 2 `context-stroke`.
+    ContextStroke,
 }
 
 /// Extracts the target of `url(...)`, stripping quotes. Returns the raw
@@ -257,6 +262,12 @@ impl SpecPaint {
         }
         if s.eq_ignore_ascii_case("currentcolor") {
             return Some(SpecPaint::CurrentColor);
+        }
+        if s == "context-fill" {
+            return Some(SpecPaint::ContextFill);
+        }
+        if s == "context-stroke" {
+            return Some(SpecPaint::ContextStroke);
         }
         if let Some((target, rest)) = parse_url(s) {
             let fallback = {
@@ -510,7 +521,7 @@ pub(crate) fn presentation_name(name: &str) -> Option<&'static str> {
 
 /// Properties that SVG 2 defines only as CSS properties: they apply from
 /// `style` attributes and stylesheets but are ignored as XML attributes.
-pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "mix-blend-mode", "text-orientation"];
+pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "marker", "mix-blend-mode", "text-orientation"];
 
 /// Names of the CSS properties SVG treats as presentation attributes.
 pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
@@ -767,6 +778,8 @@ mod tests {
     fn paints() {
         assert_eq!(SpecPaint::parse("none"), Some(SpecPaint::None));
         assert_eq!(SpecPaint::parse("currentColor"), Some(SpecPaint::CurrentColor));
+        assert_eq!(SpecPaint::parse("context-fill"), Some(SpecPaint::ContextFill));
+        assert_eq!(SpecPaint::parse(" context-stroke "), Some(SpecPaint::ContextStroke));
         assert_eq!(
             SpecPaint::parse("url(#g) red"),
             Some(SpecPaint::Url(

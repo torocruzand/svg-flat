@@ -336,6 +336,8 @@ pub struct SvgDocument {
     ids: HashMap<String, NodeId>,
     /// Cascaded presentation properties per node (attributes < CSS < `style`).
     props: Vec<Vec<style::Decl>>,
+    /// Parent element per node (`usize::MAX` for the root and text).
+    parents: Vec<NodeId>,
     options: ParseOptions,
     width: f32,
     height: f32,
@@ -390,6 +392,7 @@ impl SvgDocument {
             root: tree.root,
             ids: HashMap::new(),
             props: Vec::new(),
+            parents: Vec::new(),
             options: options.clone(),
             width: 100.0,
             height: 100.0,
@@ -597,6 +600,11 @@ impl SvgDocument {
         self.props.get(id)?.iter().find(|(n, _)| *n == name).map(|(_, v)| &**v)
     }
 
+    /// The parent element of `id`, if any.
+    pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.parents.get(id).copied().filter(|&p| p != usize::MAX)
+    }
+
     pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
         &self.nodes[id].children
     }
@@ -637,7 +645,8 @@ impl SvgDocument {
         for id in 0..self.nodes.len() {
             if self.name(id) == "style" {
                 let ty = self.attr(id, "type").unwrap_or("text/css").trim();
-                if ty.is_empty() || ty == "text/css" {
+                // MIME types are case-insensitive.
+                if ty.is_empty() || ty.eq_ignore_ascii_case("text/css") {
                     let css: String = self.children(id).iter().filter_map(|&c| self.text(c)).collect();
                     css::parse_stylesheet(&css, self.options.color_scheme, &mut rules);
                 }
@@ -819,6 +828,7 @@ impl SvgDocument {
             props.push(list);
         }
         self.props = props;
+        self.parents = parent;
         Ok(())
     }
 

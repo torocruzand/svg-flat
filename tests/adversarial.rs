@@ -334,7 +334,7 @@ fn cyclic_markers_are_rejected_and_marker_floods_bounded() {
     for i in 0..200 {
         let _ = write!(s, r#"<circle cx="{}" cy="{}" r="1"/>"#, i % 10, i / 20);
     }
-    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" style="marker: url(#m)" points=""##);
     for i in 0..50_000 {
         let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
     }
@@ -577,7 +577,7 @@ fn scene_building_is_cancellable() {
     for i in 0..20 {
         let _ = write!(s, r#"<circle cx="{}" cy="1" r="1"/>"#, i % 4);
     }
-    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" style="marker: url(#m)" points=""##);
     for i in 0..40_000 {
         let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
     }
@@ -1131,4 +1131,26 @@ fn non_finite_colors_transforms_and_opacities_are_harmless() {
     }
     let pm = timed(|| scene.render());
     assert_eq!(pm.width(), 16);
+}
+
+#[test]
+fn context_paint_fallback_does_not_recurse() {
+    // A context paint server whose fallback is itself a context paint would
+    // resolve back to itself; deep `<use>` chains forward contexts.
+    let mut svg = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+        <defs><rect id="u0" width="8" height="8" fill="context-fill" stroke="context-stroke"/>"##,
+    );
+    for i in 1..100 {
+        svg.push_str(&format!(
+            r##"<use id="u{i}" href="#u{}" fill="context-fill" stroke="context-fill"/>"##,
+            i - 1
+        ));
+    }
+    svg.push_str(
+        r##"</defs><use href="#u99" fill="url(#missing) context-fill" stroke="url(#nope) context-stroke"/></svg>"##,
+    );
+    let doc = SvgDocument::parse(&svg).unwrap();
+    let pm = timed(|| doc.render_rgba(8, 8, Color::BLACK));
+    assert_eq!(pm.pixel(4, 4).map(|c| c.a), Some(0));
 }

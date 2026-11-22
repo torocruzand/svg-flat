@@ -2832,14 +2832,14 @@ impl Shader {
                 }
                 let inv = (*object * g.transform).invert()?;
                 let c = Point::new(g.cx, g.cy);
-                let mut f = Point::new(g.fx, g.fy);
-                let fr = g.fr.clamp(0.0, g.r);
-                // Keep the focal point strictly inside the end circle.
-                let fd = f - c;
-                let max_d = (g.r - fr) * 0.999;
-                if fd.length() > max_d {
-                    f = c + fd.normalize().unwrap_or_default() * max_d;
+                let f = Point::new(g.fx, g.fy);
+                if !(f.is_finite() && c.is_finite() && g.r.is_finite()) {
+                    return None;
                 }
+                // SVG 2 two-point conical gradient: the focal circle may be
+                // larger than the end circle or lie outside it (a cone; the
+                // rest stays transparent). NaN and infinite radii become 0.
+                let fr = if g.fr > 0.0 && g.fr.is_finite() { g.fr } else { 0.0 };
                 Some(Shader::Radial {
                     inv,
                     c,
@@ -2918,9 +2918,16 @@ impl Shader {
                 let cc = pd.dot(pd) - fr * fr;
                 let t = if a.abs() < 1e-9 {
                     if b.abs() < 1e-12 {
-                        return [0.0; 4];
+                        // Concentric circles of equal radius: the inside
+                        // is before the start, the outside past the end.
+                        if dr.abs() < 1e-9 && cd.dot(cd) < 1e-12 {
+                            if pd.dot(pd) <= fr * fr { f32::MIN } else { f32::MAX }
+                        } else {
+                            return [0.0; 4];
+                        }
+                    } else {
+                        cc / (2.0 * b)
                     }
-                    cc / (2.0 * b)
                 } else {
                     let disc = b * b - a * cc;
                     if disc < 0.0 {
@@ -2929,9 +2936,13 @@ impl Shader {
                     let sq = disc.sqrt();
                     let t1 = (b + sq) / a;
                     let t2 = (b - sq) / a;
-                    let t = t1.max(t2);
-                    if fr + t * dr >= 0.0 { t } else { t1.min(t2) }
+                    let (hi, lo) = (t1.max(t2), t1.min(t2));
+                    if fr + hi * dr >= 0.0 { hi } else { lo }
                 };
+                // Only circles of non-negative radius are drawn.
+                if !(fr + t * dr >= 0.0 || t == f32::MIN) {
+                    return [0.0; 4];
+                }
                 lut_lookup(lut, apply_spread(t, *spread))
             }
         }

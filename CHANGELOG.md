@@ -11,6 +11,40 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Fixed (phase 14: reference-suite mismatches)
+The resvg reference suite (commit 433d021) now matches 1280 of 1754
+tests in strict mode (was 1216) and 1303 of 1798 with `--lenient-cycles`
+(was 1239); 91.0% of the non-text tests match (was 86.3%). No previously
+matching test regressed, nothing panics, the slowest test takes under
+10 ms and `--threads 4` output is identical to single-threaded output.
+- SVG 2 `context-fill` / `context-stroke` from `<use>` and markers; paint
+  servers resolve in the context element's space and bounding box.
+- `stop-color: inherit` and `currentColor` on stops resolve from the
+  gradient's own ancestors.
+- Gradient and pattern attributes are inherited through `href` only when
+  valid; gradient geometry only from gradients of the same kind.
+- Radial gradients follow SVG 2: `fr` may reach or exceed `r`, a focal
+  point outside the end circle makes a cone, negative `r` / `fr` clamp
+  to 0.
+- The fallback color of a `url()` paint is used when the paint server
+  cannot be drawn (no stops, objectBoundingBox units on a zero-size box).
+- An invalid `url()` inside a filter list is skipped.
+- Filter number pairs with more than two values are invalid.
+- Filter primitive subregions default to the union of their inputs'
+  subregions (except `feTile` and standard inputs).
+- `drop-shadow()`: the color defaults to the element's `color`, `em`
+  lengths use its font size, and the blur length is the standard deviation.
+- `feTurbulence` seeds are truncated toward zero; invalid `tableValues`
+  lists are empty.
+- `flood-color` / `flood-opacity` `inherit`, inherited `clip-rule` into
+  clip paths, inherited `color-interpolation` into gradients and
+  `overflow: inherit` on markers.
+- `<switch>` may choose a `display: none` child; conditional attributes
+  apply to the root element; `<symbol>` `x` / `y`; images have their
+  viewport as bounding box; `<style type>` is case-insensitive.
+- Markers on all basic shapes, marker percentages against the viewport,
+  and the `marker` shorthand is CSS-only (no presentation attribute).
+
 ### Added (phase 13: scene construction and frame reuse)
 - Per-document caches: geometry of `path` / `polyline` / `polygon` and
   resolved gradient stops are computed once per document (shared by
