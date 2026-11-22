@@ -80,6 +80,10 @@ jobs:
   libfuzzer-smoke:
     name: cargo-fuzz (smoke)
     runs-on: ubuntu-latest
+    env:
+      # The prebuilt cargo-fuzz is a musl binary and would default to the
+      # musl target, which AddressSanitizer does not support.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     defaults:
       run:
         working-directory: fuzz-libfuzzer
@@ -93,11 +97,11 @@ jobs:
       - name: Seed corpora (repository inputs only)
         run: SKIP_RESVG=1 ./seed-corpora.sh
       - name: Build targets
-        run: cargo fuzz build --fuzz-dir . -O
+        run: cargo fuzz build --fuzz-dir . -O --target "$FUZZ_TARGET"
       - name: Fuzz each target for 30 s
         run: |
           for t in $(cargo fuzz list --fuzz-dir .); do
-            cargo fuzz run --fuzz-dir . -O "$t" "corpus/$t" -- \
+            cargo fuzz run --fuzz-dir . -O --target "$FUZZ_TARGET" "$t" "corpus/$t" -- \
               -max_total_time=30 -timeout=10 -rss_limit_mb=2048 -max_len=65536
           done
       - if: failure()
