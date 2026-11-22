@@ -450,6 +450,9 @@ mod tests {
         assert!(matches!(parse(doc, 3, 1, 8), Err(SvgError::TooDeep { limit: 1 })));
         // Element count alone (no text): <svg/> + two <g/>.
         assert!(parse("<svg><g/><g/></svg>", 3, 1, 8).is_ok());
-        assert!(matches!(parse("<svg><g/><g/></svg>", 2, 1, 8), Err(SvgError::TooManyNodes { limit: 2 })));
+        assert!(matches!(
+            parse("<svg><g/><g/></svg>", 2, 1, 8),
+            Err(SvgError::TooManyNodes { limit: 2 })
+        ));
     }
 }

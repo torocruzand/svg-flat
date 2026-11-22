@@ -573,5 +573,4 @@ mod tests {
         assert!(unzlib(&zlib(0x77, 0x09), 100).is_err()); // CM 7 (0x7709 % 31 == 0)
         assert!(unzlib(&zlib(0x88, 0x1c), 100).is_err()); // CINFO 8 (0x881c % 31 == 0)
     }
-
 }

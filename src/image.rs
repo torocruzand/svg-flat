@@ -492,7 +492,6 @@ mod tests {
         assert!(decode_png(&png(4097, 4096, 1, 0, &raw(4097, 4096), &[])).is_none());
         assert!(decode_png(&png(100_000, 100_000, 1, 0, &raw(1, 1), &[])).is_none());
     }
-
 }
 
 /// Kani model-checking proofs (`cargo kani`). See `docs/verification.md`.
