@@ -169,9 +169,13 @@ jobs:
             files="--file src/inflate.rs --file src/xml.rs --file src/image.rs --file src/encoding.rs --file src/lexer.rs"
           fi
           # One job at a time and a short timeout so looping mutants die fast.
+          # The timeout is twice the measured baseline (at least 60 s), not a
+          # fixed value: a fixed 60 s also capped the unmutated baseline, which
+          # the full suite outgrew on the hosted runner.
           # Exit 2 = missed mutants, 3 = timeouts: both are results; anything
           # else (such as a failing baseline) fails the job.
-          cargo mutants --no-shuffle --shard "${{ matrix.shard }}/8" -j 1 --timeout 60 $files \
+          cargo mutants --no-shuffle --shard "${{ matrix.shard }}/8" -j 1 \
+            --timeout-multiplier 2 --minimum-test-timeout 60 $files \
             || { rc=$?; [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

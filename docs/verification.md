@@ -233,8 +233,11 @@ there is no safe local setting. The same rule applies to any other
 open-ended local run; cargo-fuzz keeps its default `-rss_limit_mb`. The
 weekly `mutants` job (8 shards) runs each test process under
 `prlimit --as=4294967296` (4 GiB, enforced by Linux, applied through the
-cargo runner so rustc is not limited), with `-j 1` and `--timeout 60`, so
-a runaway mutant dies quickly; an allocation failure counts as caught.
+cargo runner so rustc is not limited), with `-j 1` and a test timeout of
+twice the unmutated baseline (at least 60 s), so a runaway mutant dies
+quickly; an allocation failure counts as caught. A fixed timeout is not
+used because it also caps the baseline run, which fails the whole shard
+once the suite outgrows it on the hosted runner.
 The parse loops now also stop when their cursor stalls (see "Findings"),
 so these mutants fail tests instead of running away.
 
