@@ -77,6 +77,31 @@ jobs:
           name: fuzz-smoke-findings
           path: fuzz/findings
 
+  compare-resvg:
+    name: compare-resvg (tool)
+    runs-on: ubuntu-latest
+    # A standalone crate with its own lock file: resvg and its dependencies
+    # are built here only, never in the library jobs.
+    defaults:
+      run:
+        working-directory: tools/compare-resvg
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Smoke run on tests/data (fails if svg-flat panics, crashes or hangs)
+        run: |
+          cargo run --locked --release -- --out "$RUNNER_TEMP/compare" \
+            ../../tests/data/settings.svg ../../tests/data/settings.svgz ../../tests/data/regressions
+          test -s "$RUNNER_TEMP/compare/comparison-report.md"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-resvg-smoke
+          path: ${{ runner.temp }}/compare
+          if-no-files-found: ignore
+
   libfuzzer-smoke:
     name: cargo-fuzz (smoke)
     runs-on: ubuntu-latest
