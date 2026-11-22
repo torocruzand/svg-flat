@@ -521,7 +521,7 @@ pub(crate) fn presentation_name(name: &str) -> Option<&'static str> {
 
 /// Properties that SVG 2 defines only as CSS properties: they apply from
 /// `style` attributes and stylesheets but are ignored as XML attributes.
-pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "mix-blend-mode", "text-orientation"];
+pub(crate) const CSS_ONLY_PROPERTIES: &[&str] = &["isolation", "marker", "mix-blend-mode", "text-orientation"];
 
 /// Names of the CSS properties SVG treats as presentation attributes.
 pub(crate) const PRESENTATION_ATTRS: &[&str] = &[

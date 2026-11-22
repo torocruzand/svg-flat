@@ -334,7 +334,7 @@ fn cyclic_markers_are_rejected_and_marker_floods_bounded() {
     for i in 0..200 {
         let _ = write!(s, r#"<circle cx="{}" cy="{}" r="1"/>"#, i % 10, i / 20);
     }
-    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" style="marker: url(#m)" points=""##);
     for i in 0..50_000 {
         let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
     }
@@ -577,7 +577,7 @@ fn scene_building_is_cancellable() {
     for i in 0..20 {
         let _ = write!(s, r#"<circle cx="{}" cy="1" r="1"/>"#, i % 4);
     }
-    s.push_str(r##"</marker><polyline fill="none" stroke="black" marker="url(#m)" points=""##);
+    s.push_str(r##"</marker><polyline fill="none" stroke="black" style="marker: url(#m)" points=""##);
     for i in 0..40_000 {
         let _ = write!(s, "{} {} ", i % 100, (i * 7) % 100);
     }

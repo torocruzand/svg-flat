@@ -2450,3 +2450,17 @@ fn markers_on_basic_shapes() {
     assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 10, 10)[3], 0);
 }
+
+#[test]
+fn marker_shorthand_is_css_only() {
+    let doc = |how: &str| {
+        format!(
+            r##"<svg {SVG} width="10" height="10"><style>.m {{ marker: url(#m) }}</style>
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="lime"/></marker>
+            <path d="M 5 5 h 0.001" {how}/></svg>"##
+        )
+    };
+    assert_eq!(px(&render(&doc(r#"marker="url(#m)""#), 10, 10), 4, 4)[3], 0);
+    assert_eq!(px(&render(&doc(r#"class="m""#), 10, 10), 4, 4), [0, 255, 0, 255]);
+}
