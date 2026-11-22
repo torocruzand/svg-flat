@@ -272,6 +272,59 @@ fn unused_filter_primitives_are_skipped() {
     assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
 }
 
+/// `<use>` fan-out of an empty filtered group: 100k layers, no draws, so
+/// `max_scene_commands` never applied (phase 18, M1).
+fn empty_filtered_groups(levels: usize) -> SvgDocument {
+    let mut s = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse"><feFlood flood-color="red" flood-opacity="0.01"/></filter><g id="l0" filter="url(#f)"/>"#,
+    );
+    for i in 1..=levels {
+        let uses = format!(r##"<use href="#l{}"/>"##, i - 1).repeat(10);
+        let _ = write!(s, r#"<g id="l{i}">{uses}</g>"#);
+    }
+    let _ = write!(s, r##"</defs><use href="#l{levels}"/></svg>"##);
+    SvgDocument::parse(&s).unwrap()
+}
+
+#[test]
+fn layers_count_against_the_command_limit() {
+    let doc = empty_filtered_groups(3);
+    let layers = |limit: usize| {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_scene_commands(limit));
+        let scene = doc.flatten_with_options(100, 100, Color::BLACK, &opts);
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::PushLayer(_)))
+            .count()
+    };
+    assert_eq!(layers(1_000_000), 1000);
+    assert_eq!(layers(50), 50);
+}
+
+/// Overdraw is bounded without a cancel flag: 10k full-canvas
+/// translucent rects from 1 KB took 26 s at 1024² (phase 18, M2).
+#[test]
+fn pixel_work_budget_bounds_overdraw() {
+    let mut s = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><rect id="l0" width="100%" height="100%" fill="red" opacity="0.5"/>"#,
+    );
+    for i in 1..=4 {
+        let uses = format!(r##"<use href="#l{}"/>"##, i - 1).repeat(10);
+        let _ = write!(s, r#"<g id="l{i}">{uses}</g>"#);
+    }
+    s.push_str(r##"</defs><use href="#l4"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(50 * 256 * 256));
+    let p = timed(|| doc.render_rgba_with_options(256, 256, Color::BLACK, &opts)).unwrap();
+    // The first draws still render.
+    assert!(p.pixel(128, 128).is_some_and(|c| c.a > 200));
+    // Filtered layers are charged too.
+    let doc = empty_filtered_groups(5);
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(1 << 24));
+    timed(|| doc.render_rgba_with_options(512, 512, Color::BLACK, &opts)).unwrap();
+}
+
 #[test]
 fn fill_edge_budget_skips_monster_paths() {
     let mut s = String::from(r#"<svg viewBox="0 0 100 100"><path d="M0 0"#);

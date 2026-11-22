@@ -30,6 +30,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instead of flattening it completely and then discarding it: a 61 KB
   `.svgz` path peaked at 711 MB, now 119 MB. New
   `Path::flatten_culled_limited` gives hosts the same bound.
+- Layers count against `RenderLimits::max_scene_commands` in the scene
+  builder and the rasterizer, as the README always said: empty filtered
+  groups multiplied by `<use>` produced 100k layers and no draws.
+- New `RenderLimits::max_pixel_work` (default 2³², about ten seconds on a
+  laptop) bounds render time without a cancel flag: draws, layers, clip
+  shapes and filters (weighted per primitive) are charged, and the rest
+  of the scene is dropped once it is spent. A 1.3 KB document of one
+  million full-canvas draws took an estimated 43 minutes at 1024²; it now
+  stops after about 11 s.
 
 ## [0.1.0] - unreleased
 

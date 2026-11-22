@@ -179,6 +179,17 @@ pub struct RenderLimits {
     /// that would exceed the budget are not drawn. PNG sizes are checked
     /// from the header, before anything is decompressed.
     pub max_image_bytes: usize,
+    /// Maximum pixel work per render, in units of roughly one pixel blended
+    /// once (a few nanoseconds). Every draw costs its scanned area, every
+    /// layer its area, every filter its area times a per-primitive weight
+    /// (a 15×15 convolution weighs ~110, `feFlood` 1), every clip shape its
+    /// area. Once spent, the rest of the scene is dropped, like past
+    /// [`max_scene_commands`](Self::max_scene_commands). The default
+    /// (2³², about ten seconds on a laptop) is 64 full-canvas passes at
+    /// the largest output size; it bounds render time for hosts that do
+    /// not set a cancel flag. Nested sub-renders (masks, pattern tiles,
+    /// `feImage`) are charged too.
+    pub max_pixel_work: u64,
 }
 
 impl Default for RenderLimits {
@@ -189,6 +200,7 @@ impl Default for RenderLimits {
             max_layer_bytes: 1 << 30,
             max_scene_commands: 1_000_000,
             max_image_bytes: 256 << 20,
+            max_pixel_work: 1 << 32,
         }
     }
 }
@@ -199,6 +211,7 @@ setters!(RenderLimits {
     max_layer_bytes: usize,
     max_scene_commands: usize,
     max_image_bytes: usize,
+    max_pixel_work: u64,
 });
 
 /// Options for [`render_scene_with_options`].
@@ -385,6 +398,7 @@ impl<'a> Renderer<'a> {
                 1
             },
             draws_left: opts.limits.max_scene_commands,
+            work_left: opts.limits.max_pixel_work,
         };
         r.spare_bytes = r.spare.iter().map(|b| b.capacity() * 2).sum();
         // The limits may have shrunk since the buffers were kept.
@@ -1076,6 +1090,8 @@ struct Renderer<'a> {
     threads: usize,
     /// Top-level draws still allowed by `limits.max_scene_commands`.
     draws_left: usize,
+    /// Pixel work still allowed by `limits.max_pixel_work`.
+    work_left: u64,
 }
 
 /// Maximum number of spare layer buffers kept for reuse.
@@ -1344,9 +1360,11 @@ impl Renderer<'_> {
                 SceneCommand::PushLayer(l) => {
                     let b = bounds.get(push_index).copied().flatten();
                     push_index += 1;
+                    // Layers count against `max_scene_commands` like draws;
+                    // past it, a layer is skipped with its content.
                     match b {
-                        Some(b) => self.push_layer(l, b)?,
-                        None => skip_depth = 1,
+                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => self.push_layer(l, b)?,
+                        _ => skip_depth = 1,
                     }
                 }
                 SceneCommand::PopLayer => self.pop_layer(),
@@ -1399,7 +1417,22 @@ impl Renderer<'_> {
     /// so a scene built by hand cannot bypass the limit the scene builder
     /// enforces. Draws inside masks and pattern tiles were already counted
     /// when they were emitted; they are bounded by their own data.
+    /// Spends `units` of pixel work; `false` (and nothing left) when they
+    /// do not fit `max_pixel_work`, which drops the rest of the scene.
+    fn charge_work(&mut self, units: usize) -> bool {
+        let units = units as u64;
+        if units > self.work_left {
+            self.work_left = 0;
+            return false;
+        }
+        self.work_left -= units;
+        true
+    }
+
     fn take_draw(&mut self) -> bool {
+        if self.work_left == 0 {
+            return false;
+        }
         if self.nesting > 1 {
             return true;
         }
@@ -1544,6 +1577,9 @@ impl Renderer<'_> {
         let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
             return Ok(());
         };
+        if !self.charge_work(setup.rect.w().saturating_mul(setup.y_end - setup.y_start)) {
+            return Ok(());
+        }
         let edges = core::mem::take(&mut self.edges);
         let bands = self.bands(setup.y_end - setup.y_start, setup.rect.w(), edges.len());
         let mut crossings = core::mem::take(&mut self.crossings);
@@ -1708,6 +1744,11 @@ impl Renderer<'_> {
     /// Runs a filter over a layer's pixels in place (transparent on failure).
     fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
         let r = layer.rect;
+        if !self.charge_work(r.area().saturating_mul(crate::filter::work_per_pixel(filter))) {
+            // Over the work budget: hidden, like a filter over its limits.
+            layer.data.fill(0);
+            return;
+        }
         let px = layer
             .data
             .as_chunks::<4>()
@@ -1898,6 +1939,9 @@ impl Renderer<'_> {
             let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
                 continue;
             };
+            if !self.charge_work(sb.area()) {
+                break;
+            }
             let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
                 full[tight.y0 - rect.y0..tight.y1 - rect.y0]
                     .iter()

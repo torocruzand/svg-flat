@@ -542,6 +542,26 @@ impl PxRect {
     }
 }
 
+/// Estimated work per filter-area pixel, in `RenderLimits::max_pixel_work`
+/// units (one unit ≈ one pixel blended once): buffer conversions plus a
+/// weight per primitive (dead ones included), from measured kernel costs.
+pub(crate) fn work_per_pixel(filter: &Filter) -> usize {
+    let weight = |k: &FilterKind| -> usize {
+        match k {
+            FilterKind::ConvolveMatrix { order_x, order_y, .. } => {
+                (order_x.min(&MAX_KERNEL) * order_y.min(&MAX_KERNEL)).div_ceil(2).max(1)
+            }
+            FilterKind::Turbulence { octaves, .. } => 4 + 8 * (*octaves).min(MAX_OCTAVES) as usize,
+            FilterKind::DiffuseLighting { .. } | FilterKind::SpecularLighting { .. } => 12,
+            FilterKind::GaussianBlur { .. } | FilterKind::DropShadow { .. } | FilterKind::Morphology { .. } => 6,
+            FilterKind::DisplacementMap { .. } | FilterKind::Composite { .. } | FilterKind::Blend { .. } => 2,
+            FilterKind::Merge { inputs } => inputs.len().clamp(1, MAX_PRIMITIVES),
+            _ => 1,
+        }
+    };
+    4 + filter.primitives.iter().map(|p| weight(&p.kind)).sum::<usize>()
+}
+
 /// Applies `filter` to a buffer whose pixel (0, 0) is at device position
 /// `origin`. Returns `None` if the filter cannot run within limits (the
 /// caller then hides the element).

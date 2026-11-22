@@ -2195,6 +2195,9 @@ impl<'d> Builder<'d, '_> {
             || blend != BlendMode::Normal
             || isolate
         {
+            if !self.take_layer() {
+                return None;
+            }
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: layer_opacity,
                 clip,
@@ -2603,6 +2606,9 @@ impl<'d> Builder<'d, '_> {
             .map(AspectRatio::parse)
             .unwrap_or_default();
         let overflow_visible = matches!(doc.attr(id, "overflow").map(str::trim), Some("visible" | "auto"));
+        if !overflow_visible && !self.take_layer() {
+            return;
+        }
         if !overflow_visible {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,
@@ -3593,6 +3599,17 @@ impl<'d> Builder<'d, '_> {
         ClipPath { shapes, clip: nested }
     }
 
+    /// Charges a layer to the command budget (`max_scene_commands` counts
+    /// draws and layers): empty filtered groups once multiplied filter work
+    /// without spending it. `false` when the budget is gone.
+    fn take_layer(&mut self) -> bool {
+        if self.draw_budget == 0 {
+            return false;
+        }
+        self.draw_budget -= 1;
+        true
+    }
+
     /// Decodes the `data:` URI of an `<image>` (once per distinct URI),
     /// within the decoded-image budget.
     fn image_source(&mut self, id: NodeId) -> Option<ImageSource> {
@@ -3710,6 +3727,9 @@ impl<'d> Builder<'d, '_> {
         };
         let placement = t * Transform::translate(x, y) * view_box_transform(&vb, ar, w, h);
         let clip = ar.slice;
+        if clip && !self.take_layer() {
+            return;
+        }
         if clip {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,
@@ -3887,6 +3907,9 @@ impl<'d> Builder<'d, '_> {
                 .is_some_and(|v| !matches!(v, "visible" | "auto")),
             v => !matches!(v, Some("visible" | "auto")),
         };
+        if clip && !self.take_layer() {
+            return false;
+        }
         if clip {
             self.commands.push(SceneCommand::PushLayer(LayerCommand {
                 opacity: 1.0,
