@@ -362,3 +362,44 @@ fn draw_commands_report_device_bounds() {
     ));
     assert_eq!(nan.device_bounds(), None);
 }
+
+#[test]
+fn hand_built_convolve_filters_never_panic() {
+    use svg_flat::filter::{EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive};
+    use svg_flat::{FillCommand, FillRule, LayerCommand, Paint, Path, Rect, Transform, VectorScene};
+    let region = Rect::from_xywh(-4.0, -4.0, 40.0, 40.0);
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, 3e38] {
+        for preserve_alpha in [false, true] {
+            let kind = FilterKind::ConvolveMatrix {
+                input: FilterInput::SourceGraphic,
+                order_x: 3,
+                order_y: 3,
+                kernel: vec![v; 9],
+                divisor: v,
+                bias: v,
+                target_x: 1,
+                target_y: 1,
+                edge: EdgeMode::Wrap,
+                preserve_alpha,
+            };
+            let mut layer = LayerCommand::new(1.0);
+            layer.filter = Some(Box::new(Filter::new(
+                region,
+                Transform::IDENTITY,
+                vec![FilterPrimitive::new(kind, region)],
+            )));
+            let mut s = VectorScene::new(32, 32, vec![]);
+            s.push_layer(layer).unwrap();
+            let rect = Arc::new(Path::rect(2.0, 2.0, 20.0, 20.0, 0.0, 0.0));
+            s.push_fill(FillCommand::new(
+                rect,
+                Transform::IDENTITY,
+                Paint::Solid(Color::rgb(10, 200, 30)),
+                FillRule::NonZero,
+            ))
+            .unwrap();
+            s.pop_layer().unwrap();
+            assert!(s.render().width() == 32);
+        }
+    }
+}

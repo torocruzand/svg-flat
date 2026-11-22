@@ -1349,14 +1349,17 @@ fn convolve(
     preserve_alpha: bool,
 ) -> Buf {
     let mut o = Buf::new(b.w, b.h, b.linear);
+    // Finite kernel entries can still sum to ±∞ (e.g. four times 3e38), and
+    // hand-built kernels may hold NaN: such a sum is not a usable divisor.
     let sum: f32 = kernel.iter().sum();
     let div = if divisor != 0.0 && divisor.is_finite() {
         divisor
-    } else if sum != 0.0 {
+    } else if sum != 0.0 && sum.is_finite() {
         sum
     } else {
         1.0
     };
+    let bias = if bias.is_finite() { bias } else { 0.0 };
     let fetch = |x: i64, y: i64| -> [f32; 4] {
         let (w, h) = (b.w as i64, b.h as i64);
         let (x, y) = match edge {
@@ -1389,18 +1392,26 @@ fn convolve(
                 }
             }
             let src = b.px[y * b.w + x];
+            // `acc` can still be ±∞ or NaN (∞ − ∞ with huge kernels):
+            // `unit` maps NaN to 0, so no NaN reaches a clamp bound.
             o.px[y * b.w + x] = if preserve_alpha {
                 let a = src[3];
-                let c = [0, 1, 2].map(|k| (acc[k] / div + bias).clamp(0.0, 1.0) * a);
+                let c = [0, 1, 2].map(|k| unit(acc[k] / div + bias) * a);
                 [c[0], c[1], c[2], a]
             } else {
-                let a = (acc[3] / div + bias).clamp(0.0, 1.0);
-                let c = [0, 1, 2].map(|k| (acc[k] / div + bias * a).clamp(0.0, a));
+                let a = unit(acc[3] / div + bias);
+                let c = [0, 1, 2].map(|k| unit(acc[k] / div + bias * a).min(a));
                 [c[0], c[1], c[2], a]
             };
         }
     }
     o
+}
+
+/// Clamps to `0..=1`, mapping NaN to 0 (a plain `clamp` passes NaN through).
+#[inline]
+fn unit(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
 fn displace(src: &Buf, map: &Buf, sx: f32, sy: f32, xc: usize, yc: usize) -> Buf {
@@ -1635,6 +1646,42 @@ mod tests {
         let _ = lattice(f32::NAN);
         let _ = lattice(f32::MAX);
         let _ = lattice(f32::MIN);
+    }
+
+    #[test]
+    fn convolve_never_panics_on_extreme_values() {
+        // Four 3e38 entries sum to +∞: the divisor once became ∞ and
+        // ∞/∞ = NaN reached `clamp(0.0, NaN)` (phase 18, C1).
+        let extremes = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            3e38,
+            0.0,
+            1e-45,
+        ];
+        let mut src = Buf::new(4, 4, false);
+        src.px.iter_mut().for_each(|p| *p = [0.5, 0.25, 1.0, 1.0]);
+        for &k in &extremes {
+            for &k2 in &extremes {
+                for &bias in &extremes {
+                    for &divisor in &extremes {
+                        for preserve_alpha in [false, true] {
+                            for edge in [EdgeMode::Duplicate, EdgeMode::Wrap, EdgeMode::None] {
+                                let kernel = [k, k2, k, k2];
+                                let o = convolve(&src, 2, 2, &kernel, divisor, bias, (0, 0), edge, preserve_alpha);
+                                for p in &o.px {
+                                    assert!(p.iter().all(|v| (0.0..=1.0).contains(v)), "{p:?}");
+                                    assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "{p:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

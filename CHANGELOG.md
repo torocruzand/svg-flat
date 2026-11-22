@@ -6,7 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing yet.
+### Security (phase 18)
+- `feConvolveMatrix` no longer panics when the kernel sum overflows to
+  infinity or a hand-built `FilterKind::ConvolveMatrix` holds NaN or
+  infinite values: a non-finite sum or bias is ignored and NaN results
+  become 0 instead of reaching a `clamp` bound.
 
 ## [0.1.0] - unreleased
 
