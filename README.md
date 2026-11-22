@@ -128,7 +128,7 @@ fractions, and `textPath` text is always horizontal.
 | Layer memory | Layers sized to their bounding box, `RenderLimits::{max_layer_depth, max_layer_bytes}`; spare layers kept by a `Rasterizer` count against the same budget |
 | Hand-built scenes | `push_*` methods count draws and layers against `max_scene_commands` and cap nesting at `MAX_LAYER_NESTING`; the rasterizer enforces `max_scene_commands` on any command list |
 | Render time | Cooperative cancellation: `RenderOptions::cancel`, which also stops every rasterizer thread. Clip work tracks each clip shape's own area. |
-| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based and mutation fuzzing found no panics. |
+| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change; one overflow found by libFuzzer is fixed. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
 [SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md) for the full threat model.
@@ -182,6 +182,11 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
   a weekly workflow runs it (no panics or hangs). 1280 of 1754 tests match
   (1303 of 1798 with `--lenient-cycles`), 91% of the non-text tests; the
   remaining mismatches are listed in `docs/ARCHITECTURE.md`.
+- **Verification tooling** ([docs/verification.md](https://github.com/torocruzand/svg-flat/blob/main/docs/verification.md)):
+  coverage-guided cargo-fuzz targets, Miri, AddressSanitizer,
+  ThreadSanitizer and MemorySanitizer runs of the test suite, a
+  cargo-geiger unsafe audit, Kani proofs of small critical functions, and
+  cargo-mutants on the parsers and decoders.
 
 ## Contributing
 

@@ -11,6 +11,35 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 15: verification tooling)
+See `docs/verification.md` for how to run each tool and what it found.
+- cargo-fuzz (libFuzzer) targets in the standalone `fuzz-libfuzzer/`
+  crate: parsing, rendering with small limits, CSS, path data, PNG,
+  image hrefs and the programmatic scene API, seeded from the test data
+  and the resvg suite. 30 s per target on every pull request, 20 minutes
+  weekly.
+- Miri on the unit tests (pull requests) and the API tests (weekly).
+- AddressSanitizer and ThreadSanitizer runs of the whole test suite on
+  pull requests and MemorySanitizer weekly, with std rebuilt.
+- A cargo-geiger job confirming there is no `unsafe` in the crate.
+- Nine Kani proofs of small critical functions (crossing-key packing and
+  sort, channel / opacity clamps, gradient and coverage indexing, PNG
+  sampling and unfiltering bounds), run on every pull request.
+- Weekly cargo-mutants on the parsers and decoders (CI only, under a
+  4 GiB per-process limit); new tests for the surviving limit and
+  validation mutants raised the score on the re-run modules from 88.4% to
+  96.0%.
+
+### Fixed (phase 15)
+- Smooth image sampling overflowed `i64` when a nearly singular image
+  transform mapped pixels to huge texel coordinates (found by the `scene`
+  fuzz target; a panic with overflow checks, a wrap-around without).
+- Every parse loop whose only exit is a cursor moving forward now stops
+  if the cursor stalls, and list loops cap their length by the input
+  length (defence in depth, prompted by runaway mutants).
+- Four timing checks in `tests/security.rs` ignored
+  `SVG_FLAT_TEST_TIME_SCALE`.
+
 ### Fixed (phase 14: reference-suite mismatches)
 The resvg reference suite (commit 433d021) now matches 1280 of 1754
 tests in strict mode (was 1216) and 1303 of 1798 with `--lenient-cycles`
