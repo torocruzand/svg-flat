@@ -25,6 +25,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compounds were free, so one 150 KB selector cost 0.4 ms per element
   (about 400 s at `max_nodes`); such documents now fail with
   `StyleTooComplex` within the budget.
+- Fills, strokes, clip shapes, `stroke::stroke_to_path` and `<textPath>`
+  stop flattening once a path exceeds twice `max_path_edges` points,
+  instead of flattening it completely and then discarding it: a 61 KB
+  `.svgz` path peaked at 711 MB, now 119 MB. New
+  `Path::flatten_culled_limited` gives hosts the same bound.
 
 ## [0.1.0] - unreleased
 

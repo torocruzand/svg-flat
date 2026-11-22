@@ -13,7 +13,7 @@
 
 use crate::SvgError;
 use crate::filter::{linear_to_srgb, srgb_to_linear};
-use crate::geometry::{Point, Polyline, Rect};
+use crate::geometry::{Point, Rect};
 use crate::path::{Path, PathSegment};
 use crate::scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
@@ -700,6 +700,20 @@ fn device_bounds(path: &Path, t: &Transform) -> Option<Rect> {
         }
     }
     r
+}
+
+/// Points a flattened path may have before it is given up as over the
+/// edge budget (some segments, e.g. horizontal ones, make no edge).
+fn flatten_budget(max_path_edges: usize) -> usize {
+    max_path_edges.saturating_mul(2)
+}
+
+/// Drops the capacity an oversized path left in the reusable buffers.
+fn trim_points(points: &mut Vec<Point>, ends: &mut Vec<usize>, max_points: usize) {
+    if points.capacity() > max_points / 2 {
+        points.shrink_to(max_points / 2);
+    }
+    ends.shrink_to(1024);
 }
 
 /// How far a stroke outline may extend beyond its path, in device pixels.
@@ -1415,8 +1429,21 @@ impl Renderer<'_> {
         };
         let cull = rect.to_rect().outset(1.0);
         let (mut points, mut ends) = (core::mem::take(&mut self.points), core::mem::take(&mut self.ends));
-        f.path
-            .flatten_transformed_into(&f.transform, self.tol, Some(cull), &mut points, &mut ends);
+        // Stop flattening once the points could not fit the edge budget
+        // (horizontal edges are dropped later, hence the factor 2): an
+        // oversized path is skipped either way, but no longer after
+        // flattening it completely.
+        let max_points = flatten_budget(self.limits.max_path_edges);
+        if !f
+            .path
+            .flatten_transformed_into(&f.transform, self.tol, Some(cull), max_points, &mut points, &mut ends)
+        {
+            points.clear();
+            ends.clear();
+            trim_points(&mut points, &mut ends, max_points);
+            (self.points, self.ends) = (points, ends);
+            return Ok(());
+        }
         let mut start = 0;
         let polys = ends.iter().map(|&end| {
             let poly = points.get(start..end).unwrap_or_default();
@@ -1464,8 +1491,13 @@ impl Renderer<'_> {
             .transform(&inv)
             .outset(stroke_extent(s) / scale);
         let user_tol = self.tol / scale;
-        let polys: Vec<Polyline> = s.path.flatten_culled(user_tol, Some(user_cull));
         let budget = self.limits.max_path_edges;
+        let Some(polys) = s
+            .path
+            .flatten_culled_limited(user_tol, Some(user_cull), flatten_budget(budget))
+        else {
+            return Ok(());
+        };
         let outlines = match stroke_polylines(&polys, &s.style, user_tol, budget) {
             Some(o) => o,
             None => {
@@ -1874,10 +1906,13 @@ impl Renderer<'_> {
             if covered {
                 continue;
             }
-            let polys = shape
-                .path
-                .transform(&shape.transform)
-                .flatten_culled(self.tol, Some(cull));
+            let Some(polys) = shape.path.transform(&shape.transform).flatten_culled_limited(
+                self.tol,
+                Some(cull),
+                flatten_budget(self.limits.max_path_edges),
+            ) else {
+                continue;
+            };
             if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
                 continue;
             }

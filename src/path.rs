@@ -366,14 +366,35 @@ impl Path {
     /// control points, so the area between a culled curve and its chord
     /// never meets `cull`. It bounds the work for curves with huge
     /// off-screen excursions.
+    ///
+    /// The result is unbounded for hand-built paths (each curve adds up to
+    /// 2¹⁶ points); use [`flatten_culled_limited`](Self::flatten_culled_limited)
+    /// to cap it.
     #[must_use]
     pub fn flatten_culled(&self, tolerance: f32, cull: Option<Rect>) -> Vec<Polyline> {
+        self.flatten_culled_limited(tolerance, cull, usize::MAX)
+            .unwrap_or_default()
+    }
+
+    /// Like [`flatten_culled`](Self::flatten_culled), but stops and returns
+    /// `None` as soon as the polylines hold more than `max_points` points,
+    /// so the memory spent on an oversized path stays near the budget.
+    #[must_use]
+    pub fn flatten_culled_limited(
+        &self,
+        tolerance: f32,
+        cull: Option<Rect>,
+        max_points: usize,
+    ) -> Option<Vec<Polyline>> {
         let mut out = Vec::new();
+        // Points in `out` (the current polyline is counted separately).
+        let mut done = 0usize;
         let mut cur_poly: Vec<Point> = Vec::new();
         let mut cur = Point::default();
         let mut start = Point::default();
-        let flush = |poly: &mut Vec<Point>, closed: bool, out: &mut Vec<Polyline>| {
+        let flush = |poly: &mut Vec<Point>, closed: bool, out: &mut Vec<Polyline>, done: &mut usize| {
             if !poly.is_empty() {
+                *done += poly.len();
                 out.push(Polyline {
                     points: core::mem::take(poly),
                     closed,
@@ -383,7 +404,7 @@ impl Path {
         for s in &self.segments {
             match *s {
                 PathSegment::MoveTo(p) => {
-                    flush(&mut cur_poly, false, &mut out);
+                    flush(&mut cur_poly, false, &mut out, &mut done);
                     cur = p;
                     start = p;
                     cur_poly.push(p);
@@ -414,13 +435,16 @@ impl Path {
                     if cur_poly.is_empty() {
                         cur_poly.push(start);
                     }
-                    flush(&mut cur_poly, true, &mut out);
+                    flush(&mut cur_poly, true, &mut out, &mut done);
                     cur = start;
                 }
             }
+            if done.saturating_add(cur_poly.len()) > max_points {
+                return None;
+            }
         }
-        flush(&mut cur_poly, false, &mut out);
-        out
+        flush(&mut cur_poly, false, &mut out, &mut done);
+        Some(out)
     }
 }
 
@@ -429,14 +453,18 @@ impl Path {
     /// every polyline go to `points` (cleared first) and the end offset of
     /// each polyline to `ends`. Gives the same points as
     /// `self.transform(t).flatten_culled(..)` without allocating per frame.
+    /// Returns `false` (stopping early) once more than `max_points` points
+    /// were produced.
+    #[must_use]
     pub(crate) fn flatten_transformed_into(
         &self,
         t: &Transform,
         tolerance: f32,
         cull: Option<Rect>,
+        max_points: usize,
         points: &mut Vec<Point>,
         ends: &mut Vec<usize>,
-    ) {
+    ) -> bool {
         points.clear();
         ends.clear();
         let identity = t.is_identity();
@@ -488,8 +516,12 @@ impl Path {
                     cur = start;
                 }
             }
+            if points.len() > max_points {
+                return false;
+            }
         }
         flush(points, ends);
+        true
     }
 }
 
@@ -789,6 +821,31 @@ mod tests {
         let b = p.bounds().unwrap();
         assert!((b.x0 - 0.0).abs() < 1e-3 && (b.x1 - 10.0).abs() < 1e-3);
         assert!((b.y1 - 5.0).abs() < 1e-3 || (b.y0 + 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn limited_flattening_stops_at_the_budget() {
+        let mut p = Path::new();
+        p.move_to(Point::new(10.0, 10.0));
+        for _ in 0..1000 {
+            p.cubic_to(
+                Point::new(1010.0, 10.0),
+                Point::new(-990.0, 1010.0),
+                Point::new(10.0, 10.0),
+            );
+        }
+        let full = p.flatten(0.1);
+        let n: usize = full.iter().map(|q| q.points.len()).sum();
+        assert!(n > 10_000, "{n}");
+        assert_eq!(p.flatten_culled_limited(0.1, None, n), Some(full));
+        assert_eq!(p.flatten_culled_limited(0.1, None, n - 1), None);
+        assert_eq!(p.flatten_culled_limited(0.1, None, 0), None);
+        let (mut pts, mut ends) = (Vec::new(), Vec::new());
+        assert!(p.flatten_transformed_into(&Transform::IDENTITY, 0.1, None, n, &mut pts, &mut ends));
+        assert_eq!(pts.len(), n);
+        assert!(!p.flatten_transformed_into(&Transform::IDENTITY, 0.1, None, 1000, &mut pts, &mut ends));
+        // Stopped within one curve's worth of points past the budget.
+        assert!(pts.len() < 1000 + n / 1000 + 1, "{}", pts.len());
     }
 
     #[test]

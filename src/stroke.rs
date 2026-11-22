@@ -452,7 +452,9 @@ fn add_join(
 /// ```
 #[must_use]
 pub fn stroke_to_path(path: &Path, style: &StrokeStyle, tolerance: f32, max_points: usize) -> Option<Path> {
-    let polys = path.flatten(tolerance);
+    // An outline has at least as many points as the polylines it strokes
+    // (dashing aside), so a path flattening far past the budget fails early.
+    let polys = path.flatten_culled_limited(tolerance, None, max_points.saturating_mul(2))?;
     let outlines = stroke_polylines(&polys, style, tolerance, max_points)?;
     let mut out = Path::new();
     for poly in outlines {
