@@ -10,6 +10,7 @@
 //! O(n) blur / morphology regardless of radius.
 
 use crate::geometry::{Point, Rect};
+use crate::num::ClampSafe as _;
 use crate::scene::BlendMode;
 use crate::style::Color;
 use crate::transform::Transform;
@@ -486,7 +487,7 @@ fn convert_pixel(p: [f32; 4], to_linear: bool) -> [f32; 4] {
 }
 
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = c.clamp_safe(0.0, 1.0);
     if c <= 0.040_45 {
         c / 12.92
     } else {
@@ -495,7 +496,7 @@ pub(crate) fn srgb_to_linear(c: f32) -> f32 {
 }
 
 pub(crate) fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = c.clamp_safe(0.0, 1.0);
     if c <= 0.003_130_8 {
         c * 12.92
     } else {
@@ -542,7 +543,7 @@ pub(crate) fn apply(
     }
     let to_px = |r: &Rect| -> PxRect {
         let d = r.transform(&t);
-        let c = |v: f32, hi: usize| -> usize { (v.clamp(0.0, hi as f32)) as usize };
+        let c = |v: f32, hi: usize| -> usize { (v.clamp_safe(0.0, hi as f32)) as usize };
         PxRect {
             x0: c((d.x0 - origin.0).floor(), w),
             y0: c((d.y0 - origin.1).floor(), h),
@@ -1052,7 +1053,7 @@ fn lighting(
                     let hv = normalize([l[0], l[1], l[2] + 1.0]);
                     let f = ks * dot(n, hv).max(0.0).powf(exponent);
                     let f = if f.is_finite() { f } else { 0.0 };
-                    let c = lc.map(|c| (f * c).clamp(0.0, 1.0));
+                    let c = lc.map(|c| (f * c).clamp_safe(0.0, 1.0));
                     // Alpha is the brightest channel, so `c` is premultiplied.
                     [c[0], c[1], c[2], c[0].max(c[1]).max(c[2])]
                 }
@@ -1080,11 +1081,11 @@ fn unpremul(p: [f32; 4]) -> [f32; 4] {
 }
 
 fn repremul(c: [f32; 4]) -> [f32; 4] {
-    let a = c[3].clamp(0.0, 1.0);
+    let a = c[3].clamp_safe(0.0, 1.0);
     [
-        c[0].clamp(0.0, 1.0) * a,
-        c[1].clamp(0.0, 1.0) * a,
-        c[2].clamp(0.0, 1.0) * a,
+        c[0].clamp_safe(0.0, 1.0) * a,
+        c[1].clamp_safe(0.0, 1.0) * a,
+        c[2].clamp_safe(0.0, 1.0) * a,
         a,
     ]
 }
@@ -1121,7 +1122,7 @@ fn transfer_one(c: f32, f: &TransferFn) -> f32 {
 
 fn transfer(p: [f32; 4], funcs: &[TransferFn; 4]) -> [f32; 4] {
     let c = unpremul(p);
-    repremul([0, 1, 2, 3].map(|k| transfer_one(c[k].clamp(0.0, 1.0), &funcs[k])))
+    repremul([0, 1, 2, 3].map(|k| transfer_one(c[k].clamp_safe(0.0, 1.0), &funcs[k])))
 }
 
 fn composite(a: [f32; 4], b: [f32; 4], op: CompositeOp) -> [f32; 4] {
@@ -1133,7 +1134,7 @@ fn composite(a: [f32; 4], b: [f32; 4], op: CompositeOp) -> [f32; 4] {
         CompositeOp::Atop => [0, 1, 2, 3].map(|k| a[k] * ba + b[k] * (1.0 - aa)),
         CompositeOp::Xor => [0, 1, 2, 3].map(|k| a[k] * (1.0 - ba) + b[k] * (1.0 - aa)),
         CompositeOp::Arithmetic { k1, k2, k3, k4 } => {
-            let r = [0, 1, 2, 3].map(|k| (k1 * a[k] * b[k] + k2 * a[k] + k3 * b[k] + k4).clamp(0.0, 1.0));
+            let r = [0, 1, 2, 3].map(|k| (k1 * a[k] * b[k] + k2 * a[k] + k3 * b[k] + k4).clamp_safe(0.0, 1.0));
             [r[0].min(r[3]), r[1].min(r[3]), r[2].min(r[3]), r[3]]
         }
     }
@@ -1255,7 +1256,10 @@ fn offset(b: &Buf, dx: f32, dy: f32) -> Buf {
     // Offsets beyond the buffer just produce transparency; clamping keeps
     // the index arithmetic far from overflow.
     let lim = (b.w + b.h) as f32 + 1.0;
-    let (dx, dy) = (dx.round().clamp(-lim, lim) as i64, dy.round().clamp(-lim, lim) as i64);
+    let (dx, dy) = (
+        dx.round().clamp_safe(-lim, lim) as i64,
+        dy.round().clamp_safe(-lim, lim) as i64,
+    );
     for y in 0..b.h {
         let sy = y as i64 - dy;
         if sy < 0 || sy >= b.h as i64 {
@@ -1616,11 +1620,11 @@ fn turbulence(
                 }
                 *cv = if p.fractal { (sum + 1.0) / 2.0 } else { sum };
             }
-            let a = c[3].clamp(0.0, 1.0) as f32;
+            let a = c[3].clamp_safe(0.0, 1.0) as f32;
             o.px[y * w + x] = [
-                c[0].clamp(0.0, 1.0) as f32 * a,
-                c[1].clamp(0.0, 1.0) as f32 * a,
-                c[2].clamp(0.0, 1.0) as f32 * a,
+                c[0].clamp_safe(0.0, 1.0) as f32 * a,
+                c[1].clamp_safe(0.0, 1.0) as f32 * a,
+                c[2].clamp_safe(0.0, 1.0) as f32 * a,
                 a,
             ];
         }

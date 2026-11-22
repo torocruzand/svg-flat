@@ -36,7 +36,10 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
   `todo!` and `unimplemented!` are denied by lints in library code. Be
   careful with slice indexing, integer arithmetic (use `saturating_*` /
   `checked_*` where values come from input), `as` casts from floats (clamp
-  first; NaN must be handled) and division (guard zero).
+  first; NaN must be handled) and division (guard zero). `f32::clamp` and
+  `f64::clamp` panic on a NaN or inverted bound, so `clippy.toml` bans them:
+  use `crate::num::ClampSafe::clamp_safe`, which has the same results
+  without the panic (a NaN input still stays NaN).
 - **No external access.** Never read files, open sockets, follow URLs, or
   resolve `href`s other than local `#fragment`s. External references are
   rejected or ignored according to `ParseOptions::reject_external_references`.
