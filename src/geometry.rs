@@ -369,7 +369,9 @@ mod tests {
             Point::new(100.0, 100.0),
             Point::new(100.0, 0.0),
         );
-        for tol in [1.0, 0.25, 0.05] {
+        // Fine tolerances make many segments; Miri checks the coarsest only.
+        let tolerances: &[f32] = if cfg!(miri) { &[1.0] } else { &[1.0, 0.25, 0.05] };
+        for &tol in tolerances {
             let mut out = vec![p0];
             flatten_cubic(p0, p1, p2, p3, tol, &mut out);
             assert_eq!(*out.last().unwrap(), p3);

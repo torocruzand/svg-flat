@@ -1,0 +1,5 @@
+# cargo-mutants configuration (see docs/verification.md).
+# Kani harnesses are compiled only under cfg(kani): mutating them is noise.
+exclude_re = ["kani_proofs"]
+# Skip ignored build output, corpora and nested target directories.
+gitignore = true

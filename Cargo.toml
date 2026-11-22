@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
 categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
 # Repository-only files (CI, logos referenced by absolute URL, agent rules).
-exclude = [".github/", "assets/", "fuzz/", "AGENTS.md", "CLAUDE.md"]
+exclude = [".github/", "assets/", "fuzz/", "fuzz-libfuzzer/", "AGENTS.md", "CLAUDE.md"]
 
 [dependencies]
 # Intentionally empty: svg-flat is built on `std` only.
@@ -29,6 +29,8 @@ missing_debug_implementations = "warn"
 unused_must_use = "deny"
 unused_qualifications = "warn"
 trivial_casts = "warn"
+# Kani proofs live in `#[cfg(kani)]` modules (see docs/verification.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 # Robustness: library code must never panic on input.

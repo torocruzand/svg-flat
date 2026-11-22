@@ -2880,9 +2880,11 @@ impl Shader {
                 let (u, v) = (p.x - 0.5, p.y - 0.5);
                 let (x0, y0) = (u.floor(), v.floor());
                 let (fx, fy) = (u - x0, v - y0);
+                // The casts saturate at huge coordinates; so must the neighbours.
                 let (x0, y0) = (x0 as i64, y0 as i64);
-                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x0 + 1, y0));
-                let (c, d) = (image_texel(image, x0, y0 + 1), image_texel(image, x0 + 1, y0 + 1));
+                let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
+                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x1, y0));
+                let (c, d) = (image_texel(image, x0, y1), image_texel(image, x1, y1));
                 [0, 1, 2, 3].map(|k| {
                     let top = a[k] + (b[k] - a[k]) * fx;
                     let bot = c[k] + (d[k] - c[k]) * fx;
@@ -3136,5 +3138,90 @@ mod tests {
     fn pixmap_limits() {
         assert!(Pixmap::new(0, 10).is_none());
         assert!(Pixmap::new(100_000, 100_000).is_none());
+    }
+}
+
+/// Kani model-checking proofs (`cargo kani`): exhaustive over all inputs
+/// within the stated bounds. See `docs/verification.md`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// The crossing-key bit trick is lossless for every `f32` bit pattern.
+    #[kani::proof]
+    fn crossing_key_round_trips() {
+        let x: f32 = kani::any();
+        let rank: u32 = kani::any();
+        assert_eq!(crossing_x(crossing_key(x, rank)).to_bits(), x.to_bits());
+        assert_eq!(crossing_key(x, rank) as u32, rank);
+    }
+
+    /// Integer order of keys is `f32::total_cmp` order, then rank.
+    #[kani::proof]
+    fn crossing_key_orders_like_total_cmp() {
+        let (a, b): (f32, f32) = (kani::any(), kani::any());
+        let (ra, rb): (u32, u32) = (kani::any(), kani::any());
+        let expected = a.total_cmp(&b).then(ra.cmp(&rb));
+        assert_eq!(crossing_key(a, ra).cmp(&crossing_key(b, rb)), expected);
+    }
+
+    /// Insertion sort always sorts, without needing its fallback, for
+    /// lengths up to 4 (the move budget is never exceeded that short).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(<[u64]>::sort_unstable, no_fallback)]
+    fn sort_crossings_sorts() {
+        let mut keys: [u64; 4] = kani::any();
+        let len: usize = kani::any_where(|&n| n <= 4);
+        let c = &mut keys[..len];
+        let _ = sort_crossings(c);
+        for i in 1..len {
+            assert!(c[i - 1] <= c[i]);
+        }
+    }
+
+    #[expect(dead_code, reason = "only referenced by `kani::stub`, which rustc does not see")]
+    fn no_fallback<T>(_: &mut [T]) {
+        panic!("fallback sort reached");
+    }
+
+    /// Channel conversion saturates and maps NaN to 0, for every `f32`.
+    #[kani::proof]
+    fn to_u16_saturates() {
+        let v: f32 = kani::any();
+        let out = to_u16(v);
+        if v.is_nan() || v <= 0.0 {
+            assert_eq!(out, 0);
+        }
+        if v >= 1.0 {
+            assert_eq!(out, u16::MAX);
+        }
+    }
+
+    /// Opacity is always in `[0, 1]`, whatever the input.
+    #[kani::proof]
+    fn sanitize_opacity_is_unit() {
+        let o = sanitize_opacity(kani::any());
+        assert!((0.0..=1.0).contains(&o));
+    }
+
+    /// Gradient LUT lookups never index out of bounds, for every `f32`.
+    #[kani::proof]
+    fn lut_lookup_in_bounds() {
+        let lut = [[0.0f32; 4]; LUT_SIZE];
+        let _ = lut_lookup(&lut, kani::any());
+    }
+
+    /// `add_span` stays in bounds under its documented precondition
+    /// `0 <= a < b <= mw` and coverage weight `|w| <= 1` (row widths up to 4).
+    #[kani::proof]
+    fn add_span_in_bounds() {
+        let mw: usize = kani::any_where(|&n| (1..=4).contains(&n));
+        let (a, b): (f32, f32) = (kani::any(), kani::any());
+        kani::assume(a >= 0.0 && a < b && b <= mw as f32);
+        let w: f32 = kani::any_where(|w: &f32| (-1.0..=1.0).contains(w));
+        let mut direct = [0.0f32; 4];
+        let mut delta = [0.0f32; 5];
+        add_span(&mut direct[..mw], &mut delta[..=mw], a, b, w, mw);
     }
 }

@@ -1,0 +1,71 @@
+[package]
+name = "svg-flat-libfuzzer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz (libFuzzer) targets for svg-flat (development only, never published)"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: never part of the library's dependency graph.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+svg-flat = { path = ".." }
+
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "render"
+path = "fuzz_targets/render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css"
+path = "fuzz_targets/css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_data"
+path = "fuzz_targets/path_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_href"
+path = "fuzz_targets/image_href.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scene"
+path = "fuzz_targets/scene.rs"
+test = false
+doc = false
+bench = false

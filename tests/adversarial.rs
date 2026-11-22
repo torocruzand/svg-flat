@@ -1154,3 +1154,21 @@ fn context_paint_fallback_does_not_recurse() {
     let pm = timed(|| doc.render_rgba(8, 8, Color::BLACK));
     assert_eq!(pm.pixel(4, 4).map(|c| c.a), Some(0));
 }
+
+#[test]
+fn smooth_image_sampling_at_huge_coordinates() {
+    // cargo-fuzz `scene`: a near-singular image transform maps device pixels
+    // to texel coordinates beyond i64; the saturating float cast then
+    // overflowed when picking the bilinear neighbour (`x0 + 1`).
+    use std::sync::Arc;
+    use svg_flat::{ImageCommand, Pixmap, Transform, VectorScene};
+    let image = Arc::new(Pixmap::new(5, 15).unwrap());
+    for t in [
+        Transform::new(0.5, 4.263_260_5e34, 1.395_913_1e-37, 0.0, 0.0, 0.0),
+        Transform::scale(1e-30, 1e-30),
+    ] {
+        let mut scene = VectorScene::new(17, 17, Vec::new());
+        scene.push_image(ImageCommand::new(image.clone(), t)).unwrap();
+        let _ = timed(|| scene.render());
+    }
+}

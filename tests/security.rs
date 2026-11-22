@@ -277,7 +277,7 @@ fn clip_child_fan_out_is_bounded() {
     let start = std::time::Instant::now();
     let pm = doc.render_rgba(64, 64, Color::BLACK);
     assert_eq!(pm.width(), 64);
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    assert!(start.elapsed() < common::time_bound(), "{:?}", start.elapsed());
 }
 
 /// `:nth-*()` positions are precomputed: 50k siblings must not cost
@@ -291,7 +291,7 @@ fn nth_child_on_wide_sibling_lists_is_linear() {
     svg.push_str("</svg>");
     let start = std::time::Instant::now();
     let doc = SvgDocument::parse(&svg).unwrap();
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    assert!(start.elapsed() < common::time_bound(), "{:?}", start.elapsed());
     let _ = doc.render_rgba(8, 8, Color::BLACK);
 }
 
@@ -312,7 +312,7 @@ fn fe_image_fan_out_is_bounded() {
     let start = std::time::Instant::now();
     let pm = doc.render_rgba(64, 64, Color::BLACK);
     assert_eq!(pm.width(), 64);
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    assert!(start.elapsed() < common::time_bound(), "{:?}", start.elapsed());
 }
 
 /// Lenient cycle policy: cyclic documents parse, render bounded, and the
@@ -339,7 +339,7 @@ fn lenient_cycles_render_bounded() {
         let start = std::time::Instant::now();
         let pm = doc.render_rgba(16, 16, Color::BLACK);
         assert_eq!(pm.width(), 16);
-        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        assert!(start.elapsed() < common::time_bound(), "{:?}", start.elapsed());
     }
     // The non-cyclic part still renders.
     let svg = r##"<svg width="16" height="16"><use id="u" href="#u"/><rect width="4" height="4"/></svg>"##;
@@ -574,4 +574,17 @@ fn path_rect_accepts_any_numbers() {
         let _ = svg_flat::Path::rect(0.0, 0.0, v, 10.0, 2.0, 2.0);
         let _ = svg_flat::Path::rect(0.0, 0.0, 10.0, v, 2.0, v);
     }
+}
+
+/// `max_input_bytes` admits exactly that many bytes (found by
+/// cargo-mutants: an off-by-one in the check went unnoticed).
+#[test]
+fn input_size_limit_is_exact() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
+    let opts = |n| ParseOptions::default().max_input_bytes(n);
+    assert!(SvgDocument::from_bytes_with_options(svg, &opts(svg.len())).is_ok());
+    assert!(matches!(
+        SvgDocument::from_bytes_with_options(svg, &opts(svg.len() - 1)),
+        Err(SvgError::InputTooLarge { .. })
+    ));
 }

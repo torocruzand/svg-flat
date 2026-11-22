@@ -1,6 +1,6 @@
 //! Colors, paints, lengths and CSS declaration / stylesheet parsing.
 
-use crate::lexer::Lexer;
+use crate::lexer::{Lexer, Progress};
 use std::sync::Arc;
 
 /// A straight (non-premultiplied) 8-bit sRGB color with alpha.
@@ -145,7 +145,11 @@ struct Component {
 fn split_components(args: &str) -> Option<Vec<Component>> {
     let mut lex = Lexer::new(args);
     let mut out = Vec::new();
+    let mut progress = Progress::default();
     loop {
+        if !progress.advanced(lex.pos) || out.len() > args.len() {
+            return None;
+        }
         lex.skip_ws();
         if lex.at_end() {
             break;
@@ -385,8 +389,12 @@ pub(crate) fn parse_length_lex(lex: &mut Lexer<'_>) -> Option<Length> {
 pub(crate) fn parse_length_list(s: &str) -> Option<Vec<Length>> {
     let mut lex = Lexer::new(s);
     let mut out = Vec::new();
+    let mut progress = Progress::default();
     lex.skip_ws();
     while !lex.at_end() {
+        if !progress.advanced(lex.pos) || out.len() >= s.len() {
+            return None;
+        }
         out.push(parse_length_lex(&mut lex)?);
         lex.skip_ws_comma();
     }

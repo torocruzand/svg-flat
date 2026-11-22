@@ -1,0 +1,262 @@
+# Verification
+
+svg-flat parses hostile input, so beyond unit, pixel, adversarial and
+golden tests it is checked with several independent tools. This page says
+what each one covers, how to run it locally, where it runs in CI and what
+it has found. Library code stays zero-dependency: every tool below is
+either installed by CI or lives in a standalone, unpublished crate with its
+own `Cargo.toml` and lock file, so none of them appear in the library's
+dependency graph (and none are counted by the unsafe-code check).
+
+| Tool | Scope | Pull requests | Scheduled (`verification.yml`, weekly + manual) |
+|---|---|---|---|
+| Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | 1.2M cases nightly (`fuzz.yml`) |
+| cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | 30 s per target | 20 min per target |
+| Miri | undefined behaviour, leaks, data races in the interpreter | unit tests | unit + `tests/api.rs` |
+| AddressSanitizer (+ LeakSanitizer), ThreadSanitizer | whole test suite, std rebuilt | yes | — |
+| MemorySanitizer | whole test suite, std rebuilt | — | yes |
+| cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
+| Kani 0.68.0 | 9 bounded proofs of small critical functions | yes (~30 s of proving) | — |
+| cargo-mutants 27.1.0 | mutation testing of the parsers and decoders | — (CI only, never locally) | 8 shards |
+
+Pinned versions: nightly `nightly-2026-11-22` (in
+`fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
+0.4.10. GitHub Actions in the verification jobs are pinned by commit SHA.
+
+The scheduled workflow also runs on any pull request that changes it, with
+shortened durations, so its jobs are known to work before they are merged.
+
+## cargo-fuzz (libFuzzer)
+
+`fuzz-libfuzzer/` is a standalone nightly-only crate (its own
+`[workspace]`, never published). Each target uses deliberately small
+limits (`fuzz_targets/common.rs`) so executions stay fast and limit
+boundaries are reachable with short inputs. cargo-fuzz builds with
+AddressSanitizer by default, and the release profile keeps overflow checks
+and debug assertions on, so silent wrap-arounds become findings.
+
+| Target | Input | Exercises |
+|---|---|---|
+| `parse` | raw bytes | encodings, `.svgz`/inflate, XML, CSS cascade, reference graph, scene building (cyclic references both rejected and rendered) |
+| `render` | size byte + SVG | the above plus rasterization at 1–64 px with 1–3 threads |
+| `css` | a style sheet | selector parsing and matching against a fixed document; `Color::parse` / `style::parse_color` |
+| `path_data` | mode byte + path data | path parser, transforms, bounds, culled flattening, dashed stroking under an edge budget |
+| `png` | raw bytes | the PNG decoder (chunks, CRC, zlib, filters, palettes, `tRNS`, 1–16-bit depths) |
+| `image_href` | mode byte + payload | `data:` URIs (base64, percent-encoding), PNG and nested-SVG images, the host `ImageDecoder` hook with fuzzer-chosen sizes (svg-flat has no JPEG decoder of its own; JPEG goes through this hook) |
+| `scene` | byte-coded program | the programmatic API: `push_fill` / `push_stroke` / `push_image` / `push_layer` / `pop_layer` with hostile floats, gradients, patterns, clips, masks, blend modes, tight scene / layer limits, two frames through one reused `Rasterizer` |
+
+Run locally (from the repository root):
+
+```sh
+rustup toolchain install nightly-2026-11-22 --component rust-src,llvm-tools-preview
+cargo install cargo-fuzz --version 0.13.2 --locked
+cd fuzz-libfuzzer
+./seed-corpora.sh                       # SKIP_RESVG=1 for repository inputs only
+cargo fuzz run --fuzz-dir . -O parse corpus/parse -- -max_total_time=300 -timeout=5 -rss_limit_mb=2048
+```
+
+Seed corpora are built, not committed: `seed-corpora.sh` collects
+`tests/data` (regression inputs, `.svgz`, PNG fixtures) and the logo
+assets, and fetches the resvg test suite (Apache-2.0 OR MIT) at the same
+pinned commit as the reference-suite workflow, deriving per-target seeds
+(whole files, `<style>` contents, `d` attributes, PNGs). The `scene`
+target starts from a minimal program.
+
+A crash is written to `artifacts/<target>/`. Minimize it
+(`cargo fuzz tmin --fuzz-dir . -O <target> <file>`), reproduce it as a
+test in `tests/adversarial.rs` (or, for SVG input, a file in
+`tests/data/regressions/`), then fix it.
+
+### Findings
+
+Local runs of about 10 minutes per target (2026-11-22; roughly 7M `png`,
+1.3M `css`, 450k `path_data`, 275k `parse`, 220k `render`, 140k
+`image_href` executions):
+
+- `scene`: an `ImageCommand` whose transform is nearly singular maps
+  device pixels to texel coordinates beyond `i64`; the saturating
+  float-to-int cast was followed by `x0 + 1` for the bilinear neighbour,
+  an overflow panic in debug builds (and a wrap to `i64::MIN` in release).
+  Fixed with saturating neighbour indices; regression test
+  `smooth_image_sampling_at_huge_coordinates`.
+- All other targets: no crashes, timeouts or out-of-memory reports.
+
+## Miri
+
+Miri interprets the test suite and reports undefined behaviour, memory
+leaks and data races. The crate has no `unsafe`, so this mainly guards the
+standard library paths it relies on (scoped threads, `Arc`, slices) and
+would catch UB if `unsafe` ever crept in through a toolchain or `std`
+change.
+
+```sh
+rustup toolchain install nightly-2026-11-22 --component miri,rust-src
+cargo +nightly-2026-11-22 miri test --lib                       # ~30 s
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly-2026-11-22 miri test --test api
+```
+
+Miri is roughly a thousand times slower than native code, so three unit
+tests sample their inputs under `cfg(miri)`: the exhaustive single-byte
+corruption loops of the inflate and PNG tests take every 13th / 5th
+offset, and the flattening-tolerance test checks only the coarsest
+tolerance. The other integration suites (`security`, `adversarial`,
+`regressions`, …) render large hostile documents and would take hours;
+the sanitizers below run them instead.
+
+**Findings:** none. All 74 unit tests and the 13 API tests pass with no
+UB, leak or race report.
+
+## Sanitizers
+
+The whole test suite (unit and integration tests, including the threaded
+rasterizer tests in `security`, `golden` and `regressions`) runs under the
+nightly sanitizers on Linux, with the standard library rebuilt
+instrumented (`-Zbuild-std`) and `SVG_FLAT_TEST_TIME_SCALE=8` for the
+timing bounds:
+
+- **AddressSanitizer** (pull requests): out-of-bounds and use-after-free;
+  on Linux it includes LeakSanitizer. libFuzzer runs also use ASan.
+- **ThreadSanitizer** (pull requests): data races, mainly in the opt-in
+  rasterizer threads (`std::thread::scope` bands and the job queue).
+  Rebuilding std is required, or TSan reports false races inside std's
+  uninstrumented atomics.
+- **MemorySanitizer** (weekly): reads of uninitialised memory. Practical
+  here because the crate is pure Rust with no C dependencies: with std
+  rebuilt, every instruction is instrumented, which MSan requires.
+
+```sh
+RUSTFLAGS=-Zsanitizer=thread SVG_FLAT_TEST_TIME_SCALE=8 \
+  cargo +nightly-2026-11-22 test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+```
+
+(ASan and TSan also work on `aarch64-apple-darwin`; MSan is Linux-only.)
+
+**Findings:** no sanitizer report. TSan exposed one test bug:
+`tests/security.rs` had four timing checks hard-coded to 30 s instead of
+the scalable `common::time_bound()`, so `fe_image_fan_out_is_bounded`
+failed under instrumentation. They now honour `SVG_FLAT_TEST_TIME_SCALE`.
+
+## Unsafe audit (cargo-geiger)
+
+`#![forbid(unsafe_code)]` and `unsafe_code = "forbid"` already make
+`unsafe` a compile error, and the `lint` job checks both are present.
+cargo-geiger checks the result independently: it scans every source file
+of the build and the CI job (`unsafe-audit`) fails unless svg-flat reports
+zero unsafe functions, expressions, impls, traits and methods (used or
+not) and declares `forbid(unsafe_code)`.
+
+```sh
+cargo install cargo-geiger --version 0.14.0 --locked
+cargo geiger --output-format Ascii
+```
+
+The scan covers svg-flat and its dependency graph, which is empty. The
+fuzz crates (`fuzz/`, `fuzz-libfuzzer/`) and `tools/` are separate
+packages outside that graph, so their dependencies (libfuzzer-sys,
+criterion, …) are deliberately not counted.
+
+**Findings:** 0/0 unsafe in every category; `forbid(unsafe_code)` found.
+
+## Kani proofs
+
+Kani model-checks a function for *every* input within stated bounds, so
+these are proofs rather than samples. The harnesses live in
+`#[cfg(kani)] mod kani_proofs` at the end of `src/raster.rs` and
+`src/image.rs` (`cfg(kani)` is declared in `[lints.rust]`
+`unexpected_cfgs`, so normal builds never see them).
+
+| Harness | Property |
+|---|---|
+| `crossing_key_round_trips` | the scanline crossing key (an `f32` packed into a sortable `u64`) round-trips every bit pattern, NaN included, and keeps the rank |
+| `crossing_key_orders_like_total_cmp` | integer order of keys equals `f32::total_cmp` order, then rank |
+| `sort_crossings_sorts` | the bounded insertion sort sorts every input of length ≤ 4 without reaching its fallback (stubbed to panic) |
+| `to_u16_saturates` | channel conversion maps NaN and ≤ 0 to 0 and ≥ 1 to 65535, for every `f32` |
+| `sanitize_opacity_is_unit` | opacity is in `[0, 1]` for every `f32` |
+| `lut_lookup_in_bounds` | gradient lookup-table indexing is in bounds for every `f32` |
+| `add_span_in_bounds` | coverage accumulation stays in bounds for every `0 ≤ a < b ≤ width` (widths ≤ 4) and weight `|w| ≤ 1` |
+| `sample_in_bounds` | PNG pixel sampling stays in bounds for every valid color type / bit depth, pixel, row sized as the decoder sizes it (widths ≤ 3) and palette / `tRNS` length ≤ 4 |
+| `unfilter_in_bounds` | all five PNG row filters stay in bounds for rows ≤ 6 bytes and any bytes-per-pixel 1–8 |
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+cargo kani --lib -Z stubbing
+```
+
+Kani 0.68.0 (the latest release) bundles `nightly-2026-08-21`, which
+predates the stabilisation of `Vec::from_fn`; `src/lib.rs` enables that
+feature under `cfg(kani)` only.
+
+**Findings:** all nine harnesses verify. The first draft of
+`add_span_in_bounds` failed with "NaN on subtraction" because it allowed
+an infinite coverage weight; real weights are finite and at most 1 in
+magnitude, so that is a precondition rather than a bug, and the harness
+now states it.
+
+## Mutation testing (cargo-mutants)
+
+cargo-mutants changes one operator or function body at a time and checks
+that some test fails. It runs on the modules that see untrusted bytes
+first: `inflate.rs`, `xml.rs`, `image.rs`, `encoding.rs` and `lexer.rs`
+(832 mutants). `.cargo/mutants.toml` skips the Kani harnesses and
+git-ignored files.
+
+**Run it only in CI, never on a developer machine.** A mutant that stops a
+parser's cursor (for example `Lexer::bump` → `()`) turns a parse loop into
+one that pushes into a `Vec` forever. Local runs on a 16 GB Mac drove two
+mutated test processes to 40-80 GiB each and panicked the kernel three
+times (watchdog timeouts), and macOS does not enforce `ulimit -v`, so
+there is no safe local setting. The same rule applies to any other
+open-ended local run; cargo-fuzz keeps its default `-rss_limit_mb`. The
+weekly `mutants` job (8 shards) runs each test process under
+`prlimit --as=4294967296` (4 GiB, enforced by Linux, applied through the
+cargo runner so rustc is not limited), with `-j 1` and `--timeout 60`, so
+a runaway mutant dies quickly; an allocation failure counts as caught.
+The parse loops now also stop when their cursor stalls (see "Findings"),
+so these mutants fail tests instead of running away.
+
+### Score and findings
+
+| Run | Caught | Missed | Timeouts | Unviable | Score (caught + timeouts) / viable |
+|---|---|---|---|---|---|
+| Before new tests (all 5 modules) | 699 | 95 | 28 | 10 | 88.4% |
+| After new tests (`image`, `inflate`, `encoding`: 556 mutants; the `lexer` / `xml` shards were stopped, see above) | 526 | 22 | 0 | 8 | 96.0% |
+
+The weekly CI run is the authoritative score from now on (download the
+`mutants-shard-*` artifacts).
+
+Surviving mutants that mattered became tests (security and limit logic
+first): the exact `max_input_bytes`, `max_nodes` and `max_depth`
+boundaries; `MAX_IMAGE_PIXELS` itself (`4096 * 4096` → `4096 + 4096`
+survived); IHDR compression / filter / interlace fields, duplicate IHDR,
+zero dimensions and PLTE length; 1-, 2-, 4- and 16-bit sample scaling;
+the RGB `tRNS` color key; zlib CM / CINFO / check bits and gzip magic /
+method; dynamic DEFLATE block counts (HLIT 30, HDIST 30); a match
+reaching back to the first output byte (`>` → `>=` rejected valid
+streams); the predefined XML entities `&gt;`, `&quot;`, `&apos;`; signed
+exponents and numbers finite as `f64` but infinite as `f32`; CSS
+identifiers.
+
+The runaway lexer mutants also led to a library change: every loop whose
+only exit is a cursor moving forward (number and length lists, color
+components, transforms, path data, CSS selectors and media queries, the
+XML tokenizer and start tags) checks that the cursor advanced
+(`lexer::Progress`), and list loops cap their length by the input length.
+
+Remaining survivors, and why they stay:
+
+- Equivalent mutants: `|` → `^` when combining disjoint bit fields
+  (base64, Adler-32); deleting the `0..=143` arm of the fixed Huffman
+  table (the default arm gives the same length 8); `from > len` → `>=` in
+  the XML `find` helper (an empty tail finds nothing either way);
+  `> data.len()` → `>=` / `==` on the accumulated IDAT size, which can
+  never reach the input size; zero-size Adam7 passes, which contribute
+  nothing whichever way the filter goes; the duplicate-attribute scan
+  threshold, which only switches between two equivalent algorithms.
+- Checks backed by a later one: with `w == 0 || h == 0` weakened, a
+  zero-size image is still rejected when its `Pixmap` is built.
+- Not yet covered: the dynamic-Huffman code-length checks (repeat counts,
+  incomplete-code detection), which need hand-built dynamic DEFLATE
+  streams; they are exercised by the `.svgz` fixtures and the `parse` /
+  `png` fuzz targets, and remain candidates for future tests. Several
+  XML tokenizer survivors change only which error a malformed document
+  reports.

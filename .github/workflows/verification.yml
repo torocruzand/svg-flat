@@ -1,0 +1,138 @@
+# Heavy verification: long coverage-guided fuzzing and the slower tools
+# (see docs/verification.md). Quick versions of each run on every PR in
+# ci.yml. Actions are pinned by commit SHA, tools by exact version.
+name: Verification
+
+on:
+  schedule:
+    - cron: "41 4 * * 0"
+  # Changes to this workflow are validated on their PR with short runs.
+  pull_request:
+    paths: [.github/workflows/verification.yml]
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per cargo-fuzz target
+        default: "1200"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with ci.yml and fuzz-libfuzzer/rust-toolchain.toml.
+  NIGHTLY: nightly-2026-11-22
+  SHORT: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  libfuzzer:
+    name: cargo-fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    env:
+      # The prebuilt cargo-fuzz is a musl binary and would default to the
+      # musl target, which AddressSanitizer does not support.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, render, css, path_data, png, image_href, scene]
+    defaults:
+      run:
+        working-directory: fuzz-libfuzzer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Seed corpora (repository inputs and the resvg suite)
+        run: ./seed-corpora.sh
+      - name: Fuzz
+        run: |
+          cargo fuzz run --fuzz-dir . -O --target "$FUZZ_TARGET" "${{ matrix.target }}" "corpus/${{ matrix.target }}" -- \
+            -max_total_time="${{ github.event_name == 'pull_request' && '60' || github.event.inputs.fuzz_seconds || '1200' }}" \
+            -timeout=10 -rss_limit_mb=2048 -max_len=65536
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libfuzzer-artifacts-${{ matrix.target }}
+          path: fuzz-libfuzzer/artifacts
+
+  miri:
+    name: Miri (unit and API tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - run: cargo "+$NIGHTLY" miri setup
+      - run: cargo "+$NIGHTLY" miri test --lib
+      # The public-API tests (scene building, frame reuse). The other
+      # integration suites render large hostile documents and take hours
+      # under Miri; ASan, TSan and MSan cover them.
+      - name: API integration tests
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: cargo "+$NIGHTLY" miri test --test api
+
+  msan:
+    name: Sanitizer (memory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # MSan needs every byte of code instrumented: std is rebuilt, and the
+      # crate has no C dependencies, so nothing is left uninstrumented.
+      RUSTFLAGS: -Zsanitizer=memory -Zsanitizer-memory-track-origins
+      RUSTDOCFLAGS: -Zsanitizer=memory -Zsanitizer-memory-track-origins
+      SVG_FLAT_TEST_TIME_SCALE: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+
+  # cargo-mutants runs here only, never on a developer machine: a mutant
+  # that stops a parser's cursor can grow a Vec without bound, and local
+  # runs drove test processes to 40-80 GiB and panicked the host kernel
+  # three times (macOS does not enforce address-space limits).
+  mutants:
+    name: cargo-mutants (shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      # Every test process (not rustc) runs under a 4 GiB address-space
+      # limit that Linux enforces; a runaway mutant aborts on allocation
+      # failure, which counts as caught. Few malloc arenas keep the
+      # address space of the multi-threaded test harness small.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=4294967296 --
+      MALLOC_ARENA_MAX: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-mutants@27.1.0
+      # The parsers and decoders that see untrusted bytes first. A short PR
+      # run (validating this workflow) mutates only the encoding sniffer.
+      # Surviving mutants are reported in the artifact, not failed on; the
+      # score is tracked in docs/verification.md.
+      - name: Mutate
+        run: |
+          if [ "$SHORT" = true ]; then
+            files="--file src/encoding.rs"
+          else
+            files="--file src/inflate.rs --file src/xml.rs --file src/image.rs --file src/encoding.rs --file src/lexer.rs"
+          fi
+          # One job at a time and a short timeout so looping mutants die fast.
+          # Exit 2 = missed mutants, 3 = timeouts: both are results; anything
+          # else (such as a failing baseline) fails the job.
+          cargo mutants --no-shuffle --shard "${{ matrix.shard }}/8" -j 1 --timeout 60 $files \
+            || { rc=$?; [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out

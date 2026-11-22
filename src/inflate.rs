@@ -472,8 +472,9 @@ mod tests {
         let n = bad.len();
         bad[n - 5] ^= 0xff; // CRC
         assert!(gunzip(&bad, 100).is_err());
-        // Every single-byte corruption and every truncation must be handled.
-        for i in 0..GZ_SVG.len() {
+        // Every single-byte corruption and every truncation must be handled
+        // (a sample of them under Miri, which is ~1000x slower).
+        for i in (0..GZ_SVG.len()).step_by(if cfg!(miri) { 13 } else { 1 }) {
             for flip in [1u8, 0x80, 0xff] {
                 let mut m = GZ_SVG.to_vec();
                 m[i] ^= flip;
@@ -493,5 +494,83 @@ mod tests {
     fn checksums() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    /// Packs DEFLATE fields LSB-first; Huffman codes are given MSB-first.
+    #[derive(Default)]
+    struct BitWriter {
+        out: Vec<u8>,
+        n: u32,
+    }
+
+    impl BitWriter {
+        fn bits(&mut self, value: u32, count: u32) {
+            for k in 0..count {
+                if self.n.is_multiple_of(8) {
+                    self.out.push(0);
+                }
+                let last = self.out.len() - 1;
+                self.out[last] |= (((value >> k) & 1) as u8) << (self.n % 8);
+                self.n += 1;
+            }
+        }
+
+        fn code(&mut self, code: u32, len: u32) {
+            for k in (0..len).rev() {
+                self.bits((code >> k) & 1, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn match_may_reach_back_to_the_first_byte() {
+        // Fixed Huffman: literal 'a', then length 3 at distance 1 (equal to
+        // the output length so far, the furthest valid distance), then EOB.
+        let mut w = BitWriter::default();
+        w.bits(1, 1); // BFINAL
+        w.bits(1, 2); // BTYPE = fixed
+        w.code(0x30 + u32::from(b'a'), 8);
+        w.code(257 - 256, 7); // length 3
+        w.code(0, 5); // distance 1
+        w.code(0, 7); // end of block
+        assert_eq!(inflate(&w.out, 100).unwrap().0, b"aaaa");
+    }
+
+    #[test]
+    fn dynamic_block_counts_are_checked() {
+        let header = |hlit: u32, hdist: u32| {
+            let mut w = BitWriter::default();
+            w.bits(1, 1);
+            w.bits(2, 2); // BTYPE = dynamic
+            w.bits(hlit, 5);
+            w.bits(hdist, 5);
+            w.bits(0, 4);
+            w.bits(0, 3 * 4); // four zero code-length lengths: an empty code
+            w.out
+        };
+        let counts = Err(err("bad dynamic block counts"));
+        // 286 literal/length and 30 distance codes are the maxima.
+        assert_eq!(inflate(&header(30, 0), 100).map(|r| r.0), counts);
+        assert_eq!(inflate(&header(0, 30), 100).map(|r| r.0), counts);
+        assert_ne!(inflate(&header(29, 0), 100).map(|r| r.0), counts);
+        assert_ne!(inflate(&header(0, 29), 100).map(|r| r.0), counts);
+    }
+
+    #[test]
+    fn stream_headers_are_validated_field_by_field() {
+        let mut ok = GZ_SVG.to_vec();
+        assert!(gunzip(&ok, 100).is_ok());
+        for (i, v) in [(0, 0x1e), (1, 0x8a), (2, 7)] {
+            ok[i] = v;
+            assert!(gunzip(&ok, 100).is_err(), "gzip byte {i}");
+            ok[i] = GZ_SVG[i];
+        }
+        // zlib: CM must be 8, CINFO at most 7, and CMF/FLG a multiple of 31.
+        let empty_stored = [0x01, 0x00, 0x00, 0xff, 0xff, 0, 0, 0, 1];
+        let zlib = |cmf: u8, flg: u8| [&[cmf, flg][..], &empty_stored].concat();
+        assert_eq!(unzlib(&zlib(0x78, 0x01), 100).unwrap(), b"");
+        assert!(unzlib(&zlib(0x78, 0x02), 100).is_err()); // check bits
+        assert!(unzlib(&zlib(0x77, 0x09), 100).is_err()); // CM 7 (0x7709 % 31 == 0)
+        assert!(unzlib(&zlib(0x88, 0x1c), 100).is_err()); // CINFO 8 (0x881c % 31 == 0)
     }
 }

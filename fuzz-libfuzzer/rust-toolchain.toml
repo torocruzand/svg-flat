@@ -1,0 +1,5 @@
+# libFuzzer instrumentation needs nightly; pinned so CI and local runs agree.
+[toolchain]
+channel = "nightly-2026-11-22"
+components = ["rust-src", "llvm-tools-preview"]
+profile = "minimal"
