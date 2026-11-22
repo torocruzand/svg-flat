@@ -282,6 +282,33 @@ fn filter_kernels_observe_cancellation() {
     });
 }
 
+/// Filters on rotated, skewed or mirrored elements render their content
+/// again in filter space: hostile transforms and deep nesting of such
+/// filters stay bounded.
+#[test]
+fn filter_space_rendering_is_bounded() {
+    let f = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e9" y="-1e9" width="2e9" height="2e9"><feGaussianBlur stdDeviation="3"/><feOffset dx="5"/></filter>"#;
+    let nested = format!(
+        "{}<rect width=\"50\" height=\"50\" fill=\"red\"/>{}",
+        (0..100)
+            .map(|i| format!(r#"<g transform="rotate({})" filter="url(#f)">"#, 7 * i))
+            .collect::<String>(),
+        "</g>".repeat(100)
+    );
+    for body in [
+        r#"<g transform="rotate(33) scale(1e6)"><rect width="1" height="1" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="rotate(33) scale(1e-30)"><rect width="1e30" height="1e30" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="skewX(89.999)"><rect width="10" height="10" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="scale(-3e38 1)"><rect width="10" height="10" filter="url(#f)"/></g>"#.to_string(),
+        nested,
+    ] {
+        let s =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs>{f}</defs>{body}</svg>"#);
+        let doc = SvgDocument::parse(&s).unwrap();
+        timed(|| doc.render_rgba(256, 256, Color::BLACK));
+    }
+}
+
 /// Primitives whose results nothing reads are not computed: 60 unused
 /// full-size convolutions cost nothing.
 #[test]
