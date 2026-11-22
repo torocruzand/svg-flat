@@ -2280,3 +2280,19 @@ fn conditional_attributes_on_the_root() {
     assert_eq!(px(&render(&svg(r#"requiredExtensions="x""#), 1, 1), 0, 0)[3], 0);
     assert_eq!(px(&render(&svg(""), 1, 1), 0, 0)[3], 255);
 }
+
+#[test]
+fn symbol_x_and_y_position_its_viewport() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10"><symbol id="s" x="4" y="4" width="2" height="2" overflow="hidden">
+            <rect width="10" height="10" fill="lime"/></symbol><use href="#s" x="1"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 4), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 6, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 4, 4)[3], 0);
+    assert_eq!(px(&pm, 7, 5)[3], 0);
+}
