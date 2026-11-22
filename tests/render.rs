@@ -2259,3 +2259,17 @@ fn style_type_is_case_insensitive() {
     assert_eq!(px(&pm, 0, 0), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 1, 0), [255, 0, 0, 255]);
 }
+
+#[test]
+fn switch_chooses_a_display_none_child() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="1" height="1"><switch>
+            <rect width="1" height="1" fill="red" display="none"/>
+            <rect width="1" height="1" fill="red"/></switch></svg>"##
+        ),
+        1,
+        1,
+    );
+    assert_eq!(px(&pm, 0, 0), [0, 0, 0, 0]);
+}

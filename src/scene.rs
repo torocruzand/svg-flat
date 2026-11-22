@@ -2458,10 +2458,13 @@ impl Builder<'_, '_> {
                 depth: depth + 1,
             }),
             "switch" => {
-                // The first direct child whose conditions pass is rendered.
-                if let Some(child) = doc.element_children(id).find(|&c| {
-                    is_renderable(doc.name(c)) && doc.prop(c, "display") != Some("none") && self.conditions_pass(c)
-                }) {
+                // The first direct child whose conditions pass is rendered;
+                // `display: none` does not take part in the choice, so such
+                // a child is chosen and renders nothing.
+                if let Some(child) = doc
+                    .element_children(id)
+                    .find(|&c| is_renderable(doc.name(c)) && self.conditions_pass(c))
+                {
                     stack.push(Task::Node {
                         id: child,
                         parent: Rc::new(style),
