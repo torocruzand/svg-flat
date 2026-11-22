@@ -171,3 +171,9 @@ Also:
   and test fixtures under `tests/`.
 - Do not add telemetry, network access, file-system access, or `std::process`
   use to the library.
+- Do not run cargo-mutants (or any other open-ended, unbounded-memory run)
+  on a developer machine: it runs only in the weekly CI workflow. A
+  mutant that stops a parser's cursor grows a `Vec` without bound; local
+  runs drove test processes to 40-80 GiB and panicked a 16 GB Mac's kernel
+  three times, and macOS does not enforce `ulimit -v`. cargo-fuzz keeps
+  its default `-rss_limit_mb`. See `docs/verification.md`.

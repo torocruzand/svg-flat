@@ -17,6 +17,7 @@ dependency graph (and none are counted by the unsafe-code check).
 | MemorySanitizer | whole test suite, std rebuilt | — | yes |
 | cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
 | Kani 0.68.0 | 9 bounded proofs of small critical functions | yes (~30 s of proving) | — |
+| cargo-mutants 27.1.0 | mutation testing of the parsers and decoders | — (CI only, never locally) | 8 shards |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -190,3 +191,72 @@ feature under `cfg(kani)` only.
 an infinite coverage weight; real weights are finite and at most 1 in
 magnitude, so that is a precondition rather than a bug, and the harness
 now states it.
+
+## Mutation testing (cargo-mutants)
+
+cargo-mutants changes one operator or function body at a time and checks
+that some test fails. It runs on the modules that see untrusted bytes
+first: `inflate.rs`, `xml.rs`, `image.rs`, `encoding.rs` and `lexer.rs`
+(832 mutants). `.cargo/mutants.toml` skips the Kani harnesses and
+git-ignored files.
+
+**Run it only in CI, never on a developer machine.** A mutant that stops a
+parser's cursor (for example `Lexer::bump` → `()`) turns a parse loop into
+one that pushes into a `Vec` forever. Local runs on a 16 GB Mac drove two
+mutated test processes to 40-80 GiB each and panicked the kernel three
+times (watchdog timeouts), and macOS does not enforce `ulimit -v`, so
+there is no safe local setting. The same rule applies to any other
+open-ended local run; cargo-fuzz keeps its default `-rss_limit_mb`. The
+weekly `mutants` job (8 shards) runs each test process under
+`prlimit --as=4294967296` (4 GiB, enforced by Linux, applied through the
+cargo runner so rustc is not limited), with `-j 1` and `--timeout 60`, so
+a runaway mutant dies quickly; an allocation failure counts as caught.
+The parse loops now also stop when their cursor stalls (see "Findings"),
+so these mutants fail tests instead of running away.
+
+### Score and findings
+
+| Run | Caught | Missed | Timeouts | Unviable | Score (caught + timeouts) / viable |
+|---|---|---|---|---|---|
+| Before new tests (all 5 modules) | 699 | 95 | 28 | 10 | 88.4% |
+| After new tests (`image`, `inflate`, `encoding`: 556 mutants; the `lexer` / `xml` shards were stopped, see above) | 526 | 22 | 0 | 8 | 96.0% |
+
+The weekly CI run is the authoritative score from now on (download the
+`mutants-shard-*` artifacts).
+
+Surviving mutants that mattered became tests (security and limit logic
+first): the exact `max_input_bytes`, `max_nodes` and `max_depth`
+boundaries; `MAX_IMAGE_PIXELS` itself (`4096 * 4096` → `4096 + 4096`
+survived); IHDR compression / filter / interlace fields, duplicate IHDR,
+zero dimensions and PLTE length; 1-, 2-, 4- and 16-bit sample scaling;
+the RGB `tRNS` color key; zlib CM / CINFO / check bits and gzip magic /
+method; dynamic DEFLATE block counts (HLIT 30, HDIST 30); a match
+reaching back to the first output byte (`>` → `>=` rejected valid
+streams); the predefined XML entities `&gt;`, `&quot;`, `&apos;`; signed
+exponents and numbers finite as `f64` but infinite as `f32`; CSS
+identifiers.
+
+The runaway lexer mutants also led to a library change: every loop whose
+only exit is a cursor moving forward (number and length lists, color
+components, transforms, path data, CSS selectors and media queries, the
+XML tokenizer and start tags) checks that the cursor advanced
+(`lexer::Progress`), and list loops cap their length by the input length.
+
+Remaining survivors, and why they stay:
+
+- Equivalent mutants: `|` → `^` when combining disjoint bit fields
+  (base64, Adler-32); deleting the `0..=143` arm of the fixed Huffman
+  table (the default arm gives the same length 8); `from > len` → `>=` in
+  the XML `find` helper (an empty tail finds nothing either way);
+  `> data.len()` → `>=` / `==` on the accumulated IDAT size, which can
+  never reach the input size; zero-size Adam7 passes, which contribute
+  nothing whichever way the filter goes; the duplicate-attribute scan
+  threshold, which only switches between two equivalent algorithms.
+- Checks backed by a later one: with `w == 0 || h == 0` weakened, a
+  zero-size image is still rejected when its `Pixmap` is built.
+- Not yet covered: the dynamic-Huffman code-length checks (repeat counts,
+  incomplete-code detection), which need hand-built dynamic DEFLATE
+  streams; they are exercised by the `.svgz` fixtures and the `parse` /
+  `png` fuzz targets, and remain candidates for future tests. Several
+  XML tokenizer survivors change only which error a malformed document
+  reports.

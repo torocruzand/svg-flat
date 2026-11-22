@@ -90,3 +90,49 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
       - run: cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+
+  # cargo-mutants runs here only, never on a developer machine: a mutant
+  # that stops a parser's cursor can grow a Vec without bound, and local
+  # runs drove test processes to 40-80 GiB and panicked the host kernel
+  # three times (macOS does not enforce address-space limits).
+  mutants:
+    name: cargo-mutants (shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      # Every test process (not rustc) runs under a 4 GiB address-space
+      # limit that Linux enforces; a runaway mutant aborts on allocation
+      # failure, which counts as caught. Few malloc arenas keep the
+      # address space of the multi-threaded test harness small.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=4294967296 --
+      MALLOC_ARENA_MAX: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-mutants@27.1.0
+      # The parsers and decoders that see untrusted bytes first. A short PR
+      # run (validating this workflow) mutates only the encoding sniffer.
+      # Surviving mutants are reported in the artifact, not failed on; the
+      # score is tracked in docs/verification.md.
+      - name: Mutate
+        run: |
+          if [ "$SHORT" = true ]; then
+            files="--file src/encoding.rs"
+          else
+            files="--file src/inflate.rs --file src/xml.rs --file src/image.rs --file src/encoding.rs --file src/lexer.rs"
+          fi
+          # One job at a time and a short timeout so looping mutants die fast.
+          # Exit 2 = missed mutants, 3 = timeouts: both are results; anything
+          # else (such as a failing baseline) fails the job.
+          cargo mutants --no-shuffle --shard "${{ matrix.shard }}/8" -j 1 --timeout 60 $files \
+            || { rc=$?; [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out
