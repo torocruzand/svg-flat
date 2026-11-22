@@ -34,6 +34,7 @@ pub struct Path {
 
 /// Error produced by the strict path data parser.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PathError {
     /// Byte offset of the offending input.
     pub position: usize,

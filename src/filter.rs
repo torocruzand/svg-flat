@@ -77,6 +77,7 @@ impl FilterPrimitive {
 
 /// A primitive input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilterInput {
     /// The element's rendering.
     SourceGraphic,
@@ -89,6 +90,7 @@ pub enum FilterInput {
 /// `feComposite` operators.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[expect(missing_docs, reason = "operator names follow the SVG keywords")]
+#[non_exhaustive]
 pub enum CompositeOp {
     Over,
     In,

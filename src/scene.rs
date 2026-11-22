@@ -448,6 +448,7 @@ pub struct LayerCommand {
 /// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[expect(missing_docs, reason = "the variant names are the CSS keywords")]
+#[non_exhaustive]
 pub enum BlendMode {
     #[default]
     Normal,

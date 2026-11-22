@@ -23,6 +23,7 @@ pub enum LineCap {
 
 /// Shape used where two segments meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum LineJoin {
     /// Sharp corner, falling back to bevel beyond the miter limit.
     #[default]
