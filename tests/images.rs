@@ -158,3 +158,142 @@ fn image_bombs_and_recursion_are_bounded() {
     let _ = SvgDocument::parse(&s).unwrap().render_rgba(256, 256, Color::BLACK);
     assert!(t.elapsed() < common::time_bound(), "{:?}", t.elapsed());
 }
+
+/// Number of raster image draws in a flattened scene.
+fn image_draws(scene: &svg_flat::VectorScene) -> usize {
+    scene
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, svg_flat::SceneCommand::Image(_)))
+        .count()
+}
+
+/// `n` `<image>` elements; element `i` draws PNG `pngs[i % pngs.len()]`.
+fn image_doc(pngs: &[Vec<u8>], n: usize) -> SvgDocument {
+    let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">"#);
+    for i in 0..n {
+        let png = &pngs[i % pngs.len()];
+        write!(
+            s,
+            r#"<image width="8" height="8" href="data:image/png;base64,{}"/>"#,
+            b64(png)
+        )
+        .unwrap();
+    }
+    s.push_str("</svg>");
+    SvgDocument::parse(&s).unwrap()
+}
+
+/// A 64 x 64 PNG (16 KiB decoded) whose first pixel encodes `seed`.
+fn png_64(seed: u8) -> Vec<u8> {
+    let mut data = vec![255u8; 64 * 64 * 4];
+    data[0] = seed;
+    svg_flat::Pixmap::from_rgba(64, 64, data).unwrap().encode_png()
+}
+
+#[test]
+fn image_byte_budget_bounds_distinct_images() {
+    use svg_flat::{RenderLimits, RenderOptions};
+    let pngs: Vec<Vec<u8>> = (0..8).map(png_64).collect();
+    // A fresh document each time: cached images skip the decode transient.
+    let flatten = |bytes: usize| {
+        let doc = image_doc(&pngs, 8);
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(bytes));
+        image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &opts))
+    };
+    assert_eq!(flatten(usize::MAX), 8);
+    // Decoding needs the 16 KiB output plus the stored scanlines
+    // (64 * 257 bytes) at once; each kept image retains 16 KiB. With five
+    // images' worth of budget, the fourth no longer fits beside three.
+    assert_eq!(flatten(5 * 16384), 3);
+    assert_eq!(flatten(16384 + 64 * 257 - 1), 0);
+    assert_eq!(flatten(0), 0);
+}
+
+#[test]
+fn image_byte_budget_counts_one_image_once() {
+    use svg_flat::{RenderLimits, RenderOptions};
+    // One PNG drawn by 50 elements (and through `<use>`) costs one decode.
+    let png = png_64(7);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64">
+          <image id="a" width="8" height="8" href="data:image/png;base64,{0}"/>
+          {1}
+        </svg>"#,
+        b64(&png),
+        r##"<use href="#a"/>"##.repeat(49)
+    );
+    let doc = SvgDocument::parse(&svg).unwrap();
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(16384 + 64 * 257));
+    assert_eq!(image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &opts)), 50);
+}
+
+fn first_image(scene: &svg_flat::VectorScene) -> std::sync::Arc<svg_flat::Pixmap> {
+    scene
+        .commands()
+        .iter()
+        .find_map(|c| match c {
+            svg_flat::SceneCommand::Image(i) => Some(i.image.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn identical_image_data_decodes_once_per_document() {
+    use svg_flat::{RenderLimits, RenderOptions};
+    // 50 elements with the same href: one decode, counted once, and the
+    // same pixels are reused by the next frame.
+    let doc = image_doc(&[png_64(3)], 50);
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(16384 + 64 * 257));
+    let a = doc.flatten_with_options(64, 64, Color::BLACK, &opts);
+    let b = doc.flatten_with_options(64, 64, Color::BLACK, &opts);
+    assert_eq!((image_draws(&a), image_draws(&b)), (50, 50));
+    assert!(std::sync::Arc::ptr_eq(&first_image(&a), &first_image(&b)));
+}
+
+#[test]
+fn refused_or_cancelled_images_are_not_cached() {
+    use std::sync::atomic::AtomicBool;
+    use svg_flat::{RenderLimits, RenderOptions};
+    let doc = image_doc(&[png_64(9)], 2);
+    let none = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(0));
+    assert_eq!(image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &none)), 0);
+    let flag = AtomicBool::new(true);
+    let cancelled = RenderOptions::default().cancel(Some(&flag));
+    assert_eq!(
+        image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &cancelled)),
+        0
+    );
+    assert_eq!(image_draws(&doc.flatten(64, 64, Color::BLACK)), 2);
+}
+
+/// Audit L2: SVG images nested in a document share its decoded-image
+/// budget and its element-visit budget instead of getting fresh limits.
+#[test]
+fn nested_svg_images_share_the_parent_budgets() {
+    use svg_flat::{ParseOptions, RenderLimits, RenderOptions};
+    let inner = |seed: u8| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{}"/></svg>"#,
+            b64(&png_64(seed))
+        )
+    };
+    let outer = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><image width="8" height="8" href="data:image/svg+xml;base64,{}"/><image x="8" width="8" height="8" href="data:image/svg+xml;base64,{}"/></svg>"#,
+        b64(inner(1).as_bytes()),
+        b64(inner(2).as_bytes())
+    );
+    // A fresh document each time: cached pixels skip the decode transient.
+    let draws = |limits: RenderLimits| {
+        let doc = SvgDocument::parse(&outer).unwrap();
+        image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &RenderOptions::default().limits(limits)))
+    };
+    assert_eq!(draws(RenderLimits::default()), 2);
+    // Room for one decode (16 KiB of pixels plus 64 * 257 scanline bytes):
+    // the second nested document finds the budget spent.
+    assert_eq!(draws(RenderLimits::default().max_image_bytes(16384 + 64 * 257)), 1);
+    // A visit budget too small for the nested documents draws neither.
+    let small = SvgDocument::parse_with_options(&outer, &ParseOptions::default().max_expanded_nodes(3)).unwrap();
+    assert_eq!(image_draws(&small.flatten(64, 64, Color::BLACK)), 0);
+}

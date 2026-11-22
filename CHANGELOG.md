@@ -6,17 +6,78 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Security
-- `max_css_work` now charges every compound selector test, including
-  those nested in `:not()`, `:is()` and `:where()`. Before, nested
-  compounds were free, so one rule could make parsing take seconds per
-  thousand elements (audit H2). Selectors with more than 1024 compounds
-  in all, nested ones included, are skipped.
+### Security (phase 18)
 - `feConvolveMatrix` no longer panics when the kernel sum overflows or a
   kernel, divisor or bias value is huge, infinite or NaN (audit C1). An
   overflowing kernel sum now falls back to a divisor of 1, like a zero
   sum, and every output channel is finite and in range. `f32::clamp` and
   `f64::clamp` are banned in the crate in favour of a panic-free helper.
+- Decoded images share a byte budget per document build: new
+  `RenderLimits::max_image_bytes` (default 256 MiB, nested SVG images
+  included). PNG sizes are charged from the header before inflating, and
+  identical `data:` URIs are decoded once. A PNG decodes only if its
+  peak (RGBA output plus inflated scanlines, known from the header) fits
+  the remaining budget; the decoded pixels stay charged. Nested SVG
+  images share the parent's image budget and element-visit budget
+  (audit L2). Twenty-four copies of a 4096² PNG in a 20 KB `.svgz`
+  previously held 1.7 GB.
+- Filter primitives poll the cancel flag every 16 rows, and primitives
+  whose results the output never reads are skipped. A chain of 63
+  full-size `feConvolveMatrix` primitives used to ignore cancellation for
+  15 s per megapixel; it now stops within milliseconds.
+- `max_css_work` now charges every compound selector test, including
+  those nested in `:not()`, `:is()` and `:where()`. Before, nested
+  compounds were free, so one rule could make parsing take seconds per
+  thousand elements (audit H2). Selectors with more than 1024 compounds
+  in all, nested ones included, are skipped.
+- Fills, strokes, clip shapes, `stroke::stroke_to_path` and `<textPath>`
+  stop flattening once a path exceeds twice `max_path_edges` points,
+  instead of flattening it completely and then discarding it: a 61 KB
+  `.svgz` path peaked at 711 MB, now 119 MB. New
+  `Path::flatten_culled_limited` gives hosts the same bound.
+- Layers count against `RenderLimits::max_scene_commands` in the scene
+  builder and the rasterizer, as the README always said: empty filtered
+  groups multiplied by `<use>` produced 100k layers and no draws.
+- New `RenderLimits::max_pixel_work` (default 2³², about ten seconds on a
+  laptop) bounds render time without a cancel flag: draws, layers, clip
+  shapes and filters (weighted per primitive) are charged, and the rest
+  of the scene is dropped once it is spent. A 1.3 KB document of one
+  million full-canvas draws took an estimated 43 minutes at 1024²; it now
+  stops after about 11 s.
+
+### Added (phase 18)
+- XML namespace prefixes are resolved against `xmlns` / `xmlns:*`
+  declarations: `svg:rect` under `xmlns:svg` is SVG, elements bound to
+  another namespace are not rendered, any prefix bound to XLink works as
+  `xlink:`, and `xlink:` or `svg:` prefixes bound elsewhere are not
+  references. Documents without declarations behave as before. Entities
+  are still never expanded.
+- `mix-blend-mode: plus-lighter`: premultiplied source and backdrop are
+  added and clamped, alpha included. New `BlendMode::PlusLighter`
+  (`feBlend` keeps rejecting it, as the Filter Effects spec requires).
+
+### Performance (phase 18)
+- Decoded `data:` images (and parsed SVG images) are cached per document
+  and reused by later flattens; each build still charges their pixels to
+  `max_image_bytes`. Re-flattening a document with a 4096² PNG went from
+  128 ms to 42 µs per frame.
+- The scanline rasterizer merges newly active edges into the sorted
+  crossing list instead of re-sorting it, and lets the insertion sort
+  repair more reordering before falling back (still linear per
+  sub-scanline). Output is byte-identical; the stroked icon benchmark
+  renders 16% faster (779 → 655 µs) and the resvg suite 10-13% faster.
+
+### Fixed (phase 18)
+- Filters on rotated, skewed or mirrored elements run in filter space
+  (the element's user space scaled by the transform's axis lengths) and
+  the result is drawn back through the remaining transform, as resvg and
+  browsers do. Offsets, blurs, lighting and subregions used to follow the
+  device axes: 12 more resvg reference tests match.
+- Filtered elements whose filter region exceeds `MAX_FILTER_PIXELS`
+  (4096², reached by full-canvas filters at 4096 px outputs and above)
+  or the filter memory budget are filtered at reduced resolution (the
+  layer averaged down by an integer factor, upsampled afterwards) instead
+  of disappearing.
 
 ## [0.1.0] - unreleased
 

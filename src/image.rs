@@ -132,6 +132,36 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [
 /// malformed, unsupported or oversized images.
 #[must_use]
 pub fn decode_png(data: &[u8]) -> Option<Pixmap> {
+    decode_png_within(data, usize::MAX).ok()
+}
+
+/// Why [`decode_png_within`] produced no image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PngError {
+    /// Malformed, unsupported or over [`MAX_IMAGE_PIXELS`]: no budget
+    /// would ever decode it.
+    Invalid,
+    /// Valid so far, but decoding needs more than the byte budget allowed.
+    OverBudget,
+}
+
+/// The bytes decoding a `w` × `h` PNG allocates at its peak: the RGBA
+/// output plus the inflated scanlines (`raw_bytes`), which are alive at the
+/// same time.
+pub(crate) fn decode_cost(w: usize, h: usize, raw_bytes: usize) -> usize {
+    w.saturating_mul(h).saturating_mul(4).saturating_add(raw_bytes)
+}
+
+/// Like [`decode_png`], but refuses (before inflating anything) an image
+/// whose IHDR-declared size needs more than `max_bytes` (see
+/// [`decode_cost`]). The size is known from the header, so a hostile file
+/// costs only its compressed bytes when it is refused.
+pub(crate) fn decode_png_within(data: &[u8], max_bytes: usize) -> Result<Pixmap, PngError> {
+    decode_png_inner(data, max_bytes).ok_or(PngError::Invalid)?
+}
+
+/// `None` when invalid; `Some(Err(OverBudget))` when refused for budget.
+fn decode_png_inner(data: &[u8], max_bytes: usize) -> Option<Result<Pixmap, PngError>> {
     const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut rest = data.strip_prefix(&SIG)?;
     let mut ihdr: Option<(u32, u32, u8, u8, u8)> = None;
@@ -219,6 +249,9 @@ pub fn decode_png(data: &[u8]) -> Option<Pixmap> {
         .filter(|p| p.4 > 0 && p.5 > 0)
         .map(|p| p.5 * (1 + row_bytes(p.4)))
         .sum();
+    if decode_cost(w, h, expected) > max_bytes {
+        return Some(Err(PngError::OverBudget));
+    }
     let raw = inflate::unzlib(&idat, expected).ok()?;
     if raw.len() != expected {
         return None;
@@ -248,7 +281,7 @@ pub fn decode_png(data: &[u8]) -> Option<Pixmap> {
             core::mem::swap(&mut prev, &mut cur);
         }
     }
-    Pixmap::from_rgba(w as u32, h as u32, out)
+    Pixmap::from_rgba(w as u32, h as u32, out).map(Ok)
 }
 
 fn unfilter(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Option<()> {
@@ -492,6 +525,24 @@ mod tests {
         assert!(decode_png(&png(4096, 4096, 1, 0, &raw(4096, 4096), &[])).is_some());
         assert!(decode_png(&png(4097, 4096, 1, 0, &raw(4097, 4096), &[])).is_none());
         assert!(decode_png(&png(100_000, 100_000, 1, 0, &raw(1, 1), &[])).is_none());
+    }
+
+    #[test]
+    fn png_budget_is_checked_before_inflating() {
+        // 64 x 64 1-bit grey: 16 KiB of RGBA plus 64 * 9 raw bytes.
+        let raw = vec![0u8; 64 * 9];
+        let file = png(64, 64, 1, 0, &raw, &[]);
+        let cost = decode_cost(64, 64, raw.len());
+        assert_eq!(cost, 64 * 64 * 4 + 64 * 9);
+        assert!(decode_png_within(&file, cost).is_ok());
+        assert_eq!(decode_png_within(&file, cost - 1).err(), Some(PngError::OverBudget));
+        // A truncated zlib stream is refused for budget without inflating:
+        // the header alone decides.
+        let mut broken = png(64, 64, 1, 0, &[], &[]);
+        assert_eq!(decode_png_within(&broken, 1).err(), Some(PngError::OverBudget));
+        assert_eq!(decode_png_within(&broken, usize::MAX).err(), Some(PngError::Invalid));
+        broken.truncate(8);
+        assert_eq!(decode_png_within(&broken, 1).err(), Some(PngError::Invalid));
     }
 }
 

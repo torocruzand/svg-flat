@@ -151,6 +151,47 @@ fn repeated_flattens_share_geometry_and_stops() {
 }
 
 #[test]
+fn repeated_flattens_decode_images_once_within_the_budget() {
+    let png = Pixmap::from_rgba(64, 64, vec![90; 64 * 64 * 4]).unwrap().encode_png();
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in png.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &v)| n | (v as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            b64.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    let doc = SvgDocument::parse(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{b64}"/></svg>"#
+    ))
+    .unwrap();
+    let image = |opts: &svg_flat::RenderOptions<'_>| {
+        doc.flatten_with_options(8, 8, Color::BLACK, opts)
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::Image(i) => Some(Arc::clone(&i.image)),
+                _ => None,
+            })
+    };
+    let opts = svg_flat::RenderOptions::default();
+    let first = image(&opts).unwrap();
+    assert_eq!(first.width(), 64);
+    // A later frame reuses the decoded pixels instead of inflating again.
+    assert!(Arc::ptr_eq(&first, &image(&opts).unwrap()));
+    // Cached pixels still count against each build's budget.
+    let tight = opts.limits(RenderLimits::default().max_image_bytes(64 * 64 * 4 - 1));
+    assert!(image(&tight).is_none());
+}
+
+#[test]
 fn flatten_into_reuses_and_bounds_the_command_list() {
     let doc = SvgDocument::parse(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="4" height="4"/><circle cx="6" cy="6" r="2"/></svg>"#,

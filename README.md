@@ -64,9 +64,9 @@ for cmd in scene.commands() {
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
 | Filters | `filter` with `url()` chains and CSS functions (`blur`, `drop-shadow`, `grayscale`, `sepia`, `saturate`, `hue-rotate`, `invert`, `opacity`, `brightness`, `contrast`); `feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite` (incl. `arithmetic`), `feMerge`, `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`, `feConvolveMatrix`, `feDisplacementMap`, `feDiffuseLighting`, `feSpecularLighting` (`feDistantLight`, `fePointLight`, `feSpotLight`), `feImage` (local elements and `data:` images); `filterUnits`, `primitiveUnits`, subregions, named results, `color-interpolation-filters` |
-| Compositing | `mix-blend-mode` (all 16 modes), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
+| Compositing | `mix-blend-mode` (all 16 blend modes and `plus-lighter`), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 | Rasterizer | Anti-aliased scanline fills, premultiplied 16-bit layers. Opt-in multithreading on `std` only (`RenderOptions::threads`): bands of rows, output identical for every thread count, limits shared by all threads. |
-| Scenes and frames | Build a `VectorScene` by hand (`push_fill`, `push_stroke`, `push_layer`, `pop_layer`, `push_document` to embed an SVG at a transform) under the same limits as documents. For animation or GPU hosts: per-document geometry and gradient caches with stable `PathId` / `GradientId`, `flatten_into` and `Rasterizer::render_into` reuse memory every frame. `Color::oklch` / `Color::oklab`. |
+| Scenes and frames | Build a `VectorScene` by hand (`push_fill`, `push_stroke`, `push_layer`, `pop_layer`, `push_document` to embed an SVG at a transform) under the same limits as documents. For animation or GPU hosts: per-document geometry, gradient and decoded-image caches with stable `PathId` / `GradientId`, `flatten_into` and `Rasterizer::render_into` reuse memory every frame. `Color::oklch` / `Color::oklab`. |
 
 **Not supported (yet):** external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
 (`:hover`, `:focus`, …; rules using them are skipped).
@@ -148,11 +148,12 @@ fractions, and `textPath` text is always horizontal.
 | Stack overflow | The XML parser, validator and renderer don't recurse per nesting level, so deep documents render on small thread stacks. Nesting depth, including through references, is capped by `max_depth` as a resource bound. |
 | External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes`. CRC-32 is verified and Huffman tables are validated strictly. |
-| Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work`, a 16 KiB value cap |
-| Geometry blow-up | Off-screen culling before flattening, per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
+| Attribute and CSS floods | `max_attributes`, indexed selector matching, `max_css_work` (every compound tried costs a unit, including those inside `:is()` / `:not()`), a 16 KiB value cap |
+| Geometry blow-up | Off-screen culling before flattening, flattening that stops at the per-path edge budget, stroke point budget with graceful degradation, dash and gradient-stop caps |
+| Image bombs | PNG sizes are read from the header before decompressing; decoded images share `max_image_bytes` per document build (nested SVG images included); identical `data:` URIs decode once |
 | Layer memory | Layers sized to their bounding box, `RenderLimits::{max_layer_depth, max_layer_bytes}`; spare layers kept by a `Rasterizer` count against the same budget |
 | Hand-built scenes | `push_*` methods count draws and layers against `max_scene_commands` and cap nesting at `MAX_LAYER_NESTING`; the rasterizer enforces `max_scene_commands` on any command list |
-| Render time | Cooperative cancellation: `RenderOptions::cancel`, which also stops every rasterizer thread. Clip work tracks each clip shape's own area. |
+| Render time | `RenderLimits::max_pixel_work` bounds the pixel work of a render (draws, layers, clip shapes, filters weighted per primitive) without any host help; cooperative cancellation (`RenderOptions::cancel`) is checked while building the scene, between draws, every 32 rows of a fill and every 16 rows of a filter primitive, and stops every rasterizer thread. Parsing has no cancel flag: its limits bound it (well under a second at the defaults). |
 | Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change; one overflow found by libFuzzer is fixed. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
@@ -160,11 +161,31 @@ All limits are configurable through `ParseOptions` and `RenderLimits`. See
 
 ## Limits
 
-Parsing and rendering never read files, open sockets or run longer or
-allocate more than these bounds allow (wall-clock time is bounded by the
-host through `RenderOptions::cancel`). Parsing can't be cancelled: its
-time is bounded only by the limits below, stylesheet matching by
-`max_css_work`. The defaults suit untrusted input on a desktop or server:
+Parsing and rendering never read files or open sockets, and every loop,
+allocation and recursion driven by the input is bounded by the limits
+below (render time by `max_pixel_work`; set `RenderOptions::cancel` for a
+tighter, wall-clock deadline). The defaults suit untrusted input on a
+desktop or server. With them, one parse plus render of a hostile document
+can still use a few GiB at peak (layers and filter buffers up to 1 GiB,
+decoded images 256 MiB, path data and the parsed tree roughly 10-16× the
+64 MiB input) and about ten seconds of CPU. Constrained hosts should
+lower them, for example:
+
+```rust
+use svg_flat::{ParseOptions, RenderLimits, RenderOptions};
+
+let parse = ParseOptions::default()
+    .max_input_bytes(4 << 20)
+    .max_nodes(100_000)
+    .max_expanded_nodes(1_000_000);
+let limits = RenderLimits::default()
+    .max_layer_bytes(128 << 20)
+    .max_image_bytes(32 << 20)
+    .max_scene_commands(100_000)
+    .max_pixel_work(1 << 29);
+let render = RenderOptions::default().limits(limits);
+# let _ = (parse, render);
+```
 
 | Limit | Default | Exceeding it |
 |---|---|---|
@@ -175,11 +196,15 @@ time is bounded only by the limits below, stylesheet matching by
 | `ParseOptions::max_attributes` | 1024 per element | `SvgError::TooManyAttributes` |
 | `ParseOptions::max_css_work` | 50,000,000 matching steps (one per compound selector tested, nested `:not()` / `:is()` ones included) | `SvgError::StyleTooComplex` |
 | `RenderLimits::max_scene_commands` | 1,000,000 draws and layers | the rest of the document is dropped; `push_*` returns `SvgError::SceneCommandLimit` |
-| `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
+| `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke (flattening stops at twice as many points) | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
 | `RenderLimits::max_layer_depth` | 64 layers allocated at once | deeper layers are applied to each draw directly |
-| `RenderLimits::max_layer_bytes` | 1 GiB of layer and clip buffers | as above |
+| `RenderLimits::max_layer_bytes` | 1 GiB of layer, clip and filter buffers | as above; filters run at reduced resolution |
+| `RenderLimits::max_image_bytes` | 256 MiB of decoded image pixels per document build | later images are not drawn |
+| `RenderLimits::max_pixel_work` | 2³² pixel-work units (about ten seconds on a laptop) | the rest of the scene is dropped |
 | `raster::MAX_PIXELS` | 8192 × 8192 output pixels | `SvgError::InvalidSize` |
 | `image::MAX_IMAGE_PIXELS` | 4096 × 4096 per embedded image | the image is not drawn |
+| `filter::MAX_FILTER_PIXELS` | 4096 × 4096 filter working area | the filter runs at reduced resolution |
+| `filter::MAX_PRIMITIVES` | 64 primitives per filter chain | the element is not drawn |
 | `scene::MAX_GRADIENT_STOPS` | 1024 per gradient | later stops are ignored |
 | `raster::MAX_THREADS` | 64 rasterizer threads | clamped |
 
@@ -232,8 +257,8 @@ UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images
   comparison with another renderer.
 - **Reference suite**: `examples/reference_suite.rs` compares renders with
   the reference images of the [resvg test suite](https://github.com/linebender/resvg/tree/main/crates/resvg/tests);
-  a weekly workflow runs it (no panics or hangs). 1280 of 1754 tests match
-  (1303 of 1798 with `--lenient-cycles`), 91% of the non-text tests; the
+  a weekly workflow runs it (no panics or hangs). 1294 of 1754 tests match
+  (1317 of 1798 with `--lenient-cycles`); the
   remaining mismatches are listed in `docs/ARCHITECTURE.md`.
 - **Differential testing against resvg**: [`tools/compare-resvg`](https://github.com/torocruzand/svg-flat/blob/main/tools/compare-resvg/README.md)
   renders any set of SVG files with svg-flat and with resvg and writes a

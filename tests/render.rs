@@ -2492,3 +2492,140 @@ fn marker_percentages_refer_to_the_viewport() {
     assert_eq!(px(&pm, 12, 12)[3], 0);
     assert_eq!(px(&pm, 7, 7)[3], 0);
 }
+
+#[test]
+fn filters_run_in_user_space_under_rotation_and_mirroring() {
+    // `rotate(90)` maps user +x to device +y: dx="10" moves the square
+    // down. Device space would move it right instead.
+    let svg = |t: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <filter id="f" x="-1" y="-1" width="3" height="3"><feOffset dx="10"/></filter>
+            <g transform="{t}"><rect width="10" height="10" fill="lime" filter="url(#f)"/></g></svg>"#
+        )
+    };
+    let pm = render(&svg("translate(20 0) rotate(90)"), 40, 40);
+    assert_eq!(px(&pm, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5)[3], 0);
+    assert_eq!(px(&pm, 25, 5)[3], 0);
+    // A mirrored x axis moves it left.
+    let pm = render(&svg("translate(30 10) scale(-1 1)"), 40, 40);
+    assert_eq!(px(&pm, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 25, 15)[3], 0);
+    // Skew: the blur follows the element; opaque inside, transparent far
+    // outside, and the layer keeps its opacity.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+        <filter id="b"><feGaussianBlur stdDeviation="0.5"/></filter>
+        <g transform="translate(10 10) skewX(30)" opacity="0.5"><rect width="20" height="20" fill="lime" filter="url(#b)"/></g></svg>"#,
+        60,
+        40,
+    );
+    let c = px(&pm, 25, 20);
+    assert!(c[1] == 255 && c[3].abs_diff(128) <= 2, "{c:?}");
+    assert_eq!(px(&pm, 2, 20)[3], 0);
+    assert_eq!(px(&pm, 55, 20)[3], 0);
+}
+
+#[test]
+fn plus_lighter_adds_premultiplied_colors() {
+    // Over opaque rgb(0,128,0): premultiplied (100, 50, 0, 0.5) adds to
+    // (100, 178, 0, 1). Over nothing it is plain source. Over itself an
+    // opaque color saturates instead of blending.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="10">
+        <rect width="10" height="10" fill="rgb(0,128,0)"/>
+        <rect x="20" width="10" height="10" fill="rgb(200,150,0)"/>
+        <rect width="30" height="10" fill="rgb(200,100,0)" fill-opacity="0.5" style="mix-blend-mode: plus-lighter"/></svg>"#,
+        30,
+        10,
+    );
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+    assert!(near(px(&pm, 5, 5), [100, 178, 0, 255]), "{:?}", px(&pm, 5, 5));
+    assert!(near(px(&pm, 15, 5), [200, 100, 0, 128]), "{:?}", px(&pm, 15, 5));
+    assert!(near(px(&pm, 25, 5), [255, 200, 0, 255]), "{:?}", px(&pm, 25, 5));
+    // `feBlend` has no `plus-lighter`: it falls back to normal.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+        <filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="blue"/><feBlend mode="plus-lighter" in2="SourceGraphic"/></filter>
+        <rect width="10" height="10" fill="red" filter="url(#f)"/></svg>"#,
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 0, 255, 255]);
+}
+
+#[test]
+fn namespace_prefixes_are_resolved() {
+    // Elements: an explicit `svg:` prefix is SVG; a default namespace that
+    // is not SVG hides unprefixed elements.
+    let pm = render(
+        r#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg" width="20" height="20"><svg:rect width="20" height="20" fill="lime"/></svg:svg>"#,
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 10, 10), [0, 255, 0, 255]);
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <s:g xmlns="http://www.example.org/notsvg" xmlns:s="http://www.w3.org/2000/svg">
+        <s:rect width="20" height="10" fill="lime"/><rect y="10" width="20" height="10" fill="red"/></s:g></svg>"#,
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 10, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 10, 15)[3], 0);
+    // Attributes: any prefix bound to XLink is `xlink:`; `xlink:` bound to
+    // another namespace, or `svg:href`, is not a reference.
+    let gradients = r#"<linearGradient id="red"><stop stop-color="red"/></linearGradient>
+        <linearGradient id="lime"><stop stop-color="lime"/></linearGradient>"#;
+    let pm = render(
+        &format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:d="http://www.w3.org/1999/xlink" xmlns:svg="http://www.w3.org/2000/svg" width="30" height="10">{gradients}
+            <linearGradient id="a" d:href="#lime"/><rect width="10" height="10" fill="url(#a)"/>
+            <linearGradient id="b" href="#lime" svg:href="#red"/><rect x="10" width="10" height="10" fill="url(#b)"/>
+            <g xmlns:xlink="http://example.org/notxlink"><linearGradient id="c" xlink:href="#red"><stop stop-color="lime"/></linearGradient></g>
+            <rect x="20" width="10" height="10" fill="url(#c)"/></svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 25, 5), [0, 255, 0, 255]);
+    // Documents without declarations keep working (`xlink:` included).
+    let pm = render(
+        &format!(
+            r##"<svg width="10" height="10">{gradients}<linearGradient id="a" xlink:href="#lime"/><rect width="10" height="10" fill="url(#a)"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+}
+
+#[test]
+fn filters_past_the_filter_pixel_cap_render_at_reduced_resolution() {
+    // At 4200² the default region (the rect plus 10% each side, 2520²
+    // pixels) fits `MAX_FILTER_PIXELS` (4096²) and the canvas-wide region
+    // does not: that one renders at reduced resolution. Both must draw in
+    // the same place instead of vanishing.
+    for (region, label) in [
+        ("", "object"),
+        (
+            r#" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100""#,
+            "canvas",
+        ),
+    ] {
+        let svg = format!(
+            r##"<svg {SVG} viewBox="0 0 100 100"><filter id="f"{region}><feGaussianBlur stdDeviation="0.5"/></filter>
+            <rect x="25" y="25" width="50" height="50" fill="red" filter="url(#f)"/></svg>"##
+        );
+        let pm = render(&svg, 4200, 4200);
+        // Inside, 1.2 σ from the edge and deep inside: red.
+        assert_eq!(px(&pm, 2100, 2100), [255, 0, 0, 255], "{label}");
+        assert!(px(&pm, 1100, 2100)[3] > 200, "{label}");
+        // Outside, ~2.4 σ from the edge: (almost) nothing.
+        assert!(px(&pm, 1000, 2100)[3] < 16, "{label}");
+        assert_eq!(px(&pm, 400, 400)[3], 0, "{label}");
+    }
+}

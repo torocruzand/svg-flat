@@ -84,6 +84,31 @@ fn attribute_flood_is_rejected() {
     assert_eq!(err, SvgError::TooManyAttributes { limit: 1024 });
 }
 
+/// Namespace declarations are resolved with per-prefix stacks: deep
+/// nesting with a thousand declarations per level stays linear.
+#[test]
+fn namespace_declaration_floods_are_linear() {
+    let decls: String = (0..1000).map(|i| format!(r#" xmlns:p{i}="urn:x{i}""#)).collect();
+    let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+    for _ in 0..100 {
+        let _ = write!(s, "<g{decls}>");
+    }
+    for i in 0..20_000 {
+        let _ = write!(
+            s,
+            r##"<p{}:rect p{}:x="1" xlink:href="#a"/>"##,
+            i % 1000,
+            (i + 7) % 1000
+        );
+    }
+    s.push_str(&"</g>".repeat(100));
+    s.push_str("</svg>");
+    let doc = timed(|| SvgDocument::parse(&s)).unwrap();
+    // Foreign elements draw nothing.
+    let pm = timed(|| doc.render_rgba(16, 16, Color::BLACK));
+    assert!(pm.data().iter().all(|&b| b == 0));
+}
+
 #[test]
 fn ampersand_flood_is_linear() {
     let s = format!(
@@ -125,6 +150,34 @@ fn css_fan_out_hits_work_budget() {
     assert_eq!(err, SvgError::StyleTooComplex { limit: 100_000 });
     // With the default budget it parses fine.
     timed(|| SvgDocument::parse(&s)).unwrap();
+}
+
+/// Tag-only compounds nested in `:is()` / `:not()` were free: one 150 KB
+/// selector cost 0.4 ms per element for 2 work units (phase 18, H2).
+#[test]
+fn nested_pseudo_class_lists_are_charged() {
+    fn e(k: u32) -> String {
+        if k == 0 {
+            return "a".into();
+        }
+        let sub = vec![e(k - 1); 16].join(",");
+        format!("{}:is({sub})", format!(":not({sub})").repeat(15))
+    }
+    let doc = |k: u32, n: usize| {
+        let mut s = format!("<svg><style>{}{{fill:red}}</style>", e(k));
+        s.push_str(&"<g/>".repeat(n));
+        s.push_str("</svg>");
+        s
+    };
+    let opts = ParseOptions::default().max_css_work(1_000_000);
+    // 257 compounds tested per element: 5000 elements exceed the budget.
+    let err = timed(|| SvgDocument::parse_with_options(&doc(1, 5000), &opts)).unwrap_err();
+    assert_eq!(err, SvgError::StyleTooComplex { limit: 1_000_000 });
+    // 65,793 compounds exceed the per-selector cap: the rule is skipped.
+    timed(|| SvgDocument::parse_with_options(&doc(2, 5000), &opts)).unwrap();
+    // Small nested lists stay cheap.
+    let ok = r#"<svg><style>rect:is(.a, .b, :not(.c, .d)) { fill: red }</style><rect class="a"/></svg>"#;
+    SvgDocument::parse_with_options(ok, &ParseOptions::default().max_css_work(100)).unwrap();
 }
 
 #[test]
@@ -207,6 +260,131 @@ fn rendering_is_cancellable() {
         doc.render_rgba_with_options(64, 64, Color::BLACK, &opts),
         Err(SvgError::Cancelled)
     );
+}
+
+/// A chain of 63 full-size 15×15 convolutions ran for 15 s per Mpx and
+/// ignored the cancel flag (phase 18, H1). Kernels now poll it every few
+/// rows.
+#[test]
+fn filter_kernels_observe_cancellation() {
+    let kernel = vec!["1"; 225].join(" ");
+    let prim = format!(r#"<feConvolveMatrix order="15" kernelMatrix="{kernel}"/>"#);
+    let s = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1">{}</filter><rect width="100" height="100" filter="url(#f)"/></svg>"#,
+        prim.repeat(63)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let cancel = AtomicBool::new(false);
+    let opts = RenderOptions::default().cancel(Some(&cancel));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let r = doc.render_rgba_with_options(512, 512, Color::BLACK, &opts);
+        assert_eq!(r, Err(SvgError::Cancelled));
+        assert!(t.elapsed() < common::time_bound() / 6, "{:?}", t.elapsed());
+    });
+}
+
+/// Filters on rotated, skewed or mirrored elements render their content
+/// again in filter space: hostile transforms and deep nesting of such
+/// filters stay bounded.
+#[test]
+fn filter_space_rendering_is_bounded() {
+    let f = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e9" y="-1e9" width="2e9" height="2e9"><feGaussianBlur stdDeviation="3"/><feOffset dx="5"/></filter>"#;
+    let nested = format!(
+        "{}<rect width=\"50\" height=\"50\" fill=\"red\"/>{}",
+        (0..100)
+            .map(|i| format!(r#"<g transform="rotate({})" filter="url(#f)">"#, 7 * i))
+            .collect::<String>(),
+        "</g>".repeat(100)
+    );
+    for body in [
+        r#"<g transform="rotate(33) scale(1e6)"><rect width="1" height="1" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="rotate(33) scale(1e-30)"><rect width="1e30" height="1e30" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="skewX(89.999)"><rect width="10" height="10" filter="url(#f)"/></g>"#.to_string(),
+        r#"<g transform="scale(-3e38 1)"><rect width="10" height="10" filter="url(#f)"/></g>"#.to_string(),
+        nested,
+    ] {
+        let s =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><defs>{f}</defs>{body}</svg>"#);
+        let doc = SvgDocument::parse(&s).unwrap();
+        timed(|| doc.render_rgba(256, 256, Color::BLACK));
+    }
+}
+
+/// Primitives whose results nothing reads are not computed: 60 unused
+/// full-size convolutions cost nothing.
+#[test]
+fn unused_filter_primitives_are_skipped() {
+    let kernel = vec!["1"; 225].join(" ");
+    let prim = format!(r#"<feConvolveMatrix order="15" kernelMatrix="{kernel}" result="dead"/>"#);
+    let s = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1">{}<feFlood flood-color="red"/></filter><rect width="100" height="100" filter="url(#f)"/></svg>"#,
+        prim.repeat(60)
+    );
+    let doc = SvgDocument::parse(&s).unwrap();
+    let p = timed(|| doc.render_rgba(512, 512, Color::BLACK));
+    assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
+    // Nor are they charged to the pixel-work budget.
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(512 * 512 * 20));
+    let p = doc.render_rgba_with_options(512, 512, Color::BLACK, &opts).unwrap();
+    assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
+}
+
+/// `<use>` fan-out of an empty filtered group: 100k layers, no draws, so
+/// `max_scene_commands` never applied (phase 18, M1).
+fn empty_filtered_groups(levels: usize) -> SvgDocument {
+    let mut s = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse"><feFlood flood-color="red" flood-opacity="0.01"/></filter><g id="l0" filter="url(#f)"/>"#,
+    );
+    for i in 1..=levels {
+        let uses = format!(r##"<use href="#l{}"/>"##, i - 1).repeat(10);
+        let _ = write!(s, r#"<g id="l{i}">{uses}</g>"#);
+    }
+    let _ = write!(s, r##"</defs><use href="#l{levels}"/></svg>"##);
+    SvgDocument::parse(&s).unwrap()
+}
+
+#[test]
+fn layers_count_against_the_command_limit() {
+    let doc = empty_filtered_groups(3);
+    let layers = |limit: usize| {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_scene_commands(limit));
+        let scene = doc.flatten_with_options(100, 100, Color::BLACK, &opts);
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::PushLayer(_)))
+            .count()
+    };
+    assert_eq!(layers(1_000_000), 1000);
+    assert_eq!(layers(50), 50);
+}
+
+/// Overdraw is bounded without a cancel flag: 10k full-canvas
+/// translucent rects from 1 KB took 26 s at 1024² (phase 18, M2).
+#[test]
+fn pixel_work_budget_bounds_overdraw() {
+    let mut s = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><rect id="l0" width="100%" height="100%" fill="red" opacity="0.5"/>"#,
+    );
+    for i in 1..=4 {
+        let uses = format!(r##"<use href="#l{}"/>"##, i - 1).repeat(10);
+        let _ = write!(s, r#"<g id="l{i}">{uses}</g>"#);
+    }
+    s.push_str(r##"</defs><use href="#l4"/></svg>"##);
+    let doc = SvgDocument::parse(&s).unwrap();
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(50 * 256 * 256));
+    let p = timed(|| doc.render_rgba_with_options(256, 256, Color::BLACK, &opts)).unwrap();
+    // The first draws still render.
+    assert!(p.pixel(128, 128).is_some_and(|c| c.a > 200));
+    // Filtered layers are charged too.
+    let doc = empty_filtered_groups(5);
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(1 << 24));
+    timed(|| doc.render_rgba_with_options(512, 512, Color::BLACK, &opts)).unwrap();
 }
 
 #[test]
@@ -1209,4 +1387,51 @@ fn smooth_image_sampling_at_huge_coordinates() {
         scene.push_image(ImageCommand::new(image.clone(), t)).unwrap();
         let _ = timed(|| scene.render());
     }
+}
+
+/// Audit C2: eight `<image>`s with distinct hrefs for one 4096 x 4096 RGBA
+/// PNG (64 MiB decoded each) in a 7 KB `.svgz`. Without an aggregate image
+/// budget every one was decoded and kept (~73 MB per image).
+#[test]
+#[cfg_attr(miri, ignore = "decodes 4096 x 4096 images")]
+fn distinct_png_bombs_share_one_image_budget() {
+    let data = include_bytes!("data/images/png-bomb-distinct.svgz");
+    let doc = SvgDocument::from_bytes(data).unwrap();
+    let images = |limits: RenderLimits| {
+        let opts = RenderOptions::default().limits(limits);
+        let scene = timed(|| doc.flatten_with_options(64, 64, Color::BLACK, &opts));
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::Image(_)))
+            .count()
+    };
+    // Each decode needs 64 MiB of output plus 64 MiB of scanlines at once.
+    assert_eq!(images(RenderLimits::default().max_image_bytes(127 << 20)), 0);
+    assert_eq!(images(RenderLimits::default().max_image_bytes(160 << 20)), 1);
+    // The default (256 MiB) keeps two: the third would not fit beside them.
+    assert_eq!(images(RenderLimits::default()), 2);
+}
+
+/// Audits C2 / E1: eight `<image>`s with the same href for one 4096 x 4096
+/// PNG. They used to decode once per element and again on every frame.
+#[test]
+#[cfg_attr(miri, ignore = "decodes a 4096 x 4096 image")]
+fn shared_png_bomb_decodes_once() {
+    let data = include_bytes!("data/images/png-bomb-shared.svgz");
+    let doc = SvgDocument::from_bytes(data).unwrap();
+    let images = |scene: &svg_flat::VectorScene| -> Vec<std::sync::Arc<svg_flat::Pixmap>> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::Image(i) => Some(i.image.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let a = images(&timed(|| doc.flatten(64, 64, Color::BLACK)));
+    let b = images(&timed(|| doc.flatten(64, 64, Color::BLACK)));
+    assert_eq!((a.len(), b.len()), (8, 8));
+    assert!(a.iter().chain(&b).all(|p| std::sync::Arc::ptr_eq(p, &a[0])));
 }

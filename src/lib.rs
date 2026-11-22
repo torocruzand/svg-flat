@@ -262,6 +262,11 @@ pub struct ParseOptions {
     /// Maximum number of attributes on a single element.
     pub max_attributes: usize,
     /// Maximum work units spent matching `<style>` rules against elements.
+    /// Every compound selector tried costs a unit (those inside `:is()`,
+    /// `:not()` and `:where()` included), plus units for long class and
+    /// attribute values and sibling walks. Together with the other limits
+    /// this bounds parse time: parsing has no cancellation flag and needs
+    /// none (well under a second at the defaults on a laptop).
     pub max_css_work: usize,
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
     /// When `false`, they are silently ignored instead.
@@ -339,9 +344,10 @@ pub struct RenderOptions<'a> {
     pub glyph_outliner: Option<&'a dyn GlyphOutliner>,
     /// Rasterizer resource limits.
     pub limits: RenderLimits,
-    /// Cooperative cancellation flag, checked between draw commands and
-    /// every few rows. Set it from another thread to bound render time;
-    /// the render then fails with [`SvgError::Cancelled`].
+    /// Cooperative cancellation flag, checked while building the scene,
+    /// between draw commands, every few rows of a fill and every few rows
+    /// of each filter primitive. Set it from another thread to bound render
+    /// time; the render then fails with [`SvgError::Cancelled`].
     pub cancel: Option<&'a AtomicBool>,
     /// Optional decoder for embedded image formats other than PNG and SVG.
     pub image_decoder: Option<&'a dyn ImageDecoder>,

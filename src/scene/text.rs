@@ -382,7 +382,12 @@ impl PathMeasure {
     fn new(path: &Path, tolerance: f32) -> PathMeasure {
         let mut points: Vec<(Point, f32)> = Vec::new();
         let mut total = 0.0f32;
-        for poly in path.flatten(tolerance) {
+        // Same bound as a stroke of the path: an oversized path measures as
+        // empty (no text on it) instead of being flattened completely.
+        let polys = path
+            .flatten_culled_limited(tolerance, None, 2 * crate::stroke::DEFAULT_MAX_STROKE_POINTS)
+            .unwrap_or_default();
+        for poly in polys {
             let mut prev: Option<Point> = None;
             let mut pts = poly.points.clone();
             if poly.closed

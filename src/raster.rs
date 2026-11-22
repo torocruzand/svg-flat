@@ -13,7 +13,7 @@
 
 use crate::SvgError;
 use crate::filter::{linear_to_srgb, srgb_to_linear};
-use crate::geometry::{Point, Polyline, Rect};
+use crate::geometry::{Point, Rect};
 use crate::num::ClampSafe as _;
 use crate::path::{Path, PathSegment};
 use crate::scene::{
@@ -174,6 +174,23 @@ pub struct RenderLimits {
     /// Bounds amplification (markers on every vertex, `<use>` fan-out); the
     /// rest of the document is dropped once it is reached.
     pub max_scene_commands: usize,
+    /// Maximum bytes of decoded image pixels (RGBA, 4 bytes per pixel) a
+    /// document build may hold at once, nested SVG images included.
+    /// Identical `data:` URIs are decoded once and counted once; images
+    /// that would exceed the budget are not drawn. PNG sizes are checked
+    /// from the header, before anything is decompressed.
+    pub max_image_bytes: usize,
+    /// Maximum pixel work per render, in units of roughly one pixel blended
+    /// once (a few nanoseconds). Every draw costs its scanned area, every
+    /// layer its area, every filter its area times a per-primitive weight
+    /// (a 15×15 convolution weighs ~110, `feFlood` 1), every clip shape its
+    /// area. Once spent, the rest of the scene is dropped, like past
+    /// [`max_scene_commands`](Self::max_scene_commands). The default
+    /// (2³², about ten seconds on a laptop) is 64 full-canvas passes at
+    /// the largest output size; it bounds render time for hosts that do
+    /// not set a cancel flag. Nested sub-renders (masks, pattern tiles,
+    /// `feImage`) are charged too.
+    pub max_pixel_work: u64,
 }
 
 impl Default for RenderLimits {
@@ -183,6 +200,8 @@ impl Default for RenderLimits {
             max_layer_depth: 64,
             max_layer_bytes: 1 << 30,
             max_scene_commands: 1_000_000,
+            max_image_bytes: 256 << 20,
+            max_pixel_work: 1 << 32,
         }
     }
 }
@@ -192,6 +211,8 @@ setters!(RenderLimits {
     max_layer_depth: usize,
     max_layer_bytes: usize,
     max_scene_commands: usize,
+    max_image_bytes: usize,
+    max_pixel_work: u64,
 });
 
 /// Options for [`render_scene_with_options`].
@@ -378,6 +399,7 @@ impl<'a> Renderer<'a> {
                 1
             },
             draws_left: opts.limits.max_scene_commands,
+            work_left: opts.limits.max_pixel_work,
         };
         r.spare_bytes = r.spare.iter().map(|b| b.capacity() * 2).sum();
         // The limits may have shrunk since the buffers were kept.
@@ -400,6 +422,7 @@ impl<'a> Renderer<'a> {
         s.ends.shrink_to(max_edges);
         s.edges.shrink_to(max_edges);
         s.crossings.shrink_to(max_edges);
+        s.rows.merge.shrink_to(max_edges);
         s.points.shrink_to(max_edges);
         s
     }
@@ -695,6 +718,20 @@ fn device_bounds(path: &Path, t: &Transform) -> Option<Rect> {
     r
 }
 
+/// Points a flattened path may have before it is given up as over the
+/// edge budget (some segments, e.g. horizontal ones, make no edge).
+fn flatten_budget(max_path_edges: usize) -> usize {
+    max_path_edges.saturating_mul(2)
+}
+
+/// Drops the capacity an oversized path left in the reusable buffers.
+fn trim_points(points: &mut Vec<Point>, ends: &mut Vec<usize>, max_points: usize) {
+    if points.capacity() > max_points / 2 {
+        points.shrink_to(max_points / 2);
+    }
+    ends.shrink_to(1024);
+}
+
 /// How far a stroke outline may extend beyond its path, in device pixels.
 fn stroke_extent(s: &StrokeCommand) -> f32 {
     let mut k = std::f32::consts::SQRT_2; // square caps
@@ -766,6 +803,67 @@ fn crop_layer(layer: &mut Layer, to: IRect) -> bool {
     layer.data = data;
     layer.clip = clip;
     true
+}
+
+/// Whether filter effects under `t` (user → device) must run in filter
+/// space: rotation, skew or a mirrored axis. Positive axis-aligned scales
+/// filter correctly in device space.
+fn needs_filter_space(t: &Transform) -> bool {
+    t.b != 0.0 || t.c != 0.0 || t.a < 0.0 || t.d < 0.0
+}
+
+/// Premultiplied `f32` pixels of a 16-bit layer over `r`, averaged over
+/// `k × k` blocks (`k = 1` converts only).
+fn downsample(data: &[u16], r: IRect, k: usize) -> Vec<[f32; 4]> {
+    let px = data.as_chunks::<4>().0;
+    if k <= 1 {
+        return px.iter().map(|p| p.map(|c| c as f32 / U16_SCALE)).collect();
+    }
+    let (w, h) = (r.w(), r.h());
+    let (sw, sh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut out = vec![[0f32; 4]; sw * sh];
+    for (y, row) in px.chunks(w.max(1)).enumerate().take(h) {
+        let line = &mut out[(y / k) * sw..(y / k + 1) * sw];
+        for (x, p) in row.iter().enumerate() {
+            let o = &mut line[x / k];
+            for c in 0..4 {
+                o[c] += p[c] as f32;
+            }
+        }
+    }
+    // Each block averages the pixels it holds (edge blocks are partial).
+    for (i, o) in out.iter_mut().enumerate() {
+        let (bx, by) = (i % sw, i / sw);
+        let n = ((w - bx * k).min(k) * (h - by * k).min(k)) as f32 * U16_SCALE;
+        *o = o.map(|v| v / n);
+    }
+    out
+}
+
+/// Writes `src` (the layer at `1/k` resolution) back over the layer,
+/// bilinearly interpolated.
+fn upsample(src: &crate::filter::Buf, data: &mut [u16], r: IRect, k: usize) {
+    let (sw, sh) = (src.w, src.h);
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let kf = k as f32;
+    let at = |x: usize, y: usize| src.px[y.min(sh - 1) * sw + x.min(sw - 1)];
+    let w = r.w();
+    for (y, row) in data.as_chunks_mut::<4>().0.chunks_mut(w.max(1)).enumerate() {
+        let v = ((y as f32 + 0.5) / kf - 0.5).max(0.0);
+        let (y0, fy) = (v as usize, v.fract());
+        for (x, d) in row.iter_mut().enumerate() {
+            let u = ((x as f32 + 0.5) / kf - 0.5).max(0.0);
+            let (x0, fx) = (u as usize, u.fract());
+            let (a, b, c, e) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            *d = [0, 1, 2, 3].map(|i| {
+                let top = a[i] + (b[i] - a[i]) * fx;
+                let bot = c[i] + (e[i] - c[i]) * fx;
+                to_u16(top + (bot - top) * fy)
+            });
+        }
+    }
 }
 
 /// A layer being measured by [`layer_bounds`].
@@ -1055,6 +1153,8 @@ struct Renderer<'a> {
     threads: usize,
     /// Top-level draws still allowed by `limits.max_scene_commands`.
     draws_left: usize,
+    /// Pixel work still allowed by `limits.max_pixel_work`.
+    work_left: u64,
 }
 
 /// Maximum number of spare layer buffers kept for reuse.
@@ -1300,7 +1400,7 @@ impl Renderer<'_> {
         let bounds = layer_bounds(commands, view, world, self.limits.max_layer_bytes);
         let mut push_index = 0usize;
         let mut skip_depth = 0usize;
-        for cmd in commands {
+        for (at, cmd) in commands.iter().enumerate() {
             if self.cancelled() {
                 return Err(SvgError::Cancelled);
             }
@@ -1323,14 +1423,138 @@ impl Renderer<'_> {
                 SceneCommand::PushLayer(l) => {
                     let b = bounds.get(push_index).copied().flatten();
                     push_index += 1;
+                    // Layers count against `max_scene_commands` like draws;
+                    // past it, a layer is skipped with its content.
                     match b {
-                        Some(b) => self.push_layer(l, b)?,
-                        None => skip_depth = 1,
+                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => {
+                            if let Some(f) = l.filter.as_deref()
+                                && needs_filter_space(&f.transform)
+                            {
+                                // Rendered here as a whole; skip the content
+                                // and the matching `PopLayer` below.
+                                self.filtered_in_user_space(&commands[at..], l, f, b)?;
+                                skip_depth = 1;
+                            } else {
+                                self.push_layer(l, b)?;
+                            }
+                        }
+                        _ => skip_depth = 1,
                     }
                 }
                 SceneCommand::PopLayer => self.pop_layer(),
             }
         }
+        // The last command may have been a filtered layer that stopped early.
+        if self.cancelled() {
+            return Err(SvgError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// A filtered layer whose transform rotates, skews or mirrors: filter
+    /// effects are defined in the element's user space, so the content is
+    /// rendered into an axis-aligned buffer in filter space (user space
+    /// scaled by the transform's axis lengths, as resvg and browsers do),
+    /// filtered there, and drawn back through the remaining rotation or
+    /// skew as a smoothed image inside the layer, which then composites
+    /// with its clip, mask, opacity and blend mode as usual.
+    ///
+    /// `from` starts at the layer's `PushLayer`. The buffer is the filter
+    /// region within the layer's device rectangle mapped back, scaled down
+    /// to fit [`crate::filter::MAX_FILTER_PIXELS`]; the filter itself keeps
+    /// every budget and fallback of [`apply_filter`](Self::apply_filter).
+    fn filtered_in_user_space(
+        &mut self,
+        from: &[SceneCommand],
+        l: &LayerCommand,
+        f: &crate::filter::Filter,
+        bounds: LayerRect,
+    ) -> Result<(), SvgError> {
+        let t = f.transform;
+        let (sx, sy) = (t.a.hypot(t.b), t.c.hypot(t.d));
+        let inv = t.invert();
+        // The content between this `PushLayer` and its `PopLayer`.
+        let mut depth = 0usize;
+        let end = from
+            .iter()
+            .position(|c| {
+                match c {
+                    SceneCommand::PushLayer(_) => depth += 1,
+                    SceneCommand::PopLayer => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0
+            })
+            .unwrap_or(from.len());
+        let content = from.get(1..end).unwrap_or_default();
+        let plain = LayerCommand {
+            filter: None,
+            ..l.clone()
+        };
+        let Some(inv) = inv.filter(|_| sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) else {
+            // Degenerate transform: nothing to filter (an empty layer).
+            self.push_layer(&plain, bounds)?;
+            self.pop_layer();
+            return Ok(());
+        };
+        // Filter space: device → user → scaled. The buffer covers the filter
+        // region where it can reach the layer's device rectangle.
+        let to_filter = Transform::scale(sx, sy) * inv;
+        let reach = bounds.rect.to_rect().transform(&to_filter);
+        let region = f.region.transform(&Transform::scale(sx, sy));
+        let area = region
+            .intersection(&reach)
+            .filter(|r| r.width() >= 0.5 && r.height() >= 0.5);
+        let mut k = 1.0f64;
+        let mut px = None;
+        if let Some(a) = area {
+            let pixels = a.width() as f64 * a.height() as f64;
+            let max = crate::filter::MAX_FILTER_PIXELS as f64;
+            if pixels.is_finite() {
+                k = (pixels / max).sqrt().max(1.0);
+                let s = 1.0 / k as f32;
+                let (x0, y0) = ((a.x0 * s).floor(), (a.y0 * s).floor());
+                let (x1, y1) = ((a.x1 * s).ceil(), (a.y1 * s).ceil());
+                let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+                if w > 0 && h > 0 && w.saturating_mul(h) <= crate::filter::MAX_FILTER_PIXELS {
+                    px = Some((x0, y0, w, h));
+                }
+            }
+        }
+        self.push_layer(&plain, bounds)?;
+        if let Some((x0, y0, w, h)) = px {
+            // Device → buffer pixels, and the filter's user → buffer pixels.
+            let to_buf = Transform::translate(-x0, -y0) * Transform::scale(1.0 / k, 1.0 / k) * to_filter;
+            let rect = IRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            };
+            let moved = prefix_transform(content, &to_buf);
+            let filter = match prefix_transform(&[SceneCommand::PushLayer(l.clone())], &to_buf).pop() {
+                Some(SceneCommand::PushLayer(pl)) => pl.filter,
+                _ => None,
+            };
+            if let Some(filter) = filter
+                && self.charge_work(rect.area())
+                && let Some(mut layer) = self.render_isolated(&moved, rect, rect)?
+            {
+                self.apply_filter(&mut layer, &filter);
+                let mut rgba = vec![0u8; w * h * 4];
+                to_rgba8(&mut rgba, &layer.data, false);
+                self.recycle(layer.data);
+                if let Some(image) = Pixmap::from_rgba(w as u32, h as u32, rgba) {
+                    let back = to_buf.invert().unwrap_or(Transform::IDENTITY);
+                    self.image(&ImageCommand {
+                        image: Arc::new(image),
+                        transform: back,
+                        smooth: true,
+                    })?;
+                }
+            }
+        }
+        self.pop_layer();
         Ok(())
     }
 
@@ -1374,7 +1598,22 @@ impl Renderer<'_> {
     /// so a scene built by hand cannot bypass the limit the scene builder
     /// enforces. Draws inside masks and pattern tiles were already counted
     /// when they were emitted; they are bounded by their own data.
+    /// Spends `units` of pixel work; `false` (and nothing left) when they
+    /// do not fit `max_pixel_work`, which drops the rest of the scene.
+    fn charge_work(&mut self, units: usize) -> bool {
+        let units = units as u64;
+        if units > self.work_left {
+            self.work_left = 0;
+            return false;
+        }
+        self.work_left -= units;
+        true
+    }
+
     fn take_draw(&mut self) -> bool {
+        if self.work_left == 0 {
+            return false;
+        }
         if self.nesting > 1 {
             return true;
         }
@@ -1404,8 +1643,21 @@ impl Renderer<'_> {
         };
         let cull = rect.to_rect().outset(1.0);
         let (mut points, mut ends) = (core::mem::take(&mut self.points), core::mem::take(&mut self.ends));
-        f.path
-            .flatten_transformed_into(&f.transform, self.tol, Some(cull), &mut points, &mut ends);
+        // Stop flattening once the points could not fit the edge budget
+        // (horizontal edges are dropped later, hence the factor 2): an
+        // oversized path is skipped either way, but no longer after
+        // flattening it completely.
+        let max_points = flatten_budget(self.limits.max_path_edges);
+        if !f
+            .path
+            .flatten_transformed_into(&f.transform, self.tol, Some(cull), max_points, &mut points, &mut ends)
+        {
+            points.clear();
+            ends.clear();
+            trim_points(&mut points, &mut ends, max_points);
+            (self.points, self.ends) = (points, ends);
+            return Ok(());
+        }
         let mut start = 0;
         let polys = ends.iter().map(|&end| {
             let poly = points.get(start..end).unwrap_or_default();
@@ -1453,8 +1705,13 @@ impl Renderer<'_> {
             .transform(&inv)
             .outset(stroke_extent(s) / scale);
         let user_tol = self.tol / scale;
-        let polys: Vec<Polyline> = s.path.flatten_culled(user_tol, Some(user_cull));
         let budget = self.limits.max_path_edges;
+        let Some(polys) = s
+            .path
+            .flatten_culled_limited(user_tol, Some(user_cull), flatten_budget(budget))
+        else {
+            return Ok(());
+        };
         let outlines = match stroke_polylines(&polys, &s.style, user_tol, budget) {
             Some(o) => o,
             None => {
@@ -1501,6 +1758,9 @@ impl Renderer<'_> {
         let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
             return Ok(());
         };
+        if !self.charge_work(setup.rect.w().saturating_mul(setup.y_end - setup.y_start)) {
+            return Ok(());
+        }
         let edges = core::mem::take(&mut self.edges);
         let bands = self.bands(setup.y_end - setup.y_start, setup.rect.w(), edges.len());
         let mut crossings = core::mem::take(&mut self.crossings);
@@ -1663,41 +1923,73 @@ impl Renderer<'_> {
     }
 
     /// Runs a filter over a layer's pixels in place (transparent on failure).
+    ///
+    /// Order of attempts: full resolution; the clipped rectangle when edge
+    /// bleed made the layer too large; then reduced resolution (the layer
+    /// averaged down by an integer factor, filtered with a scaled
+    /// transform and upsampled), so a filtered element at a large output
+    /// size is drawn softer instead of disappearing.
     fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
         let r = layer.rect;
-        let px = layer
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| p.map(|c| c as f32 / U16_SCALE))
-            .collect();
-        let src = crate::filter::Buf::from_pixels(r.w(), r.h(), px);
+        if !self.charge_work(r.area().saturating_mul(crate::filter::work_per_pixel(filter))) {
+            // Over the work budget: hidden, like a filter over its limits.
+            layer.data.fill(0);
+            return;
+        }
+        let stop = crate::filter::Stop(self.cancel);
+        if self.try_filter(layer, filter, 1) {
+            return;
+        }
+        if let Some(clipped) = layer.fallback.take()
+            && !stop.hit()
+            && crop_layer(layer, clipped)
+            && self.try_filter(layer, filter, 1)
+        {
+            return;
+        }
+        let area = layer.rect.area() as f64;
+        let mut k = ((area / crate::filter::MAX_FILTER_PIXELS as f64).sqrt().ceil() as usize).max(2);
+        for _ in 0..3 {
+            if stop.hit() {
+                break;
+            }
+            if self.try_filter(layer, filter, k) {
+                return;
+            }
+            k *= 2;
+        }
+        layer.data.fill(0);
+    }
+
+    /// One filter attempt at `1/k` resolution; `false` if it could not run
+    /// within limits (or was cancelled), leaving the layer unchanged.
+    fn try_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter, k: usize) -> bool {
+        use crate::filter::{Buf, Filter, FilterKind, MAX_FE_IMAGES, MAX_FILTER_PIXELS};
+        let r = layer.rect;
+        let (sw, sh) = (r.w().div_ceil(k), r.h().div_ceil(k));
+        if sw.saturating_mul(sh) > MAX_FILTER_PIXELS {
+            return false;
+        }
+        let src = Buf::from_pixels(sw, sh, downsample(&layer.data, r, k));
         // feImage content is rendered up front, within the memory budget
         // (one f32 buffer each); content that does not fit is transparent.
-        let image_bytes = r.area().saturating_mul(16);
+        let image_bytes = (sw * sh).saturating_mul(16);
         let mut images = Vec::new();
         let mut used = 0usize;
         for p in &filter.primitives {
             let mut img = None;
-            if let crate::filter::FilterKind::Image { commands } = &p.kind
-                && used < crate::filter::MAX_FE_IMAGES
+            if let FilterKind::Image { commands } = &p.kind
+                && used < MAX_FE_IMAGES
                 && self
                     .live_bytes
                     .saturating_add(image_bytes.saturating_mul(used + 1))
-                    .saturating_add(image_bytes)
+                    .saturating_add(r.area().saturating_mul(LAYER_BYTES_PER_PIXEL))
                     <= self.limits.max_layer_bytes
             {
                 used += 1;
-                if let Ok(Some(layer)) = self.render_isolated(commands, r, r) {
-                    let px = layer
-                        .data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|p| p.map(|c| c as f32 / U16_SCALE))
-                        .collect();
-                    img = Some(crate::filter::Buf::from_pixels(r.w(), r.h(), px));
+                if let Ok(Some(content)) = self.render_isolated(commands, r, r) {
+                    img = Some(Buf::from_pixels(sw, sh, downsample(&content.data, r, k)));
+                    self.recycle(content.data);
                 }
             }
             images.push(img);
@@ -1707,19 +1999,30 @@ impl Renderer<'_> {
             .max_layer_bytes
             .saturating_sub(self.live_bytes)
             .saturating_sub(image_bytes.saturating_mul(used));
-        match crate::filter::apply(filter, &src, &images, (r.x0 as f32, r.y0 as f32), budget) {
-            Some(out) => {
-                for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
-                    *d = s.map(to_u16);
-                }
+        let stop = crate::filter::Stop(self.cancel);
+        let kf = k as f32;
+        let scaled;
+        let f = if k == 1 {
+            filter
+        } else {
+            scaled = Filter {
+                transform: Transform::scale(1.0 / k as f64, 1.0 / k as f64) * filter.transform,
+                ..filter.clone()
+            };
+            &scaled
+        };
+        let origin = (r.x0 as f32 / kf, r.y0 as f32 / kf);
+        let Some(out) = crate::filter::apply(f, &src, &images, origin, budget, stop) else {
+            return false;
+        };
+        if k == 1 {
+            for (d, s) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(&out.px) {
+                *d = s.map(to_u16);
             }
-            None => match layer.fallback.take() {
-                // Edge bleed made the layer too large for the filter's
-                // buffers: retry on the clipped part (as without bleed).
-                Some(clipped) if crop_layer(layer, clipped) => self.apply_filter(layer, filter),
-                _ => layer.data.fill(0),
-            },
+        } else {
+            upsample(&out, &mut layer.data, r, k);
         }
+        true
     }
 
     /// Combined clip × mask coverage of a layer over `rect`.
@@ -1852,6 +2155,9 @@ impl Renderer<'_> {
             let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
                 continue;
             };
+            if !self.charge_work(sb.area()) {
+                break;
+            }
             let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
                 full[tight.y0 - rect.y0..tight.y1 - rect.y0]
                     .iter()
@@ -1860,10 +2166,13 @@ impl Renderer<'_> {
             if covered {
                 continue;
             }
-            let polys = shape
-                .path
-                .transform(&shape.transform)
-                .flatten_culled(self.tol, Some(cull));
+            let Some(polys) = shape.path.transform(&shape.transform).flatten_culled_limited(
+                self.tol,
+                Some(cull),
+                flatten_budget(self.limits.max_path_edges),
+            ) else {
+                continue;
+            };
             if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
                 continue;
             }
@@ -2002,11 +2311,13 @@ struct RowBufs {
     direct: Vec<f32>,
     delta: Vec<f32>,
     row: Vec<f32>,
+    /// Scratch for merging newly active crossings into the sorted list.
+    merge: Vec<u64>,
 }
 
 impl RowBufs {
     fn bytes(&self) -> usize {
-        (self.direct.capacity() + self.delta.capacity() + self.row.capacity()) * 4
+        (self.direct.capacity() + self.delta.capacity() + self.row.capacity()) * 4 + self.merge.capacity() * 8
     }
 }
 
@@ -2073,7 +2384,12 @@ impl ScanSetup {
     ) -> Result<(), SvgError> {
         let rect = self.rect;
         let mw = rect.w();
-        let RowBufs { direct, delta, row } = bufs;
+        let RowBufs {
+            direct,
+            delta,
+            row,
+            merge,
+        } = bufs;
         for (v, n) in [(&mut *direct, mw + 1), (&mut *delta, mw + 2), (&mut *row, mw)] {
             v.clear();
             v.resize(n, 0.0);
@@ -2111,15 +2427,16 @@ impl ScanSetup {
                 // `crossings` holds (x, edge) for the active edges, kept sorted
                 // across sub-scanlines: edge order changes little between
                 // them, so an insertion sort repairs it in ~O(n).
-                let before = crossings.len();
+                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
+                let kept = crossings.len();
                 while let Some(e) = edges.get(next)
                     && e.y0 <= sy
                 {
-                    crossings.push(next as u64);
+                    if e.y1 > sy {
+                        crossings.push(next as u64);
+                    }
                     next += 1;
                 }
-                let added = crossings.len() - before;
-                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
                 if crossings.is_empty() {
                     continue;
                 }
@@ -2128,18 +2445,23 @@ impl ScanSetup {
                         *c = crossing_key(ed.x0 + (sy - ed.y0) * ed.dxdy, *c as u32);
                     }
                 }
-                // Insertion sort only pays off when the order is mostly kept;
-                // after a fallback (heavily crossing edges) or a burst of new
-                // edges, use the general sort for a while. Both give the
-                // same order: the key (x, rank) is unique.
-                if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
-                    if !sort_crossings(crossings) {
+                // Crossings kept from the previous sub-scanline are nearly
+                // sorted: an insertion sort repairs them, falling back to the
+                // general sort for a while after heavy crossing. Newly active
+                // edges (stroke outlines start many) are sorted on their own
+                // and merged in, instead of re-sorting the whole list. Every
+                // way gives the same order: the key (x, rank) is unique.
+                let (old, new) = crossings.split_at_mut(kept);
+                if insertion_cooldown == 0 {
+                    if !sort_crossings(old) {
                         insertion_cooldown = 16;
                     }
                 } else {
-                    crossings.sort_unstable();
-                    insertion_cooldown = insertion_cooldown.saturating_sub(1);
+                    old.sort_unstable();
+                    insertion_cooldown -= 1;
                 }
+                new.sort_unstable();
+                merge_runs(crossings, kept, merge);
                 let mut winding = 0i32;
                 let mut span_start = 0f32;
                 for &c in crossings.iter() {
@@ -2238,8 +2560,32 @@ fn crossing_x(c: u64) -> f32 {
 /// once it has done more than a linear amount of work, so adversarial
 /// inputs (many edges starting together) stay bounded.
 /// Returns `false` if it had to fall back.
+/// Merges the sorted runs `c[..mid]` and `c[mid..]` in O(n), using
+/// `scratch` for the right run.
+fn merge_runs(c: &mut [u64], mid: usize, scratch: &mut Vec<u64>) {
+    let Some((&last_left, right)) = c.get(..mid).and_then(<[u64]>::last).zip(c.get(mid..)) else {
+        return;
+    };
+    if right.first().is_none_or(|&first| last_left <= first) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(right);
+    let (mut i, mut w) = (mid, c.len());
+    while let Some(&s) = scratch.last() {
+        w -= 1;
+        if i > 0 && c[i - 1] > s {
+            c[w] = c[i - 1];
+            i -= 1;
+        } else {
+            c[w] = s;
+            scratch.pop();
+        }
+    }
+}
+
 fn sort_crossings(c: &mut [u64]) -> bool {
-    let budget = c.len() * 2 + 32;
+    let budget = c.len() * 8 + 64;
     let mut moves = 0usize;
     for i in 1..c.len() {
         let mut j = i;
@@ -2465,7 +2811,7 @@ fn composite_band(dst: &mut Band<'_>, mods: &Modifiers<'_>, layer: &Layer) {
                 for k in 0..3 {
                     d[k] = to_u16(out[k]);
                 }
-                d[3] = to_u16(sa + da - sa * da);
+                d[3] = to_u16(blend_alpha(layer.blend, sa, da));
             }
         }
     }
@@ -2478,7 +2824,22 @@ pub(crate) fn blend_premul(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], b
     blend_pixel(mode, s, sa, b, ba)
 }
 
+/// Result alpha of blending alpha `sa` onto `ba`: source-over, except
+/// `plus-lighter`, which adds.
+pub(crate) fn blend_alpha(mode: BlendMode, sa: f32, ba: f32) -> f32 {
+    if mode == BlendMode::PlusLighter {
+        (sa + ba).min(1.0)
+    } else {
+        sa + ba - sa * ba
+    }
+}
+
 fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    if mode == BlendMode::PlusLighter {
+        // A compositing operator on premultiplied values, not a blend
+        // function of unpremultiplied colors.
+        return [0, 1, 2].map(|k| (s[k] + b[k]).min(1.0));
+    }
     let un = |c: [f32; 3], a: f32| {
         if a > 0.0 {
             c.map(|v| (v / a).clamp_safe(0.0, 1.0))
@@ -2545,6 +2906,8 @@ fn blend_colors(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
         BlendMode::Color => set_lum(cs, lum(cb)),
         BlendMode::Luminosity => set_lum(cb, lum(cs)),
+        // Handled in `blend_pixel` (premultiplied sum).
+        BlendMode::PlusLighter => cs,
     }
 }
 
@@ -3047,6 +3410,29 @@ mod png {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_runs_equals_a_full_sort() {
+        let mut scratch = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % 50
+        };
+        for n in 0..40usize {
+            for mid in 0..=n {
+                let mut v: Vec<u64> = (0..n).map(|_| next()).collect();
+                v[..mid].sort_unstable();
+                v[mid..].sort_unstable();
+                let mut expected = v.clone();
+                expected.sort_unstable();
+                merge_runs(&mut v, mid, &mut scratch);
+                assert_eq!(v, expected, "n={n} mid={mid}");
+            }
+        }
+    }
 
     fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point> {
         vec![
