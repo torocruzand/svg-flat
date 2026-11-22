@@ -575,3 +575,16 @@ fn path_rect_accepts_any_numbers() {
         let _ = svg_flat::Path::rect(0.0, 0.0, 10.0, v, 2.0, v);
     }
 }
+
+/// `max_input_bytes` admits exactly that many bytes (found by
+/// cargo-mutants: an off-by-one in the check went unnoticed).
+#[test]
+fn input_size_limit_is_exact() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#;
+    let opts = |n| ParseOptions::default().max_input_bytes(n);
+    assert!(SvgDocument::from_bytes_with_options(svg, &opts(svg.len())).is_ok());
+    assert!(matches!(
+        SvgDocument::from_bytes_with_options(svg, &opts(svg.len() - 1)),
+        Err(SvgError::InputTooLarge { .. })
+    ));
+}

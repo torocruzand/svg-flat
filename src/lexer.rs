@@ -231,6 +231,22 @@ mod tests {
     }
 
     #[test]
+    fn exponents_and_f32_overflow() {
+        assert_eq!(parse_single_number("1e+2"), Some(100.0));
+        assert_eq!(parse_single_number("25E-1"), Some(2.5));
+        // Finite as f64 but infinite as f32: rejected, never an infinity.
+        assert_eq!(parse_single_number("1e300"), None);
+        assert_eq!(parse_single_number("-1e300"), None);
+    }
+
+    #[test]
+    fn identifiers() {
+        let mut l = Lexer::new("ab-c_d1");
+        assert_eq!(l.ident(), "ab-c_d");
+        assert_eq!(l.rest(), "1");
+    }
+
+    #[test]
     fn progress_guard_stops_stalled_loops() {
         let mut p = Progress::default();
         assert!(p.advanced(0)); // first iteration

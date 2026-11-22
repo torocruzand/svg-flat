@@ -388,6 +388,104 @@ mod tests {
         }
         assert!(decode_png(b"not a png").is_none());
     }
+
+    /// Builds a PNG from IHDR fields, raw (filter-byte-prefixed) scanlines
+    /// stored uncompressed in zlib, and extra chunks placed before IDAT.
+    fn png(w: u32, h: u32, depth: u8, color: u8, raw: &[u8], extra: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc32(&[kind, body]).to_be_bytes());
+        }
+        let mut zlib = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(0xffff).collect();
+        for (n, block) in blocks.iter().enumerate() {
+            zlib.push(u8::from(n + 1 == blocks.len()));
+            let len = block.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in raw {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = [0u8; 13];
+        ihdr[..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8] = depth;
+        ihdr[9] = color;
+        chunk(&mut out, b"IHDR", &ihdr);
+        for (kind, body) in extra {
+            chunk(&mut out, kind, body);
+        }
+        chunk(&mut out, b"IDAT", &zlib);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn png_builder_round_trips() {
+        let pm = decode_png(&png(1, 1, 8, 0, &[0, 77], &[])).unwrap();
+        assert_eq!(pm.data(), &[77, 77, 77, 255]);
+    }
+
+    #[test]
+    fn png_header_fields_are_validated() {
+        let valid = png(1, 1, 8, 0, &[0, 0], &[]);
+        assert!(decode_png(&valid).is_some());
+        // IHDR body offsets 10..13: compression, filter, interlace methods.
+        for (offset, value) in [(10, 1), (11, 1), (12, 2)] {
+            let mut ihdr = valid[16..29].to_vec();
+            ihdr[offset] = value;
+            let mut bad = valid.clone();
+            bad[16..29].copy_from_slice(&ihdr);
+            bad[29..33].copy_from_slice(&crc32(&[b"IHDR", &ihdr]).to_be_bytes());
+            assert!(decode_png(&bad).is_none(), "IHDR byte {offset}");
+        }
+        // A second IHDR, zero dimensions, a malformed palette.
+        let ihdr = &valid[16..29];
+        assert!(decode_png(&png(1, 1, 8, 0, &[0, 0], &[(b"IHDR", ihdr)])).is_none());
+        assert!(decode_png(&png(0, 1, 8, 0, &[], &[])).is_none());
+        assert!(decode_png(&png(1, 0, 8, 0, &[], &[])).is_none());
+        assert!(decode_png(&png(1, 1, 8, 0, &[0, 0], &[(b"PLTE", &[1, 2, 3, 4])])).is_none());
+        assert!(decode_png(&png(1, 1, 8, 0, &[0, 0], &[(b"PLTE", &[0; 771])])).is_none());
+    }
+
+    #[test]
+    fn png_low_bit_depths_scale_to_full_range() {
+        // 2-bit grey: samples 0, 1, 2, 3 in one byte.
+        let pm = decode_png(&png(4, 1, 2, 0, &[0, 0b00_01_10_11], &[])).unwrap();
+        let greys: Vec<u8> = pm.data().chunks(4).map(|p| p[0]).collect();
+        assert_eq!(greys, [0, 85, 170, 255]);
+        // 4-bit grey: 0x5 and 0xf.
+        let pm = decode_png(&png(2, 1, 4, 0, &[0, 0x5f], &[])).unwrap();
+        assert_eq!((pm.data()[0], pm.data()[4]), (85, 255));
+    }
+
+    #[test]
+    fn png_rgb_color_key_matches_all_three_channels() {
+        let row = [0, 1, 2, 3, 9, 2, 3, 1, 9, 3, 1, 2, 9];
+        let key: &[u8] = &[0, 1, 0, 2, 0, 3];
+        let pm = decode_png(&png(4, 1, 8, 2, &row, &[(b"tRNS", key)])).unwrap();
+        let alphas: Vec<u8> = pm.data().chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alphas, [0, 255, 255, 255]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "decodes megapixel images")]
+    fn png_pixel_limit_is_exact() {
+        // 1-bit grey keeps the raw data small: (1 + 512) bytes per row.
+        let raw = |w: usize, h: usize| vec![0u8; (1 + w.div_ceil(8)) * h];
+        assert!(decode_png(&png(4096, 4096, 1, 0, &raw(4096, 4096), &[])).is_some());
+        assert!(decode_png(&png(4097, 4096, 1, 0, &raw(4097, 4096), &[])).is_none());
+        assert!(decode_png(&png(100_000, 100_000, 1, 0, &raw(1, 1), &[])).is_none());
+    }
+
 }
 
 /// Kani model-checking proofs (`cargo kani`). See `docs/verification.md`.

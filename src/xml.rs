@@ -433,4 +433,23 @@ mod tests {
         let many = format!("<svg>{}</svg>", "<g/>".repeat(50));
         assert!(matches!(parse(&many, 10, 20, 64), Err(SvgError::TooManyNodes { .. })));
     }
+
+    #[test]
+    fn predefined_entities() {
+        let t = parse("<t>&lt;&gt;&amp;&quot;&apos;</t>", 10, 10, 8).unwrap();
+        let root = t.root;
+        assert_eq!(name(&t, t.nodes[root].children[0]), "<>&\"'");
+    }
+
+    #[test]
+    fn limits_are_exact() {
+        // Two elements and one text node; the root is depth 1, <g> depth 2.
+        let doc = "<svg><g>x</g></svg>";
+        assert!(parse(doc, 3, 2, 8).is_ok());
+        assert!(matches!(parse(doc, 2, 2, 8), Err(SvgError::TooManyNodes { limit: 2 })));
+        assert!(matches!(parse(doc, 3, 1, 8), Err(SvgError::TooDeep { limit: 1 })));
+        // Element count alone (no text): <svg/> + two <g/>.
+        assert!(parse("<svg><g/><g/></svg>", 3, 1, 8).is_ok());
+        assert!(matches!(parse("<svg><g/><g/></svg>", 2, 1, 8), Err(SvgError::TooManyNodes { limit: 2 })));
+    }
 }
