@@ -7,7 +7,7 @@
 
 use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};
-use crate::lexer::{parse_number_list, parse_single_number};
+use crate::lexer::{parse_number_list, parse_number_list_strict, parse_single_number};
 use crate::path::Path;
 use crate::raster::{Pixmap, RenderLimits, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
@@ -4021,9 +4021,10 @@ impl Builder<'_, '_> {
                             _ => continue,
                         };
                         let g = |n: &str, d: f32| doc.attr(f, n).and_then(parse_single_number).unwrap_or(d);
+                        // An invalid list (e.g. "1px") is empty: identity.
                         let table = || {
                             doc.attr(f, "tableValues")
-                                .map(parse_number_list)
+                                .and_then(parse_number_list_strict)
                                 .unwrap_or_default()
                                 .into_iter()
                                 .take(1024)
