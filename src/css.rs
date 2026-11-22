@@ -11,8 +11,10 @@
 //! pseudo-elements, …) are skipped rather than guessed.
 //!
 //! Matching backtracks through descendant / sibling combinators; every
-//! compound test is charged to a caller-provided work counter so hostile
-//! selectors cannot cause unbounded work.
+//! compound test, including those nested in `:not()` / `:is()` / `:where()`
+//! and those repeated by combinator backtracking, is charged to a
+//! caller-provided work counter so hostile selectors cannot cause unbounded
+//! work.
 
 use crate::lexer::Progress;
 use crate::style::{Decl, filter_declarations, parse_declarations, strip_css_comments};
@@ -500,8 +502,7 @@ impl Selector {
     }
 
     fn match_from<E: Element>(&self, i: usize, el: E, work: &mut usize, budget: usize) -> bool {
-        *work = work.saturating_add(1);
-        if *work > budget || !compound_matches(&self.compounds[i], el, work, budget) {
+        if !compound_matches(&self.compounds[i], el, work, budget) {
             return false;
         }
         if i == 0 {
@@ -542,7 +543,14 @@ impl Selector {
     }
 }
 
+/// Tests one compound, charging it (and every compound nested in its
+/// logical pseudo-classes) to `work`. Fails once `work` exceeds `budget`.
 fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: usize) -> bool {
+    let name_len = c.tag.as_ref().map_or(0, String::len) + c.id.as_ref().map_or(0, String::len);
+    *work = work.saturating_add(1 + name_len / 64);
+    if *work > budget {
+        return false;
+    }
     if c.tag.as_deref().is_some_and(|t| t != el.local_name()) {
         return false;
     }
@@ -609,10 +617,18 @@ fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: u
             let d = pos - b;
             if a == 0 { d == 0 } else { d % a == 0 && d / a >= 0 }
         }
-        // Over budget, `:not()` fails too: the caller reports the budget.
-        Pseudo::Not(list) => !list.iter().any(|c| compound_matches(c, el, work, budget)) && *work <= budget,
-        Pseudo::Is { list, .. } => list.iter().any(|c| compound_matches(c, el, work, budget)),
+        // Over budget, the list walk stops and both fail: the caller reports
+        // the budget.
+        Pseudo::Not(list) => !list_matches(list, el, work, budget) && *work <= budget,
+        Pseudo::Is { list, .. } => list_matches(list, el, work, budget) && *work <= budget,
     })
+}
+
+/// Whether any compound of a logical pseudo-class list matches; stops early
+/// once `work` exceeds `budget`.
+fn list_matches<E: Element>(list: &[Compound], el: E, work: &mut usize, budget: usize) -> bool {
+    list.iter()
+        .any(|c| compound_matches(c, el, work, budget) || *work > budget)
 }
 
 /// A CSS rule with a single selector (selector lists are split).
@@ -1060,6 +1076,31 @@ mod tests {
         // Nesting multiplies: 16 × 16 × 16 compounds.
         let nested = format!(":is({})", [wide.as_str(); 16].join(","));
         assert!(Selector::parse(&nested).is_none());
+    }
+
+    fn work(sel: &str, i: usize, budget: usize) -> (bool, usize) {
+        let nodes = tree();
+        let mut work = 0;
+        let hit = Selector::parse(sel)
+            .unwrap()
+            .matches(T { nodes: &nodes, i }, &mut work, budget);
+        (hit, work)
+    }
+
+    #[test]
+    fn nested_compounds_are_charged() {
+        // Element 2 is a `rect`: every `a` in the list is tested.
+        let not16 = format!(":not({})", ["a"; 16].join(","));
+        assert_eq!(work(&not16, 2, 10_000), (true, 17));
+        assert_eq!(work(&not16.repeat(16), 2, 10_000), (true, 257));
+        let is4 = format!(":is({})", [not16.as_str(); 4].join(","));
+        assert_eq!(work(&format!(":not({is4})"), 2, 10_000), (false, 19));
+        // Over budget the nested walk stops, and neither `:not()` nor
+        // `:is()` reports a match.
+        let (hit, w) = work(&not16.repeat(16), 2, 100);
+        assert!(!hit && w <= 101, "{w}");
+        let (hit, w) = work(&format!(":not({})", not16.repeat(16)), 2, 100);
+        assert!(!hit && w <= 101, "{w}");
     }
 
     #[test]

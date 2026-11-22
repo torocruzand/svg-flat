@@ -419,6 +419,23 @@ fn nested_logical_pseudo_classes_are_bounded() {
     assert!(r.is_ok() || matches!(r, Err(SvgError::StyleTooComplex { .. })));
 }
 
+#[test]
+fn nested_compound_work_is_charged() {
+    // One rule of 1 + 16 × 16 compounds (under the per-selector cap), all
+    // tested against each of 1 000 elements: ~257 000 units of real work,
+    // which used to be charged as ~1 000.
+    let rule = format!(":not({})", ["a"; 16].join(",")).repeat(16);
+    let svg = format!(
+        r#"<svg><style>{rule} {{ fill: red }}</style>{}</svg>"#,
+        "<g/>".repeat(1000)
+    );
+    let opts = ParseOptions::default().max_css_work(200_000);
+    let err = timed(|| SvgDocument::parse_with_options(&svg, &opts)).unwrap_err();
+    assert_eq!(err, SvgError::StyleTooComplex { limit: 200_000 });
+    let opts = ParseOptions::default().max_css_work(300_000);
+    timed(|| SvgDocument::parse_with_options(&svg, &opts)).unwrap();
+}
+
 struct TinyOutliner;
 
 impl svg_flat::GlyphOutliner for TinyOutliner {
