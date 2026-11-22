@@ -316,9 +316,14 @@ impl Path {
         self.flatten_culled(tolerance, None)
     }
 
-    /// Like [`flatten`](Self::flatten), but curve portions entirely outside
-    /// `cull` are replaced by chords (see
-    /// [`flatten_cubic_culled`]).
+    /// Like [`flatten`](Self::flatten), but curve portions whose control
+    /// polygon lies entirely outside `cull` are replaced by their chords.
+    ///
+    /// This is exact for filling and stroking clipped to `cull` (expanded
+    /// by the stroke extent): a chord lies inside the convex hull of its
+    /// control points, so the area between a culled curve and its chord
+    /// never meets `cull`. It bounds the work for curves with huge
+    /// off-screen excursions.
     pub fn flatten_culled(&self, tolerance: f32, cull: Option<Rect>) -> Vec<Polyline> {
         let mut out = Vec::new();
         let mut cur_poly: Vec<Point> = Vec::new();

@@ -87,7 +87,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Parses a CSS color. See [`Color::parse`].
-pub fn parse_color(s: &str) -> Option<Color> {
+pub(crate) fn parse_color(s: &str) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         let h = hex.as_bytes();
@@ -589,7 +589,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
 ];
 
 /// All 148 CSS / SVG named colors, sorted by name.
-pub const NAMED_COLORS: &[(&str, u32)] = &[
+pub(crate) const NAMED_COLORS: &[(&str, u32)] = &[
     ("aliceblue", 0xf0f8ff),
     ("antiquewhite", 0xfaebd7),
     ("aqua", 0x00ffff),

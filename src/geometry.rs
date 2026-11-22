@@ -226,7 +226,8 @@ const MAX_DEPTH: u32 = 16;
 ///
 /// Uses adaptive De Casteljau subdivision with a flatness criterion that
 /// bounds the distance between the curve and its chord by `tolerance`.
-pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
+#[cfg(test)]
+pub(crate) fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
     flatten_cubic_culled(p0, p1, p2, p3, tolerance, None, out);
 }
 
@@ -238,7 +239,7 @@ pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32,
 /// points, so the region between a culled sub-curve and its chord never
 /// intersects `cull`. It bounds the work for curves with huge off-screen
 /// excursions, which would otherwise be subdivided to full depth.
-pub fn flatten_cubic_culled(
+pub(crate) fn flatten_cubic_culled(
     p0: Point,
     p1: Point,
     p2: Point,
@@ -298,27 +299,21 @@ fn subdivide_cubic(p: [Point; 4], threshold: f32, depth: u32, cull: Option<&Rect
     subdivide_cubic([mid, p123, p23, p3], threshold, depth - 1, cull, out);
 }
 
-/// Flattens a quadratic Bézier (by exact degree elevation to a cubic).
-pub fn flatten_quad(p0: Point, p1: Point, p2: Point, tolerance: f32, out: &mut Vec<Point>) {
-    let (c1, c2) = quad_to_cubic(p0, p1, p2);
-    flatten_cubic(p0, c1, c2, p2, tolerance, out);
-}
-
 /// Returns the two cubic control points equivalent to a quadratic curve.
 #[inline]
-pub fn quad_to_cubic(p0: Point, p1: Point, p2: Point) -> (Point, Point) {
+pub(crate) fn quad_to_cubic(p0: Point, p1: Point, p2: Point) -> (Point, Point) {
     (p0 + (p1 - p0) * (2.0 / 3.0), p2 + (p1 - p2) * (2.0 / 3.0))
 }
 
 /// Evaluates a cubic Bézier at `t`.
 #[inline]
-pub fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
+pub(crate) fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
     let mt = 1.0 - t;
     p0 * (mt * mt * mt) + p1 * (3.0 * mt * mt * t) + p2 * (3.0 * mt * t * t) + p3 * (t * t * t)
 }
 
 /// Parameters in `(0, 1)` where the cubic has an axis-aligned extremum.
-pub fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
+pub(crate) fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
     let mut ts = Vec::with_capacity(4);
     for (a0, a1, a2, a3) in [(p0.x, p1.x, p2.x, p3.x), (p0.y, p1.y, p2.y, p3.y)] {
         // Derivative / 3: a t^2 + b t + c
@@ -343,7 +338,7 @@ pub fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
 }
 
 /// Signed area of a closed polygon (positive for clockwise in y-down space).
-pub fn signed_area(points: &[Point]) -> f32 {
+pub(crate) fn signed_area(points: &[Point]) -> f32 {
     let n = points.len();
     if n < 3 {
         return 0.0;

@@ -90,7 +90,7 @@ const MAX_DASHES: usize = 1 << 20;
 ///
 /// Returns the input unchanged when the pattern is empty, contains negative
 /// values, or sums to zero. Odd-length patterns are repeated to make them even.
-pub fn dash_polylines(polys: &[Polyline], dash_array: &[f32], dash_offset: f32) -> Vec<Polyline> {
+pub(crate) fn dash_polylines(polys: &[Polyline], dash_array: &[f32], dash_offset: f32) -> Vec<Polyline> {
     if dash_array.is_empty() || dash_array.iter().any(|d| !d.is_finite() || *d < 0.0) {
         return polys.to_vec();
     }

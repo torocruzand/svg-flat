@@ -40,7 +40,7 @@ and debug assertions on, so silent wrap-arounds become findings.
 |---|---|---|
 | `parse` | raw bytes | encodings, `.svgz`/inflate, XML, CSS cascade, reference graph, scene building (cyclic references both rejected and rendered) |
 | `render` | size byte + SVG | the above plus rasterization at 1–64 px with 1–3 threads |
-| `css` | a style sheet | selector parsing and matching against a fixed document; `Color::parse` / `style::parse_color` |
+| `css` | a style sheet | selector parsing and matching against a fixed document; `Color::parse` |
 | `path_data` | mode byte + path data | path parser, transforms, bounds, culled flattening, dashed stroking under an edge budget |
 | `png` | raw bytes | the PNG decoder (chunks, CRC, zlib, filters, palettes, `tRNS`, 1–16-bit depths) |
 | `image_href` | mode byte + payload | `data:` URIs (base64, percent-encoding), PNG and nested-SVG images, the host `ImageDecoder` hook with fuzzer-chosen sizes (svg-flat has no JPEG decoder of its own; JPEG goes through this hook) |
