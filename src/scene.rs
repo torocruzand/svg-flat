@@ -45,6 +45,65 @@ pub struct VectorScene {
     used: usize,
 }
 
+/// Closes the layer opened last in `commands` and returns `true`, or, when
+/// it only applies opacity to a single fill or stroke, folds the opacity
+/// into that draw's paint, drops the layer and returns `false`.
+///
+/// The fold is exact: a fill or stroke covers each pixel once (a stroke
+/// outline is filled as one non-zero union), so compositing it through an
+/// opacity layer equals drawing it with that much less paint alpha (up to
+/// one 8-bit rounding of an opaque solid color's alpha, as for shape
+/// opacity; translucent solid colors keep their layer).
+/// Pattern opacity applies to the whole tile, like group opacity.
+fn close_layer(commands: &mut Vec<SceneCommand>) -> bool {
+    if let [.., SceneCommand::PushLayer(l), draw] = commands.as_mut_slice()
+        && l.clip.is_none()
+        && l.mask.is_none()
+        && l.filter.is_none()
+        && l.blend == BlendMode::Normal
+        && (0.0..=1.0).contains(&l.opacity)
+        && fold_opacity(draw, l.opacity)
+    {
+        let n = commands.len();
+        commands.swap(n - 2, n - 1);
+        commands.pop();
+        return false;
+    }
+    commands.push(SceneCommand::PopLayer);
+    true
+}
+
+/// Multiplies a fill or stroke's paint by `opacity` (in `0..=1`); `false`
+/// if the draw cannot take it.
+fn fold_opacity(draw: &mut SceneCommand, opacity: f32) -> bool {
+    let paint = match draw {
+        SceneCommand::Fill(f) => &mut f.paint,
+        SceneCommand::Stroke(s) => &mut s.paint,
+        _ => return false,
+    };
+    let scale = |o: &mut f32| {
+        // A non-finite paint opacity renders as 1; keep that layer as is.
+        if !(0.0..=1.0).contains(o) {
+            return false;
+        }
+        *o *= opacity;
+        true
+    };
+    match paint {
+        // An 8-bit alpha is rounded at most once (from opaque, as shape
+        // opacity is): chained folds would stall deep opacity nesting,
+        // which is what the 16-bit layers are for.
+        Paint::Solid(c) if c.a == 255 => {
+            *c = c.with_opacity(opacity);
+            true
+        }
+        Paint::Solid(_) => false,
+        Paint::LinearGradient(g) => scale(&mut g.opacity),
+        Paint::RadialGradient(g) => scale(&mut g.opacity),
+        Paint::Pattern(p) => scale(&mut p.opacity),
+    }
+}
+
 /// Maximum number of simultaneously open layers in a [`VectorScene`] built
 /// command by command (the same ceiling as document nesting).
 pub const MAX_LAYER_NESTING: usize = crate::MAX_DEPTH_CEILING;
@@ -131,7 +190,10 @@ impl VectorScene {
             return Err(SvgError::UnbalancedLayer);
         }
         self.open_layers -= 1;
-        self.commands.push(SceneCommand::PopLayer);
+        if !close_layer(&mut self.commands) {
+            // The layer was folded into its only draw: it no longer counts.
+            self.used = self.used.saturating_sub(1);
+        }
         Ok(())
     }
 
@@ -2236,7 +2298,9 @@ impl Builder<'_, '_> {
     fn run(&mut self, mut stack: Vec<Task>) {
         while let Some(task) = stack.pop() {
             match task {
-                Task::PopLayer => self.commands.push(SceneCommand::PopLayer),
+                Task::PopLayer => {
+                    close_layer(&mut self.commands);
+                }
                 Task::PopUse => {
                     self.use_stack.pop();
                 }
