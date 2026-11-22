@@ -270,6 +270,10 @@ fn unused_filter_primitives_are_skipped() {
     let doc = SvgDocument::parse(&s).unwrap();
     let p = timed(|| doc.render_rgba(512, 512, Color::BLACK));
     assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
+    // Nor are they charged to the pixel-work budget.
+    let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(512 * 512 * 20));
+    let p = doc.render_rgba_with_options(512, 512, Color::BLACK, &opts).unwrap();
+    assert_eq!(p.pixel(256, 256), Some(Color::rgb(255, 0, 0)));
 }
 
 /// `<use>` fan-out of an empty filtered group: 100k layers, no draws, so

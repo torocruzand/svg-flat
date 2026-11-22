@@ -544,7 +544,7 @@ impl PxRect {
 
 /// Estimated work per filter-area pixel, in `RenderLimits::max_pixel_work`
 /// units (one unit ≈ one pixel blended once): buffer conversions plus a
-/// weight per primitive (dead ones included), from measured kernel costs.
+/// weight per primitive the output depends on, from measured kernel costs.
 pub(crate) fn work_per_pixel(filter: &Filter) -> usize {
     let weight = |k: &FilterKind| -> usize {
         match k {
@@ -559,7 +559,37 @@ pub(crate) fn work_per_pixel(filter: &Filter) -> usize {
             _ => 1,
         }
     };
-    4 + filter.primitives.iter().map(|p| weight(&p.kind)).sum::<usize>()
+    let needed = needed_primitives(filter);
+    4 + filter
+        .primitives
+        .iter()
+        .zip(needed)
+        .filter(|(_, n)| *n)
+        .map(|(p, _)| weight(&p.kind))
+        .sum::<usize>()
+}
+
+/// Which primitives the output depends on: the last one and, walking back,
+/// every result a needed primitive reads. Only those are computed (and
+/// charged); dead results cost time, not output.
+fn needed_primitives(filter: &Filter) -> Vec<bool> {
+    let n = filter.primitives.len();
+    let mut needed = vec![false; n];
+    if let Some(last) = needed.last_mut() {
+        *last = true;
+    }
+    for i in (0..n).rev() {
+        if needed[i] {
+            for input in filter.primitives[i].kind.inputs() {
+                if let FilterInput::Result(j) = input
+                    && j < i
+                {
+                    needed[j] = true;
+                }
+            }
+        }
+    }
+    needed
 }
 
 /// Applies `filter` to a buffer whose pixel (0, 0) is at device position
@@ -628,21 +658,7 @@ pub(crate) fn apply(
     // reader still counts until the usual free point).
     let mut alive = vec![false; n];
     let inv = t.invert()?;
-    // Only primitives the output depends on are computed: walk the inputs
-    // back from the last primitive (dead results cost time, not output).
-    let mut needed = vec![false; n];
-    needed[n - 1] = true;
-    for i in (0..n).rev() {
-        if needed[i] {
-            for input in filter.primitives[i].kind.inputs() {
-                if let FilterInput::Result(j) = input
-                    && j < i
-                {
-                    needed[j] = true;
-                }
-            }
-        }
-    }
+    let needed = needed_primitives(filter);
     for (i, prim) in filter.primitives.iter().enumerate() {
         if !needed[i] {
             continue;
