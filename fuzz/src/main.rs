@@ -66,6 +66,13 @@ fn convolve_filter(r: &mut Rng) -> String {
     format!(r#"<filter id="cm"><feConvolveMatrix{attrs}/></filter><rect width="60" height="60" fill="{}" filter="url(#cm)"/>"#, r.pick(COLORS))
 }
 
+/// Attributes that take number lists (all-extreme lists are generated for
+/// them, see `attrs`).
+const LIST_ATTRS: &[&str] = &[
+    "values", "tableValues", "kernelMatrix", "stroke-dasharray", "viewBox", "rotate", "dx", "dy", "x", "y",
+    "stdDeviation", "baseFrequency", "radius", "order", "scale", "k1", "k4", "surfaceScale", "specularExponent",
+];
+
 fn path_data(r: &mut Rng) -> String {
     let mut d = String::from("M");
     for _ in 0..r.below(12) {
@@ -82,6 +89,18 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
     let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "bias", "preserveAlpha", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
+        // Number lists where every entry is extreme (phase 18, audit L6):
+        // sums, products and divisors over such lists overflow, which
+        // single extreme values never do.
+        if LIST_ATTRS.contains(&name) && r.chance(20) {
+            let n = 1 + r.below(25);
+            let _ = write!(a, " {name}=\"{}\"", kernel_list(r, n));
+            continue;
+        }
+        if matches!(name, "transform" | "gradientTransform") && r.chance(10) {
+            let _ = write!(a, " {name}=\"matrix({})\"", kernel_list(r, 6));
+            continue;
+        }
         let val = match name {
             "fill" | "stroke" | "color" | "stop-color" => r.pick(COLORS).to_string(),
             "transform" | "gradientTransform" => format!("{}({} {} {})", r.pick(&["translate", "scale", "rotate", "skewX", "skewY", "matrix", "bogus"]), num(r), num(r), num(r)),
