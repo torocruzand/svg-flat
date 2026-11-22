@@ -3840,9 +3840,10 @@ impl Builder<'_, '_> {
             let num = |n: &str, d: f32| fa(n).and_then(parse_single_number).unwrap_or(d);
             let pair = |n: &str, d: f32| -> (f32, f32) {
                 let v = fa(n).map(parse_number_list).unwrap_or_default();
+                // More than two numbers make the attribute invalid.
                 match v.as_slice() {
                     [a] => (*a, *a),
-                    [a, b, ..] => (*a, *b),
+                    [a, b] => (*a, *b),
                     _ => (d, d),
                 }
             };

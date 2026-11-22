@@ -2205,3 +2205,20 @@ fn unusable_paint_server_falls_back() {
     assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
     assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
 }
+
+#[test]
+fn number_pair_with_too_many_values_is_invalid() {
+    // stdDeviation="2 2 2" is invalid: the default (0) disables the blur
+    // and the input passes through with crisp edges.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <filter id="f"><feGaussianBlur stdDeviation="2 2 2"/></filter>
+            <rect x="5" y="5" width="10" height="10" fill="red" filter="url(#f)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 5, 10), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 4, 10), [0, 0, 0, 0]);
+}
