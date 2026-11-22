@@ -14,42 +14,49 @@ pub struct Point {
 impl Point {
     /// Creates a new point.
     #[inline]
+    #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Point { x, y }
     }
 
     /// Linear interpolation between `self` and `o`.
     #[inline]
+    #[must_use]
     pub fn lerp(self, o: Point, t: f32) -> Point {
         Point::new(self.x + (o.x - self.x) * t, self.y + (o.y - self.y) * t)
     }
 
     /// Dot product.
     #[inline]
+    #[must_use]
     pub fn dot(self, o: Point) -> f32 {
         self.x * o.x + self.y * o.y
     }
 
     /// 2D cross product (z component).
     #[inline]
+    #[must_use]
     pub fn cross(self, o: Point) -> f32 {
         self.x * o.y - self.y * o.x
     }
 
     /// Vector length.
     #[inline]
+    #[must_use]
     pub fn length(self) -> f32 {
         self.x.hypot(self.y)
     }
 
     /// Distance to another point.
     #[inline]
+    #[must_use]
     pub fn distance(self, o: Point) -> f32 {
         (o - self).length()
     }
 
     /// Unit vector in the same direction, or `None` for (near) zero vectors.
     #[inline]
+    #[must_use]
     pub fn normalize(self) -> Option<Point> {
         let l = self.length();
         if l > 1e-12 && l.is_finite() {
@@ -61,12 +68,14 @@ impl Point {
 
     /// The vector rotated by +90° (`(-y, x)`).
     #[inline]
+    #[must_use]
     pub fn perp(self) -> Point {
         Point::new(-self.y, self.x)
     }
 
     /// Returns `true` if both coordinates are finite.
     #[inline]
+    #[must_use]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
@@ -119,6 +128,7 @@ pub struct Rect {
 
 impl Rect {
     /// Creates a rectangle from origin and size.
+    #[must_use]
     pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
         Rect {
             x0: x,
@@ -129,6 +139,7 @@ impl Rect {
     }
 
     /// A degenerate rectangle containing a single point.
+    #[must_use]
     pub fn from_point(p: Point) -> Self {
         Rect {
             x0: p.x,
@@ -139,11 +150,13 @@ impl Rect {
     }
 
     /// Width.
+    #[must_use]
     pub fn width(&self) -> f32 {
         self.x1 - self.x0
     }
 
     /// Height.
+    #[must_use]
     pub fn height(&self) -> f32 {
         self.y1 - self.y0
     }
@@ -157,11 +170,13 @@ impl Rect {
     }
 
     /// Returns `true` if the rectangles overlap (touching edges count).
+    #[must_use]
     pub fn intersects(&self, o: &Rect) -> bool {
         self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
     }
 
     /// The overlapping region, or `None` if the rectangles are disjoint.
+    #[must_use]
     pub fn intersection(&self, o: &Rect) -> Option<Rect> {
         let r = Rect {
             x0: self.x0.max(o.x0),
@@ -173,6 +188,7 @@ impl Rect {
     }
 
     /// The rectangle grown by `d` on every side.
+    #[must_use]
     pub fn outset(&self, d: f32) -> Rect {
         Rect {
             x0: self.x0 - d,
@@ -183,6 +199,7 @@ impl Rect {
     }
 
     /// The smallest rectangle containing both rectangles.
+    #[must_use]
     pub fn union(&self, o: &Rect) -> Rect {
         Rect {
             x0: self.x0.min(o.x0),
@@ -193,6 +210,7 @@ impl Rect {
     }
 
     /// Bounding box of this rectangle after applying a transform.
+    #[must_use]
     pub fn transform(&self, t: &crate::Transform) -> Rect {
         let pts = [
             Point::new(self.x0, self.y0),

@@ -99,12 +99,14 @@ impl Transform {
     }
 
     /// Maps the unit square onto `rect` (used for `objectBoundingBox` units).
+    #[must_use]
     pub fn from_bbox(rect: Rect) -> Self {
         Transform::new(rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0)
     }
 
     /// Applies the transform to a point (computed in `f64`).
     #[inline]
+    #[must_use]
     pub fn apply(&self, p: Point) -> Point {
         let (x, y) = (p.x as f64, p.y as f64);
         Point::new(
@@ -115,22 +117,26 @@ impl Transform {
 
     /// Applies only the linear part (no translation) to a vector.
     #[inline]
+    #[must_use]
     pub fn apply_vector(&self, v: Point) -> Point {
         let (x, y) = (v.x as f64, v.y as f64);
         Point::new((self.a * x + self.c * y) as f32, (self.b * x + self.d * y) as f32)
     }
 
     /// The determinant of the linear part.
+    #[must_use]
     pub fn determinant(&self) -> f64 {
         self.a * self.d - self.b * self.c
     }
 
     /// Returns `true` if this is (numerically) the identity.
+    #[must_use]
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
     }
 
     /// Returns `true` if all components are finite and the transform is invertible.
+    #[must_use]
     pub fn is_valid(&self) -> bool {
         [self.a, self.b, self.c, self.d, self.e, self.f]
             .iter()
@@ -139,6 +145,7 @@ impl Transform {
     }
 
     /// The inverse transform, or `None` if the transform is singular.
+    #[must_use]
     pub fn invert(&self) -> Option<Transform> {
         let det = self.determinant();
         if !det.is_finite() || det.abs() < 1e-12 {
@@ -163,6 +170,7 @@ impl Transform {
     /// An upper bound of how much the transform scales lengths
     /// (the largest axis scale). Used to convert device-space flattening
     /// tolerances into user space.
+    #[must_use]
     pub fn max_scale(&self) -> f32 {
         let sx = (self.a * self.a + self.b * self.b).sqrt();
         let sy = (self.c * self.c + self.d * self.d).sqrt();
@@ -175,6 +183,7 @@ impl Transform {
     /// Both SVG syntax (`rotate(45 10 10)`) and CSS syntax
     /// (`rotate(45deg) translateX(10px)`, angle units `deg`/`rad`/`grad`/
     /// `turn`, the `none` keyword) are accepted.
+    #[must_use]
     pub fn parse(s: &str) -> Option<Transform> {
         if s.trim() == "none" {
             return Some(Transform::IDENTITY);
@@ -278,6 +287,7 @@ pub struct ViewBox {
 
 impl ViewBox {
     /// Parses `min-x min-y width height`; width and height must be positive.
+    #[must_use]
     pub fn parse(s: &str) -> Option<ViewBox> {
         let v = crate::lexer::parse_number_list(s);
         if v.len() != 4 || v[2] <= 0.0 || v[3] <= 0.0 {
@@ -321,6 +331,7 @@ pub struct AspectRatio {
 
 impl AspectRatio {
     /// Parses a `preserveAspectRatio` value; malformed input yields the default (`xMidYMid meet`).
+    #[must_use]
     pub fn parse(s: &str) -> AspectRatio {
         let mut it = s.split_ascii_whitespace();
         let mut first = it.next();
@@ -346,6 +357,7 @@ impl AspectRatio {
 }
 
 /// Computes the transform mapping `vb` into a `width` × `height` viewport.
+#[must_use]
 pub fn view_box_transform(vb: &ViewBox, ar: AspectRatio, width: f32, height: f32) -> Transform {
     let sx = width / vb.width;
     let sy = height / vb.height;

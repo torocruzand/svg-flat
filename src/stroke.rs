@@ -54,6 +54,7 @@ pub struct StrokeStyle {
 
 impl StrokeStyle {
     /// A solid stroke of `width` with default caps, joins and miter limit.
+    #[must_use]
     pub fn new(width: f32) -> Self {
         StrokeStyle {
             width,
@@ -263,6 +264,7 @@ fn circle(c: Point, r: f32, tolerance: f32) -> Vec<Point> {
 /// Returns `None` if the outline would need more than `max_points` points
 /// ([`DEFAULT_MAX_STROKE_POINTS`] is a reasonable budget). `tolerance` is
 /// the maximum deviation of round joins and caps from true arcs.
+#[must_use]
 pub fn stroke_polylines(
     polys: &[Polyline],
     style: &StrokeStyle,
@@ -448,6 +450,7 @@ fn add_join(
 /// let bounds = outline.bounds().expect("non-empty");
 /// assert_eq!((bounds.y0, bounds.y1), (-1.0, 1.0));
 /// ```
+#[must_use]
 pub fn stroke_to_path(path: &Path, style: &StrokeStyle, tolerance: f32, max_points: usize) -> Option<Path> {
     let polys = path.flatten(tolerance);
     let outlines = stroke_polylines(&polys, style, tolerance, max_points)?;

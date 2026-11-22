@@ -116,27 +116,32 @@ impl PartialEq for VectorScene {
 
 impl VectorScene {
     /// Rasterizes the scene with the built-in CPU rasterizer.
+    #[must_use]
     pub fn render(&self) -> Pixmap {
         render_scene(self, 0.1)
     }
 
     /// Draw commands in painter's order.
+    #[must_use]
     pub fn commands(&self) -> &[SceneCommand] {
         &self.commands
     }
 
     /// Consumes the scene, returning its commands.
+    #[must_use]
     pub fn into_commands(self) -> Vec<SceneCommand> {
         self.commands
     }
 
     /// The limits the scene is built under (the defaults unless set by
     /// [`with_limits`](Self::with_limits) or a flatten).
+    #[must_use]
     pub fn limits(&self) -> RenderLimits {
         self.limits
     }
 
     /// Sets the limits the scene is built under.
+    #[must_use]
     pub fn with_limits(mut self, limits: RenderLimits) -> Self {
         self.limits = limits;
         self
@@ -282,6 +287,7 @@ impl VectorScene {
 
     /// Layers opened by [`push_layer`](Self::push_layer) (or a command
     /// list) and not yet closed. The rasterizer closes any left open.
+    #[must_use]
     pub fn open_layers(&self) -> usize {
         self.open_layers
     }
@@ -330,16 +336,19 @@ impl VectorScene {
     /// Most commands' worth of capacity [`clear`](Self::clear) keeps:
     /// twice [`RenderLimits::max_scene_commands`] (draws plus the layers
     /// around them).
+    #[must_use]
     pub fn retained_commands(&self) -> usize {
         self.limits.max_scene_commands.saturating_mul(2)
     }
 
     /// Capacity of the command list.
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.commands.capacity()
     }
 
     /// Returns `true` if the scene draws nothing.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.commands.iter().any(|c| {
             matches!(
@@ -471,6 +480,7 @@ pub enum BlendMode {
 
 impl BlendMode {
     /// Parses a `mix-blend-mode` keyword.
+    #[must_use]
     pub fn parse(s: &str) -> Option<BlendMode> {
         Some(match s.trim() {
             "normal" => BlendMode::Normal,
@@ -594,6 +604,7 @@ pub struct PathId(usize);
 
 impl PathId {
     /// The id of `path`'s shared allocation.
+    #[must_use]
     pub fn of(path: &Arc<Path>) -> PathId {
         PathId(Arc::as_ptr(path) as usize)
     }
@@ -608,6 +619,7 @@ pub struct GradientId(usize);
 
 impl GradientId {
     /// The id of a stop list's shared allocation.
+    #[must_use]
     pub fn of(stops: &Arc<[GradientStop]>) -> GradientId {
         GradientId(Arc::as_ptr(stops) as *const GradientStop as usize)
     }
@@ -615,6 +627,7 @@ impl GradientId {
 
 impl FillCommand {
     /// Identity of the shared geometry (see [`PathId`]).
+    #[must_use]
     pub fn path_id(&self) -> PathId {
         PathId::of(&self.path)
     }
@@ -622,6 +635,7 @@ impl FillCommand {
 
 impl StrokeCommand {
     /// Identity of the shared geometry (see [`PathId`]).
+    #[must_use]
     pub fn path_id(&self) -> PathId {
         PathId::of(&self.path)
     }
@@ -629,6 +643,7 @@ impl StrokeCommand {
 
 impl LinearGradient {
     /// Identity of the shared stop list (see [`GradientId`]).
+    #[must_use]
     pub fn stops_id(&self) -> GradientId {
         GradientId::of(&self.stops)
     }
@@ -636,6 +651,7 @@ impl LinearGradient {
 
 impl RadialGradient {
     /// Identity of the shared stop list (see [`GradientId`]).
+    #[must_use]
     pub fn stops_id(&self) -> GradientId {
         GradientId::of(&self.stops)
     }
@@ -1290,6 +1306,7 @@ impl VectorScene {
     /// The list is not checked against the limits (the rasterizer enforces
     /// them when rendering), but it counts towards them for commands added
     /// later with [`push_fill`](Self::push_fill) and friends.
+    #[must_use]
     pub fn new(width: u32, height: u32, commands: Vec<SceneCommand>) -> Self {
         let mut scene = VectorScene {
             width,
@@ -1332,6 +1349,7 @@ impl StrokeCommand {
 
 impl ImageCommand {
     /// A smoothly sampled image placed by `transform` (image pixels → device).
+    #[must_use]
     pub fn new(image: Arc<Pixmap>, transform: Transform) -> Self {
         ImageCommand {
             image,
@@ -1343,6 +1361,7 @@ impl ImageCommand {
 
 impl LayerCommand {
     /// A layer with `opacity` and no clip, mask, filter or blending.
+    #[must_use]
     pub fn new(opacity: f32) -> Self {
         LayerCommand {
             opacity,
@@ -1356,6 +1375,7 @@ impl LayerCommand {
 
 impl ClipPath {
     /// The union of `shapes`.
+    #[must_use]
     pub fn new(shapes: Vec<ClipShape>) -> Self {
         ClipPath { shapes, clip: None }
     }
@@ -1375,6 +1395,7 @@ impl ClipShape {
 
 impl Mask {
     /// A mask rendered from `commands`, without a region or nested mask.
+    #[must_use]
     pub fn new(kind: MaskKind, commands: Vec<SceneCommand>) -> Self {
         Mask {
             kind,
@@ -1400,6 +1421,7 @@ impl PatternPaint {
 
 impl GradientStop {
     /// A stop at `offset` (0..=1).
+    #[must_use]
     pub fn new(offset: f32, color: Color) -> Self {
         GradientStop { offset, color }
     }
@@ -1444,6 +1466,7 @@ impl RadialGradient {
 
 impl TextOutline {
     /// Outlines (origin at the start of the baseline, y down) and advance.
+    #[must_use]
     pub fn new(path: Path, advance: f32) -> Self {
         TextOutline { path, advance }
     }

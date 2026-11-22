@@ -436,16 +436,19 @@ impl SvgDocument {
     }
 
     /// Intrinsic size in CSS pixels (from `width`/`height`, else the `viewBox`, else 100×100).
+    #[must_use]
     pub fn size(&self) -> (f32, f32) {
         (self.width, self.height)
     }
 
     /// The root `viewBox`, if any.
+    #[must_use]
     pub fn view_box(&self) -> Option<ViewBox> {
         self.view_box
     }
 
     /// The root `preserveAspectRatio`.
+    #[must_use]
     pub fn aspect_ratio(&self) -> AspectRatio {
         self.aspect
     }
@@ -453,11 +456,13 @@ impl SvgDocument {
     /// Resolves the document into a [`VectorScene`] for a `target_width` ×
     /// `target_height` pixel viewport. `current_color` is the initial value
     /// of the CSS `color` property (used by `currentColor`).
+    #[must_use]
     pub fn flatten(&self, target_width: u32, target_height: u32, current_color: Color) -> VectorScene {
         self.flatten_with_options(target_width, target_height, current_color, &RenderOptions::default())
     }
 
     /// Like [`flatten`](Self::flatten) with custom [`RenderOptions`].
+    #[must_use]
     pub fn flatten_with_options(
         &self,
         target_width: u32,
@@ -512,6 +517,7 @@ impl SvgDocument {
     /// Returns an empty (0×0) pixmap when the size is zero or exceeds
     /// [`raster::MAX_PIXELS`]; use [`try_render_rgba`](Self::try_render_rgba)
     /// to get an error instead.
+    #[must_use]
     pub fn render_rgba(&self, width: u32, height: u32, current_color: Color) -> Pixmap {
         self.try_render_rgba(width, height, current_color)
             .unwrap_or_else(|_| Pixmap::empty())

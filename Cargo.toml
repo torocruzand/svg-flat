@@ -51,3 +51,6 @@ needless_pass_by_value = "warn"
 redundant_clone = "warn"
 semicolon_if_nothing_returned = "warn"
 manual_let_else = "warn"
+# API: a pure function whose result is dropped is a bug at the call site.
+must_use_candidate = "warn"
+return_self_not_must_use = "warn"

@@ -130,6 +130,7 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [
 
 /// Decodes a PNG into a straight-alpha RGBA pixmap. Returns `None` for
 /// malformed, unsupported or oversized images.
+#[must_use]
 pub fn decode_png(data: &[u8]) -> Option<Pixmap> {
     const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut rest = data.strip_prefix(&SIG)?;

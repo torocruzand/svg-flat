@@ -55,6 +55,7 @@ pub struct FilterPrimitive {
 impl Filter {
     /// A filter chain over `region` (user space) with `transform` (user →
     /// device pixels).
+    #[must_use]
     pub fn new(region: Rect, transform: Transform, primitives: Vec<FilterPrimitive>) -> Self {
         Filter {
             region,
@@ -66,6 +67,7 @@ impl Filter {
 
 impl FilterPrimitive {
     /// A primitive with the given subregion, operating in linearRGB.
+    #[must_use]
     pub fn new(kind: FilterKind, subregion: Rect) -> Self {
         FilterPrimitive {
             kind,

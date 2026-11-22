@@ -54,16 +54,19 @@ const KAPPA: f32 = 0.552_284_8;
 
 impl Path {
     /// Creates an empty path.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// The path segments.
+    #[must_use]
     pub fn segments(&self) -> &[PathSegment] {
         &self.segments
     }
 
     /// Returns `true` if the path has no drawing segments.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.segments.iter().any(|s| !matches!(s, PathSegment::MoveTo(_)))
     }
@@ -118,6 +121,7 @@ impl Path {
     }
 
     /// The current point (end of the last segment).
+    #[must_use]
     pub fn current_point(&self) -> Point {
         self.current
     }
@@ -154,6 +158,7 @@ impl Path {
     /// assert_eq!(path.segments().len(), 2);
     /// assert!(Path::parse("M 0 0 L 10 10 L 20").is_err());
     /// ```
+    #[must_use]
     pub fn parse_lenient(d: &str) -> Path {
         parse_inner(d).0
     }
@@ -173,6 +178,7 @@ impl Path {
     }
 
     /// An axis-aligned rectangle with optional rounded corners.
+    #[must_use]
     pub fn rect(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Path {
         let mut p = Path::new();
         // Not `clamp`: it panics when the bound is negative or NaN.
@@ -218,6 +224,7 @@ impl Path {
     }
 
     /// An ellipse.
+    #[must_use]
     pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Path {
         let mut p = Path::new();
         let (kx, ky) = (rx * KAPPA, ry * KAPPA);
@@ -247,11 +254,13 @@ impl Path {
     }
 
     /// A circle.
+    #[must_use]
     pub fn circle(cx: f32, cy: f32, r: f32) -> Path {
         Path::ellipse(cx, cy, r, r)
     }
 
     /// Returns a copy of the path with every point transformed.
+    #[must_use]
     pub fn transform(&self, t: &Transform) -> Path {
         if t.is_identity() {
             return self.clone();
@@ -276,6 +285,7 @@ impl Path {
 
     /// Tight axis-aligned bounds of the path geometry (control points are
     /// not included unless they lie on the curve), or `None` if empty.
+    #[must_use]
     pub fn bounds(&self) -> Option<Rect> {
         let mut r: Option<Rect> = None;
         let mut add = |p: Point| {
@@ -328,6 +338,7 @@ impl Path {
 
     /// Flattens the path into polylines whose deviation from the true
     /// curves is at most `tolerance` (in the path's coordinate units).
+    #[must_use]
     pub fn flatten(&self, tolerance: f32) -> Vec<Polyline> {
         self.flatten_culled(tolerance, None)
     }
@@ -340,6 +351,7 @@ impl Path {
     /// control points, so the area between a culled curve and its chord
     /// never meets `cull`. It bounds the work for curves with huge
     /// off-screen excursions.
+    #[must_use]
     pub fn flatten_culled(&self, tolerance: f32, cull: Option<Rect>) -> Vec<Polyline> {
         let mut out = Vec::new();
         let mut cur_poly: Vec<Point> = Vec::new();

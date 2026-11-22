@@ -43,6 +43,7 @@ pub struct Pixmap {
 
 impl Pixmap {
     /// Creates a transparent pixmap, or `None` if the size is zero or exceeds [`MAX_PIXELS`].
+    #[must_use]
     pub fn new(width: u32, height: u32) -> Option<Pixmap> {
         let n = width as u64 * height as u64;
         if n == 0 || n > MAX_PIXELS {
@@ -56,6 +57,7 @@ impl Pixmap {
     }
 
     /// An empty 0×0 pixmap.
+    #[must_use]
     pub fn empty() -> Pixmap {
         Pixmap {
             width: 0,
@@ -65,6 +67,7 @@ impl Pixmap {
     }
 
     /// Wraps existing straight-alpha RGBA8 data. Returns `None` if the length does not match.
+    #[must_use]
     pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Pixmap> {
         if data.len() as u64 != width as u64 * height as u64 * 4 {
             return None;
@@ -73,26 +76,31 @@ impl Pixmap {
     }
 
     /// Width in pixels.
+    #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Height in pixels.
+    #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
 
     /// Straight-alpha RGBA8 bytes.
+    #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
     /// Consumes the pixmap, returning its RGBA8 bytes.
+    #[must_use]
     pub fn into_data(self) -> Vec<u8> {
         self.data
     }
 
     /// Returns the pixel at `(x, y)` or `None` when out of bounds.
+    #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> Option<Color> {
         if x >= self.width || y >= self.height {
             return None;
@@ -107,6 +115,7 @@ impl Pixmap {
     }
 
     /// Premultiplied-alpha RGBA8 copy (the layout `tiny-skia` uses).
+    #[must_use]
     pub fn to_premultiplied(&self) -> Vec<u8> {
         self.data
             .as_chunks::<4>()
@@ -122,6 +131,7 @@ impl Pixmap {
 
     /// Composites over an opaque `background` and packs as `0x00RRGGBB`
     /// (the format `softbuffer` expects).
+    #[must_use]
     pub fn to_0rgb_u32(&self, background: Color) -> Vec<u32> {
         self.data
             .as_chunks::<4>()
@@ -136,6 +146,7 @@ impl Pixmap {
     }
 
     /// Encodes the pixmap as an (uncompressed) PNG file.
+    #[must_use]
     pub fn encode_png(&self) -> Vec<u8> {
         png::encode(self.width, self.height, &self.data)
     }
@@ -215,6 +226,7 @@ pub const MAX_THREADS: usize = 64;
 /// curve flattening tolerance in device pixels.
 ///
 /// Returns an empty pixmap if the scene size is zero or exceeds [`MAX_PIXELS`].
+#[must_use]
 pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
     let opts = RasterOptions {
         tolerance,
@@ -267,11 +279,13 @@ struct Scratch {
 
 impl Rasterizer {
     /// A rasterizer with no buffers yet.
+    #[must_use]
     pub fn new() -> Rasterizer {
         Rasterizer::default()
     }
 
     /// Approximate bytes of buffers kept for the next frame.
+    #[must_use]
     pub fn retained_bytes(&self) -> usize {
         let s = &self.scratch;
         s.edges.capacity() * size_of::<Edge>()
@@ -624,6 +638,7 @@ impl SceneCommand {
     ///
     /// Computed on each call (a pass over the path), not stored: hosts
     /// that cull or batch by bounds can cache them per [`PathId`](crate::PathId).
+    #[must_use]
     pub fn device_bounds(&self) -> Option<Rect> {
         match self {
             SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
