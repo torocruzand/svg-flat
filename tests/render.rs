@@ -2144,3 +2144,29 @@ fn gradient_href_skips_invalid_and_foreign_attributes() {
     let (left, right) = (px(&pm, 10, 5), px(&pm, 19, 5));
     assert!(left[0] > 200 && right[2] > 200, "{left:?} {right:?}");
 }
+
+#[test]
+fn radial_gradient_svg2_focal_radius_and_cone() {
+    let stops = r##"<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>"##;
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10">
+            <radialGradient id="eq" fr="0.5">{stops}</radialGradient>
+            <radialGradient id="neg" r="-1">{stops}</radialGradient>
+            <radialGradient id="cone" gradientUnits="userSpaceOnUse" cx="25" cy="5" r="2" fx="35" fy="5">{stops}</radialGradient>
+            <rect width="10" height="10" fill="url(#eq)"/>
+            <rect x="10" width="10" height="10" fill="url(#neg)"/>
+            <rect x="20" width="20" height="10" fill="url(#cone)"/></svg>"##
+        ),
+        40,
+        10,
+    );
+    // fr = r: inside the circle is before the start, the corners past the end.
+    assert_eq!(px(&pm, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 0, 0), [0, 0, 255, 255]);
+    // A negative r draws as r = 0: the last stop.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+    // A focal point outside the end circle makes a cone: off it, nothing.
+    assert_eq!(px(&pm, 30, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 21, 5)[3], 255);
+}

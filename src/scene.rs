@@ -3132,10 +3132,10 @@ impl Builder<'_, '_> {
             } else {
                 cy
             };
-            let fr = coord("fr", pct(0.0), vp.diag());
-            if r < 0.0 || fr < 0.0 {
-                return None;
-            }
+            // Negative radii are errors: like resvg, `r` < 0 draws as
+            // `r` = 0 (the last stop) and `fr` < 0 as 0.
+            let r = r.max(0.0);
+            let fr = coord("fr", pct(0.0), vp.diag()).max(0.0);
             Some(Paint::from(RadialGradient {
                 cx,
                 cy,
