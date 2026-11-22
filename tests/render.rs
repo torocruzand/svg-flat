@@ -2404,3 +2404,32 @@ fn marker_overflow_inherit_takes_the_parent_value() {
     assert_eq!(px(&pm, 13, 5)[3], 0);
     assert_eq!(px(&pm, 15, 5), [0, 255, 0, 255]);
 }
+
+#[test]
+fn drop_shadow_function_color_units_and_deviation() {
+    // currentColor (and the default color) is the element's color; em
+    // lengths use its font size.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="10" font-size="8">
+            <rect width="4" height="4" fill="red" color="lime" filter="drop-shadow(currentColor 0.5em 0)"/>
+            <rect x="20" width="4" height="4" fill="red" color="blue" filter="drop-shadow(4 0)"/></svg>"##
+        ),
+        40,
+        10,
+    );
+    assert_eq!(px(&pm, 6, 2), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 26, 2), [0, 0, 255, 255]);
+    // The third length is the standard deviation: with 2, a point 6 units
+    // (3 deviations) past the shadow edge still has a trace of it.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="40" height="20">
+            <rect x="10" width="10" height="20" fill="red" filter="drop-shadow(blue 0 0 2)"/></svg>"##
+        ),
+        40,
+        20,
+    );
+    let a = px(&pm, 24, 10)[3];
+    assert!(a > 0 && a < 40, "alpha {a}");
+}

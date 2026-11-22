@@ -977,7 +977,8 @@ fn css_filter_syntax_ok(name: &str, args: &str) -> bool {
             for tok in split_css_tokens(a) {
                 if Length::parse(tok).is_some() {
                     lengths += 1;
-                } else if !tok.contains(',') && parse_color(tok).is_some() {
+                } else if !tok.contains(',') && (tok.eq_ignore_ascii_case("currentcolor") || parse_color(tok).is_some())
+                {
                     colors += 1;
                 } else {
                     return false;
@@ -3192,6 +3193,20 @@ impl<'d> Builder<'d, '_> {
             .flatten()
     }
 
+    /// Computed `font-size` of `id` from the declarations on it and its
+    /// ancestors (for property values resolved outside the cascade).
+    fn font_size_of(&self, id: NodeId) -> f32 {
+        let doc = self.doc;
+        let specified: Vec<&str> = self
+            .ancestors(id)
+            .filter_map(|a| doc.prop(a, "font-size").map(str::trim))
+            .collect();
+        specified
+            .iter()
+            .rev()
+            .fold(16.0, |parent, v| parse_font_size(v, parent).unwrap_or(parent))
+    }
+
     /// `id` and its ancestors, nearest first (at most `max_depth + 1`).
     fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         core::iter::successors(Some(id), |&n| self.doc.parent(n)).take(self.max_depth.saturating_add(1))
@@ -3842,7 +3857,7 @@ impl<'d> Builder<'d, '_> {
                 };
                 self.filter_element(fid, bbox, t, vp, &mut chain)?;
             } else {
-                self.css_filter_function(name, args, bbox, &mut chain)?;
+                self.css_filter_function(name, args, id, bbox, &mut chain)?;
             }
         }
         if chain.prims.is_empty() {
@@ -4360,10 +4375,12 @@ impl<'d> Builder<'d, '_> {
         &mut self,
         name: &str,
         args: &str,
+        id: NodeId,
         bbox: Option<Rect>,
         chain: &mut FilterChain,
     ) -> Option<()> {
         let b = bbox?;
+        let font_size = self.font_size_of(id);
         let source = chain.last_output();
         let input = chain.source(source);
         let amount = |default: f32| -> f32 {
@@ -4382,7 +4399,7 @@ impl<'d> Builder<'d, '_> {
         let (kind, margin) = match name {
             "blur" => {
                 let s = Length::parse(args.trim())
-                    .map_or(0.0, |l| l.resolve(16.0, 1.0))
+                    .map_or(0.0, |l| l.resolve(font_size, 1.0))
                     .max(0.0);
                 (
                     FilterKind::GaussianBlur {
@@ -4473,17 +4490,26 @@ impl<'d> Builder<'d, '_> {
                 )
             }
             "drop-shadow" => {
-                // <offset-x> <offset-y> [<blur>] [<color>] in any order of color.
+                // <offset-x> <offset-y> [<std-deviation>] [<color>], the color
+                // first or last; it defaults to the element's `color`.
+                let current = self
+                    .inherited_prop(id, "color")
+                    .filter(|v| !v.eq_ignore_ascii_case("currentcolor"))
+                    .and_then(parse_color)
+                    .unwrap_or(self.current_color);
                 let mut lengths = Vec::new();
-                let mut color = self.current_color;
+                let mut color = current;
                 for tok in split_css_tokens(args) {
                     match Length::parse(tok) {
-                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(16.0, 1.0)),
+                        Some(l) if lengths.len() < 3 => lengths.push(l.resolve(font_size, 1.0)),
+                        _ if tok.eq_ignore_ascii_case("currentcolor") => color = current,
                         _ => color = parse_color(tok).unwrap_or(color),
                     }
                 }
                 let (dx, dy) = (lengths.first().copied()?, lengths.get(1).copied()?);
-                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0) / 2.0;
+                // The third length is the standard deviation itself (the
+                // SVG equivalent is feGaussianBlur stdDeviation="[radius]").
+                let blur = lengths.get(2).copied().unwrap_or(0.0).max(0.0);
                 (
                     FilterKind::DropShadow {
                         input,
