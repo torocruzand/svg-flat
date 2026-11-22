@@ -68,6 +68,30 @@ The resulting `VectorScene` is the public GPU-facing contract: paths are in
 user space with a full user→device transform, gradients carry their own
 gradient→user transform, and strokes carry their style in user units.
 
+### Frame reuse and programmatic scenes
+
+* **Document caches** (`DocCache`, shared by clones through an `Arc`):
+  one `OnceLock` slot per node for `path` / `polyline` / `polygon`
+  geometry, and a mutex-guarded map of resolved stops per (owner,
+  current color), capped by `MAX_CACHED_GRADIENTS`. An entry is stored
+  only once complete (parsing is pure; stops are inserted after their
+  budget was charged), so cancellation cannot leave a wrong entry.
+  Repeated flattens hand out the same `Arc`s: `PathId` / `GradientId`
+  are their addresses, stable while the allocation lives.
+* **`VectorScene`** keeps its command list private with two counters
+  (open layers, draws + layer pushes) that the `push_*` methods check
+  against `max_scene_commands` and `MAX_LAYER_NESTING`. `clear` keeps at
+  most twice `max_scene_commands` of capacity. `push_document` builds the
+  document capped one draw past the remaining room, so a document that
+  does not fit is detected without building more than fits.
+* **Opacity folding**: closing a layer that only has opacity (no clip,
+  mask, filter, blend) and holds exactly one fill or stroke moves the
+  opacity into the paint and drops the layer, in documents and in
+  `pop_layer`. One draw covers each pixel once, so this is exact. A solid
+  color folds only while opaque, so its 8-bit alpha is rounded at most
+  once (as for shape opacity); chained folds would stall deep opacity
+  nesting, which the 16-bit layers exist to avoid.
+
 ### Text (`scene/text.rs`)
 
 The host's `GlyphOutliner` shapes text and answers the Unicode questions;
@@ -150,7 +174,17 @@ svg-flat embeds no Unicode tables. Every answer is untrusted.
    * Layer decisions (real or virtual, memory) never depend on the thread
      count. Extra threads' scratch must fit the remaining
      `max_layer_bytes`, or fewer threads are used.
-8. **Clip masks.** Each shape is scanned over its own device bounds, and
+8. **Reusable state** (`Rasterizer`). Buffers move into the renderer for
+   a frame and back afterwards: edges, crossings and coverage rows,
+   flattened fill points (fills flatten straight into them), spare layer
+   buffers and gradient lookup tables. Spare layers count with live
+   layers against `max_layer_bytes`; point and edge buffers are trimmed
+   to `max_path_edges`. A lookup table holds a `Weak` to its stops, so
+   its pointer key cannot be reused by another stop list while the entry
+   exists; dead entries are pruned each frame. Pattern tiles are not
+   kept between frames. Top-level draws beyond `max_scene_commands` are
+   skipped, whoever built the scene.
+9. **Clip masks.** Each shape is scanned over its own device bounds, and
    skipped when the rows it touches are already fully covered; coverage
    within 1/4096 of full snaps to 1 so fractional edges saturate.
 

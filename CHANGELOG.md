@@ -11,6 +11,49 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 13: scene construction and frame reuse)
+- Per-document caches: geometry of `path` / `polyline` / `polygon` and
+  resolved gradient stops are computed once per document (shared by
+  clones) and reused by every flatten. `PathId` and `GradientId`
+  (`FillCommand::path_id`, `StrokeCommand::path_id`,
+  `LinearGradient::stops_id`, `RadialGradient::stops_id`) identify the
+  shared allocations, so GPU hosts can key uploads by them across frames.
+- `SvgDocument::flatten_into` writes into an existing `VectorScene`;
+  `VectorScene::clear` keeps capacity up to twice `max_scene_commands`.
+- `Rasterizer` with `render_into(&scene, &mut pixmap, &opts)`: edge,
+  crossing, row and point buffers, spare layer buffers (counted against
+  `max_layer_bytes`) and gradient lookup tables are kept between frames.
+- Building scenes by hand: `VectorScene::push_fill`, `push_stroke`,
+  `push_image`, `push_layer`, `pop_layer`, `with_limits`, `open_layers`.
+  Draws and layers count against `max_scene_commands`, layers nest at
+  most `scene::MAX_LAYER_NESTING` deep, and errors are the new
+  `SvgError::SceneCommandLimit`, `LayerNesting` and `UnbalancedLayer`.
+- `VectorScene::push_document` embeds a document at a transform, clipped
+  to its viewport; it fits whole or leaves the scene unchanged.
+- `SceneCommand::device_bounds`, computed on demand.
+- `Color::oklab` and `Color::oklch` (non-finite input gives transparent
+  black).
+- `From` impls building a `Paint` from a color, gradient or pattern.
+- `tools/gpu-scene-bench`: a standalone criterion / allocation benchmark
+  crate (not a dependency of the library) with recorded numbers in its
+  `baseline.md`.
+
+### Changed (phase 13)
+- `Paint::LinearGradient`, `Paint::RadialGradient` and `Paint::Pattern`
+  are boxed: `SceneCommand` shrinks from 192 to 112 bytes.
+- `VectorScene::commands` is private: read it with `commands()` or
+  `into_commands()`, build with `VectorScene::new` or the `push_*` methods.
+- The rasterizer enforces `max_scene_commands` on top-level draws, so a
+  hand-built command list cannot exceed it either.
+- A group whose only effect is opacity and which holds a single fill or
+  stroke folds the opacity into that draw's paint (no layer); a solid
+  color folds only while opaque, so deep opacity chains keep 16-bit
+  precision.
+
+### Fixed (phase 13)
+- A hand-built radial gradient with a NaN radius panicked in the
+  rasterizer (found by the extended fuzzer).
+
 ### Added (phase 12: text)
 - `GlyphOutliner::grapheme_boundaries` and `GlyphOutliner::bidi_levels`,
   with defaults that keep the old behaviour (every `char` a cluster,
