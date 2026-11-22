@@ -1942,7 +1942,8 @@ impl Builder<'_, '_> {
             w: vb.width,
             h: vb.height,
         };
-        if doc.prop(root, "display") == Some("none") {
+        // Conditional attributes apply to the root as to any element.
+        if doc.prop(root, "display") == Some("none") || !self.conditions_pass(root) {
             return;
         }
         let ar = doc.aspect_ratio();

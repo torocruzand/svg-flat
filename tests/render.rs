@@ -2273,3 +2273,10 @@ fn switch_chooses_a_display_none_child() {
     );
     assert_eq!(px(&pm, 0, 0), [0, 0, 0, 0]);
 }
+
+#[test]
+fn conditional_attributes_on_the_root() {
+    let svg = |cond: &str| format!(r##"<svg {SVG} width="1" height="1" {cond}><rect width="1" height="1"/></svg>"##);
+    assert_eq!(px(&render(&svg(r#"requiredExtensions="x""#), 1, 1), 0, 0)[3], 0);
+    assert_eq!(px(&render(&svg(""), 1, 1), 0, 0)[3], 255);
+}
