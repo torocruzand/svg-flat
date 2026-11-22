@@ -157,12 +157,20 @@ impl VectorScene {
         self.push_counted(SceneCommand::Fill(fill))
     }
 
-    /// Appends a stroke (errors as [`push_fill`](Self::push_fill)).
+    /// Appends a stroke.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_fill`](Self::push_fill).
     pub fn push_stroke(&mut self, stroke: StrokeCommand) -> Result<(), SvgError> {
         self.push_counted(SceneCommand::Stroke(stroke))
     }
 
-    /// Appends an image (errors as [`push_fill`](Self::push_fill)).
+    /// Appends an image.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_fill`](Self::push_fill).
     pub fn push_image(&mut self, image: ImageCommand) -> Result<(), SvgError> {
         self.push_counted(SceneCommand::Image(image))
     }
@@ -456,25 +464,40 @@ pub struct LayerCommand {
 
 /// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[expect(missing_docs, reason = "the variant names are the CSS keywords")]
 #[non_exhaustive]
 pub enum BlendMode {
+    /// `normal`: the source replaces the backdrop.
     #[default]
     Normal,
+    /// `multiply`: backdrop × source (darkens).
     Multiply,
+    /// `screen`: inverse of multiplying the inverses (lightens).
     Screen,
+    /// `overlay`: multiply or screen, depending on the backdrop.
     Overlay,
+    /// `darken`: the darker of backdrop and source.
     Darken,
+    /// `lighten`: the lighter of backdrop and source.
     Lighten,
+    /// `color-dodge`: brightens the backdrop towards the source.
     ColorDodge,
+    /// `color-burn`: darkens the backdrop towards the source.
     ColorBurn,
+    /// `hard-light`: multiply or screen, depending on the source.
     HardLight,
+    /// `soft-light`: a softer version of `hard-light`.
     SoftLight,
+    /// `difference`: the absolute difference of backdrop and source.
     Difference,
+    /// `exclusion`: like `difference`, with lower contrast.
     Exclusion,
+    /// `hue`: the source hue with the backdrop saturation and luminosity.
     Hue,
+    /// `saturation`: the source saturation with the backdrop hue and luminosity.
     Saturation,
+    /// `color`: the source hue and saturation with the backdrop luminosity.
     Color,
+    /// `luminosity`: the source luminosity with the backdrop hue and saturation.
     Luminosity,
 }
 

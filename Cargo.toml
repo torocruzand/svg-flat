@@ -54,3 +54,4 @@ manual_let_else = "warn"
 # API: a pure function whose result is dropped is a bug at the call site.
 must_use_candidate = "warn"
 return_self_not_must_use = "warn"
+missing_errors_doc = "warn"

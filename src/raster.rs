@@ -236,6 +236,15 @@ pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
 }
 
 /// Renders a scene into a pixmap.
+///
+/// Use a [`Rasterizer`] instead to reuse buffers between frames.
+///
+/// # Errors
+///
+/// As [`Rasterizer::render_into`]: [`SvgError::InvalidSize`] for an empty
+/// or oversized scene and [`SvgError::Cancelled`] when the cancel flag is
+/// set. Draws past [`RenderLimits::max_scene_commands`] are skipped, not
+/// reported.
 pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) -> Result<Pixmap, SvgError> {
     let mut pm = Pixmap::empty();
     Rasterizer::new().render_into(scene, &mut pm, opts)?;

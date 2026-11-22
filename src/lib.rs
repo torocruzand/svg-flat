@@ -351,6 +351,30 @@ impl fmt::Debug for RenderOptions<'_> {
 }
 
 /// A parsed, validated SVG document.
+///
+/// Parsing checks every limit in [`ParseOptions`] and the reference graph
+/// (cycles, external references, expansion size) up front, so a document
+/// that parses can be rendered at any size without further errors other
+/// than an invalid output size or cancellation.
+///
+/// `SvgDocument` is `Send + Sync`. Clones are cheap to flatten: they share
+/// the cache of parsed geometry and gradient stops, as do several threads
+/// rendering one document.
+///
+/// ```
+/// use svg_flat::{Color, ParseOptions, SvgDocument};
+///
+/// let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+///     <rect width="8" height="8" fill="red"/>
+/// </svg>"#;
+/// let doc = SvgDocument::parse_with_options(svg, &ParseOptions::default().max_nodes(1_000))?;
+/// assert_eq!(doc.size(), (16.0, 8.0));
+///
+/// let pixmap = doc.try_render_rgba(16, 8, Color::BLACK)?;
+/// assert_eq!(pixmap.pixel(2, 2), Some(Color::rgb(255, 0, 0)));
+/// assert_eq!(pixmap.pixel(12, 2), Some(Color::TRANSPARENT));
+/// # Ok::<(), svg_flat::SvgError>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct SvgDocument {
     nodes: Vec<xml::Node>,
@@ -371,6 +395,13 @@ pub struct SvgDocument {
 
 impl SvgDocument {
     /// Parses an SVG document with default [`ParseOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`SvgError`] about the input: malformed XML
+    /// ([`SvgError::Xml`]), a root element other than `<svg>`, an exceeded
+    /// [`ParseOptions`] limit, or a cyclic or external reference that the
+    /// options reject.
     pub fn parse(svg: &str) -> Result<SvgDocument, SvgError> {
         Self::parse_with_options(svg, &ParseOptions::default())
     }
@@ -379,6 +410,12 @@ impl SvgDocument {
     /// (`.svgz`), UTF-8 or UTF-16 (BOM or XML signature), or a single-byte
     /// encoding (ISO-8859-1/2/15, Windows-1250/1251/1252, KOI8-R) when the
     /// XML declaration says so.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse), plus [`SvgError::InvalidEncoding`],
+    /// [`SvgError::UnsupportedEncoding`] and [`SvgError::Decompress`] for
+    /// input that cannot be decoded.
     pub fn from_bytes(data: &[u8]) -> Result<SvgDocument, SvgError> {
         Self::from_bytes_with_options(data, &ParseOptions::default())
     }
@@ -386,6 +423,10 @@ impl SvgDocument {
     /// Like [`from_bytes`](Self::from_bytes) with custom options. The
     /// decompressed size of `.svgz` input is bounded by
     /// [`ParseOptions::max_input_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// As [`from_bytes`](Self::from_bytes).
     pub fn from_bytes_with_options(data: &[u8], options: &ParseOptions) -> Result<SvgDocument, SvgError> {
         if data.len() > options.max_input_bytes {
             return Err(SvgError::InputTooLarge {
@@ -397,6 +438,13 @@ impl SvgDocument {
     }
 
     /// Parses an SVG document with custom options.
+    ///
+    /// # Errors
+    ///
+    /// Any [`SvgError`] about the input: malformed XML
+    /// ([`SvgError::Xml`]), a root element other than `<svg>`, an exceeded
+    /// [`ParseOptions`] limit, or a cyclic or external reference that the
+    /// options reject.
     pub fn parse_with_options(svg: &str, options: &ParseOptions) -> Result<SvgDocument, SvgError> {
         // No setting may lift the depth above the ceiling (a resource bound).
         let options = &ParseOptions {
@@ -515,6 +563,10 @@ impl SvgDocument {
     /// reports cancellation through [`RenderOptions::cancel`] as an error
     /// instead of returning an empty scene. Scene building polls the flag
     /// regularly, so even very large documents stop promptly.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::Cancelled`] when the cancel flag is set.
     pub fn try_flatten_with_options(
         &self,
         target_width: u32,
@@ -544,11 +596,34 @@ impl SvgDocument {
     }
 
     /// Renders the document, failing on invalid output sizes.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::InvalidSize`] when `width × height` is zero or exceeds
+    /// [`raster::MAX_PIXELS`].
     pub fn try_render_rgba(&self, width: u32, height: u32, current_color: Color) -> Result<Pixmap, SvgError> {
         self.render_rgba_with_options(width, height, current_color, &RenderOptions::default())
     }
 
     /// Renders the document with custom [`RenderOptions`].
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::InvalidSize`] when `width × height` is zero or exceeds
+    /// [`raster::MAX_PIXELS`], and [`SvgError::Cancelled`] when
+    /// [`RenderOptions::cancel`] is set before rendering finishes.
+    ///
+    /// ```
+    /// use std::sync::atomic::AtomicBool;
+    /// use svg_flat::{Color, RenderOptions, SvgDocument, SvgError};
+    ///
+    /// let doc = SvgDocument::parse(r#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="40"/></svg>"#)?;
+    /// // Another thread would set the flag to stop a long render.
+    /// let cancel = AtomicBool::new(true);
+    /// let options = RenderOptions::default().cancel(Some(&cancel)).tolerance(0.25);
+    /// assert_eq!(doc.render_rgba_with_options(64, 64, Color::BLACK, &options), Err(SvgError::Cancelled));
+    /// # Ok::<(), SvgError>(())
+    /// ```
     pub fn render_rgba_with_options(
         &self,
         width: u32,

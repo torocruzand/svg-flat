@@ -304,19 +304,28 @@ impl ViewBox {
 
 /// Alignment part of `preserveAspectRatio`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[allow(missing_docs)]
 pub enum Align {
     /// Non-uniform scaling to fill the viewport.
     None,
+    /// `xMinYMin`: align the left edge and the top edge of the view box with the viewport.
     XMinYMin,
+    /// `xMidYMin`: align the horizontal center and the top edge of the view box with the viewport.
     XMidYMin,
+    /// `xMaxYMin`: align the right edge and the top edge of the view box with the viewport.
     XMaxYMin,
+    /// `xMinYMid`: align the left edge and the vertical middle of the view box with the viewport.
     XMinYMid,
+    /// `xMidYMid` (the default): align the horizontal center and the
+    /// vertical middle of the view box with the viewport.
     #[default]
     XMidYMid,
+    /// `xMaxYMid`: align the right edge and the vertical middle of the view box with the viewport.
     XMaxYMid,
+    /// `xMinYMax`: align the left edge and the bottom edge of the view box with the viewport.
     XMinYMax,
+    /// `xMidYMax`: align the horizontal center and the bottom edge of the view box with the viewport.
     XMidYMax,
+    /// `xMaxYMax`: align the right edge and the bottom edge of the view box with the viewport.
     XMaxYMax,
 }
 
