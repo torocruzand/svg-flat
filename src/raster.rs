@@ -2880,9 +2880,11 @@ impl Shader {
                 let (u, v) = (p.x - 0.5, p.y - 0.5);
                 let (x0, y0) = (u.floor(), v.floor());
                 let (fx, fy) = (u - x0, v - y0);
+                // The casts saturate at huge coordinates; so must the neighbours.
                 let (x0, y0) = (x0 as i64, y0 as i64);
-                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x0 + 1, y0));
-                let (c, d) = (image_texel(image, x0, y0 + 1), image_texel(image, x0 + 1, y0 + 1));
+                let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
+                let (a, b) = (image_texel(image, x0, y0), image_texel(image, x1, y0));
+                let (c, d) = (image_texel(image, x0, y1), image_texel(image, x1, y1));
                 [0, 1, 2, 3].map(|k| {
                     let top = a[k] + (b[k] - a[k]) * fx;
                     let bot = c[k] + (d[k] - c[k]) * fx;
