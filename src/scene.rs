@@ -14,7 +14,7 @@ use crate::stroke::{LineCap, LineJoin, StrokeStyle};
 use crate::style::{Color, FillRule, Length, SpecPaint, parse_color, parse_url};
 use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
 use crate::xml::NodeId;
-use crate::{RenderOptions, SvgDocument};
+use crate::{RenderOptions, SvgDocument, SvgError};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -36,10 +36,18 @@ pub struct VectorScene {
     pub height: u32,
     /// Draw commands in painter's order.
     commands: Vec<SceneCommand>,
-    /// Limits the scene was built under: they bound the capacity kept by
-    /// [`clear`](Self::clear).
+    /// Limits the scene is built under: they bound the commands that may
+    /// be added and the capacity kept by [`clear`](Self::clear).
     limits: RenderLimits,
+    /// Layers pushed and not yet popped.
+    open_layers: usize,
+    /// Draws and layer pushes, counted against `limits.max_scene_commands`.
+    used: usize,
 }
+
+/// Maximum number of simultaneously open layers in a [`VectorScene`] built
+/// command by command (the same ceiling as document nesting).
+pub const MAX_LAYER_NESTING: usize = crate::MAX_DEPTH_CEILING;
 
 impl PartialEq for VectorScene {
     fn eq(&self, other: &Self) -> bool {
@@ -75,12 +83,99 @@ impl VectorScene {
         self
     }
 
+    /// Appends a fill.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::SceneCommandLimit`] when the scene already holds
+    /// [`RenderLimits::max_scene_commands`] draws and layers.
+    pub fn push_fill(&mut self, fill: FillCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Fill(fill))
+    }
+
+    /// Appends a stroke (errors as [`push_fill`](Self::push_fill)).
+    pub fn push_stroke(&mut self, stroke: StrokeCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Stroke(stroke))
+    }
+
+    /// Appends an image (errors as [`push_fill`](Self::push_fill)).
+    pub fn push_image(&mut self, image: ImageCommand) -> Result<(), SvgError> {
+        self.push_counted(SceneCommand::Image(image))
+    }
+
+    /// Opens a layer; draws until the matching [`pop_layer`](Self::pop_layer)
+    /// are composited with its opacity, clip, mask, blend mode and filter.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::LayerNesting`] beyond [`MAX_LAYER_NESTING`] open layers,
+    /// or as [`push_fill`](Self::push_fill) (a layer counts as a command).
+    pub fn push_layer(&mut self, layer: LayerCommand) -> Result<(), SvgError> {
+        if self.open_layers >= MAX_LAYER_NESTING {
+            return Err(SvgError::LayerNesting {
+                limit: MAX_LAYER_NESTING,
+            });
+        }
+        self.push_counted(SceneCommand::PushLayer(layer))?;
+        self.open_layers += 1;
+        Ok(())
+    }
+
+    /// Closes the most recent layer.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::UnbalancedLayer`] when no layer is open.
+    pub fn pop_layer(&mut self) -> Result<(), SvgError> {
+        if self.open_layers == 0 {
+            return Err(SvgError::UnbalancedLayer);
+        }
+        self.open_layers -= 1;
+        self.commands.push(SceneCommand::PopLayer);
+        Ok(())
+    }
+
+    /// Layers opened by [`push_layer`](Self::push_layer) (or a command
+    /// list) and not yet closed. The rasterizer closes any left open.
+    pub fn open_layers(&self) -> usize {
+        self.open_layers
+    }
+
+    fn push_counted(&mut self, cmd: SceneCommand) -> Result<(), SvgError> {
+        let limit = self.limits.max_scene_commands;
+        if self.used >= limit {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        self.used += 1;
+        self.commands.push(cmd);
+        Ok(())
+    }
+
+    /// Recomputes the layer and budget counters from the command list.
+    fn recount(&mut self) {
+        let (mut open, mut used) = (0usize, 0usize);
+        for c in &self.commands {
+            match c {
+                SceneCommand::PushLayer(_) => {
+                    open += 1;
+                    used += 1;
+                }
+                SceneCommand::PopLayer => open = open.saturating_sub(1),
+                _ => used += 1,
+            }
+        }
+        self.open_layers = open;
+        self.used = used;
+    }
+
     /// Removes all commands, keeping the allocation for the next frame.
     /// Kept capacity is bounded: above
     /// [`retained_commands`](Self::retained_commands) it shrinks back, so
     /// one huge frame does not pin its memory forever.
     pub fn clear(&mut self) {
         self.commands.clear();
+        self.open_layers = 0;
+        self.used = 0;
         let keep = self.retained_commands();
         if self.commands.capacity() > keep {
             self.commands.shrink_to(keep);
@@ -1044,13 +1139,21 @@ pub trait GlyphOutliner {
 
 impl VectorScene {
     /// A scene of `width × height` pixels with the given commands.
+    ///
+    /// The list is not checked against the limits (the rasterizer enforces
+    /// them when rendering), but it counts towards them for commands added
+    /// later with [`push_fill`](Self::push_fill) and friends.
     pub fn new(width: u32, height: u32, commands: Vec<SceneCommand>) -> Self {
-        VectorScene {
+        let mut scene = VectorScene {
             width,
             height,
             commands,
             limits: RenderLimits::default(),
-        }
+            open_layers: 0,
+            used: 0,
+        };
+        scene.recount();
+        scene
     }
 }
 
@@ -1551,6 +1654,7 @@ pub(crate) fn build_scene_into(
     scene.height = height;
     let commands = std::mem::take(&mut scene.commands);
     scene.commands = build_commands(doc, width, height, current_color, options, 0, commands);
+    scene.recount();
 }
 
 /// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.

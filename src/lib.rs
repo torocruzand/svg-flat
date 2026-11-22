@@ -133,6 +133,20 @@ pub enum SvgError {
         /// Requested height.
         height: u32,
     },
+    /// Adding to a [`VectorScene`] would exceed
+    /// [`RenderLimits::max_scene_commands`] (each draw and each layer counts).
+    SceneCommandLimit {
+        /// The configured limit.
+        limit: usize,
+    },
+    /// A [`VectorScene`] layer would nest deeper than
+    /// [`scene::MAX_LAYER_NESTING`].
+    LayerNesting {
+        /// The nesting limit.
+        limit: usize,
+    },
+    /// [`VectorScene::pop_layer`] was called with no layer open.
+    UnbalancedLayer,
 }
 
 impl fmt::Display for SvgError {
@@ -155,6 +169,9 @@ impl fmt::Display for SvgError {
             SvgError::StyleTooComplex { limit } => write!(f, "stylesheet matching exceeds {limit} steps"),
             SvgError::Cancelled => write!(f, "rendering was cancelled"),
             SvgError::InvalidSize { width, height } => write!(f, "invalid output size {width}x{height}"),
+            SvgError::SceneCommandLimit { limit } => write!(f, "scene exceeds {limit} commands"),
+            SvgError::LayerNesting { limit } => write!(f, "scene layers nest deeper than {limit}"),
+            SvgError::UnbalancedLayer => write!(f, "pop_layer without an open layer"),
         }
     }
 }

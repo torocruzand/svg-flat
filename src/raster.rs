@@ -276,6 +276,7 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
         } else {
             1
         },
+        draws_left: opts.limits.max_scene_commands,
     };
     let base = r.render_isolated(commands, view, world)?;
     let Some(base) = base else {
@@ -858,6 +859,8 @@ struct Renderer<'a> {
     nesting: usize,
     /// Rasterizer threads (1 = calling thread only).
     threads: usize,
+    /// Top-level draws still allowed by `limits.max_scene_commands`.
+    draws_left: usize,
 }
 
 /// Maximum nesting of isolated sub-renders (mask inside pattern inside …).
@@ -1098,6 +1101,7 @@ impl Renderer<'_> {
                 continue;
             }
             match cmd {
+                SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_) if !self.take_draw() => {}
                 SceneCommand::Fill(f) => self.fill(f)?,
                 SceneCommand::Stroke(s) => self.stroke(s)?,
                 SceneCommand::Image(i) => self.image(i)?,
@@ -1113,6 +1117,21 @@ impl Renderer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Spends one top-level draw from [`RenderLimits::max_scene_commands`],
+    /// so a scene built by hand cannot bypass the limit the scene builder
+    /// enforces. Draws inside masks and pattern tiles were already counted
+    /// when they were emitted; they are bounded by their own data.
+    fn take_draw(&mut self) -> bool {
+        if self.nesting > 1 {
+            return true;
+        }
+        if self.draws_left == 0 {
+            return false;
+        }
+        self.draws_left -= 1;
+        true
     }
 
     fn cancelled(&self) -> bool {
@@ -2750,6 +2769,7 @@ mod tests {
             floor: 0,
             nesting: 0,
             threads: 1,
+            draws_left: usize::MAX,
         };
         let rect = IRect {
             x0: 0,

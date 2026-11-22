@@ -173,3 +173,61 @@ fn flatten_into_reuses_and_bounds_the_command_list() {
     assert!(big.capacity() <= big.retained_commands(), "{}", big.capacity());
     assert_eq!(big.retained_commands(), 200);
 }
+
+#[test]
+fn programmatic_scene_builder_checks_balance_and_limits() {
+    let square = || {
+        FillCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            FillRule::NonZero,
+        )
+    };
+    let mut scene = VectorScene::new(4, 4, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(3));
+    assert_eq!(scene.pop_layer(), Err(SvgError::UnbalancedLayer));
+    scene.push_layer(LayerCommand::new(0.5)).unwrap();
+    assert_eq!(scene.open_layers(), 1);
+    scene.push_fill(square()).unwrap();
+    scene
+        .push_stroke(StrokeCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            StrokeStyle::new(1.0),
+        ))
+        .unwrap();
+    // Draws and layers share the budget; a failed push changes nothing.
+    assert_eq!(scene.push_fill(square()), Err(SvgError::SceneCommandLimit { limit: 3 }));
+    assert_eq!(
+        scene.push_layer(LayerCommand::new(1.0)),
+        Err(SvgError::SceneCommandLimit { limit: 3 })
+    );
+    assert_eq!(scene.open_layers(), 1);
+    scene.pop_layer().unwrap();
+    assert_eq!(scene.pop_layer(), Err(SvgError::UnbalancedLayer));
+    assert_eq!(scene.commands().len(), 4);
+    let px = scene.render().pixel(2, 2).unwrap();
+    assert!((126..=129).contains(&px.a), "{px:?}");
+    scene.clear();
+    assert_eq!(scene.open_layers(), 0);
+    scene.push_fill(square()).unwrap();
+}
+
+#[test]
+fn rasterizer_enforces_the_command_limit_on_hand_built_lists() {
+    // Pushing straight into a command list cannot lift the draw limit.
+    let fill = |x: f32| {
+        SceneCommand::Fill(FillCommand::new(
+            Path::rect(x, 0.0, 1.0, 1.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+            FillRule::NonZero,
+        ))
+    };
+    let scene = VectorScene::new(4, 1, (0..4).map(|x| fill(x as f32)).collect());
+    let opts = RasterOptions::default().limits(RenderLimits::default().max_scene_commands(2));
+    let pm = svg_flat::render_scene_with_options(&scene, &opts).unwrap();
+    let alphas: Vec<u8> = (0..4).map(|x| pm.pixel(x, 0).unwrap().a).collect();
+    assert_eq!(alphas, [255, 255, 0, 0]);
+}
