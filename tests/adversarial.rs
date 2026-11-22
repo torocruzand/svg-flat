@@ -868,3 +868,260 @@ fn nested_text_decorations_are_bounded() {
     let opts = RenderOptions::default().glyph_outliner(Some(&TinyOutliner));
     timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
 }
+
+// ---- Programmatic scenes (phase 13) -----------------------------------------
+
+fn unit_fill(t: svg_flat::Transform, paint: Paint) -> svg_flat::FillCommand {
+    svg_flat::FillCommand::new(
+        svg_flat::Path::rect(0.0, 0.0, 8.0, 8.0, 0.0, 0.0),
+        t,
+        paint,
+        svg_flat::FillRule::NonZero,
+    )
+}
+
+#[test]
+fn unbalanced_hand_built_layers_render_bounded() {
+    use svg_flat::{LayerCommand, Transform, VectorScene};
+    // Thousands of stray pops, then thousands of layers never closed.
+    let mut cmds: Vec<SceneCommand> = (0..5_000).map(|_| SceneCommand::PopLayer).collect();
+    for _ in 0..5_000 {
+        cmds.push(SceneCommand::PushLayer(LayerCommand::new(0.99)));
+        cmds.push(SceneCommand::Fill(unit_fill(
+            Transform::IDENTITY,
+            Paint::Solid(Color::BLACK),
+        )));
+    }
+    let scene = VectorScene::new(16, 16, cmds);
+    assert_eq!(scene.open_layers(), 5_000);
+    let pm = timed(|| scene.render());
+    assert_eq!(pm.width(), 16);
+
+    // The builder refuses to nest past its ceiling and to pop what is not open.
+    let mut scene = VectorScene::new(16, 16, Vec::new());
+    let limit = svg_flat::scene::MAX_LAYER_NESTING;
+    for _ in 0..limit {
+        scene.push_layer(LayerCommand::new(0.5)).unwrap();
+    }
+    assert_eq!(
+        scene.push_layer(LayerCommand::new(0.5)),
+        Err(SvgError::LayerNesting { limit })
+    );
+    scene
+        .push_fill(unit_fill(Transform::IDENTITY, Paint::Solid(Color::BLACK)))
+        .unwrap();
+    timed(|| scene.render());
+    for _ in 0..limit {
+        scene.pop_layer().unwrap();
+    }
+    assert_eq!(scene.pop_layer(), Err(SvgError::UnbalancedLayer));
+}
+
+#[test]
+fn huge_programmatic_scenes_stop_at_the_command_limit() {
+    use svg_flat::{Transform, VectorScene};
+    let limits = RenderLimits::default().max_scene_commands(50_000);
+    let mut scene = VectorScene::new(64, 64, Vec::new()).with_limits(limits);
+    let path = std::sync::Arc::new(svg_flat::Path::rect(0.0, 0.0, 1.0, 1.0, 0.0, 0.0));
+    let mut pushed = 0usize;
+    let err = timed(|| {
+        loop {
+            let f = svg_flat::FillCommand::new(
+                path.clone(),
+                Transform::translate((pushed % 64) as f32, (pushed / 64 % 64) as f32),
+                Paint::Solid(Color::BLACK),
+                svg_flat::FillRule::NonZero,
+            );
+            match scene.push_fill(f) {
+                Ok(()) => pushed += 1,
+                Err(e) => break e,
+            }
+        }
+    });
+    assert_eq!(err, SvgError::SceneCommandLimit { limit: 50_000 });
+    assert_eq!(pushed, 50_000);
+    let opts = svg_flat::RasterOptions::default().limits(limits);
+    timed(|| svg_flat::render_scene_with_options(&scene, &opts)).unwrap();
+}
+
+/// An outliner that cancels the build it is called from, mid-document.
+struct CancelOnText<'a>(&'a AtomicBool);
+
+impl svg_flat::GlyphOutliner for CancelOnText<'_> {
+    fn outline(&self, req: &svg_flat::TextRequest<'_>) -> Option<svg_flat::TextOutline> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        let fs = req.font_size;
+        Some(svg_flat::TextOutline::new(
+            svg_flat::Path::rect(0.0, -fs, fs, fs, 0.0, 0.0),
+            fs,
+        ))
+    }
+}
+
+#[test]
+fn cancellation_never_poisons_document_or_rasterizer_caches() {
+    use svg_flat::{Pixmap, RasterOptions, Rasterizer, VectorScene};
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <path d="M0 0h16v16z" fill="url(#g)"/><text x="2" y="20">a</text>
+        <polygon points="16,16 32,16 32,32" fill="url(#g)"/><path id="late" d="M0 32h8v-8z"/></svg>"##;
+    let doc = SvgDocument::parse(svg).unwrap();
+    let fresh = SvgDocument::parse(svg).unwrap().flatten(32, 32, Color::BLACK);
+    for _ in 0..3 {
+        let flag = AtomicBool::new(false);
+        let outliner = CancelOnText(&flag);
+        let opts = RenderOptions::default()
+            .glyph_outliner(Some(&outliner))
+            .cancel(Some(&flag));
+        assert_eq!(
+            doc.try_flatten_with_options(32, 32, Color::BLACK, &opts),
+            Err(SvgError::Cancelled)
+        );
+        // Whatever was cached before the cancel, the next frame is complete.
+        assert_eq!(doc.flatten(32, 32, Color::BLACK).render(), fresh.render());
+    }
+    // A cancelled frame leaves the rasterizer ready for the next one.
+    let mut raster = Rasterizer::new();
+    let mut pm = Pixmap::empty();
+    let mut scene = VectorScene::default();
+    doc.flatten_into(&mut scene, 32, 32, Color::BLACK, &RenderOptions::default());
+    let stop = AtomicBool::new(true);
+    let cancelled = RasterOptions::default().cancel(Some(&stop));
+    assert_eq!(
+        raster.render_into(&scene, &mut pm, &cancelled),
+        Err(SvgError::Cancelled)
+    );
+    raster.render_into(&scene, &mut pm, &RasterOptions::default()).unwrap();
+    assert_eq!(pm, fresh.render());
+}
+
+#[test]
+fn embedding_documents_is_bounded() {
+    use svg_flat::{LayerCommand, Transform, VectorScene};
+    // A document that embeds itself as an SVG image (base64 of a document
+    // with the same structure) stops at the image nesting cap.
+    let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+    let mut svg = inner.to_string();
+    for _ in 0..6 {
+        let b64 = base64(svg.as_bytes());
+        svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/svg+xml;base64,{b64}"/></svg>"#
+        );
+    }
+    let nested = SvgDocument::parse(&svg).unwrap();
+    let opts = RenderOptions::default();
+    let mut scene = VectorScene::new(64, 64, Vec::new());
+    timed(|| scene.push_document(&nested, Transform::IDENTITY, Color::BLACK, &opts)).unwrap();
+
+    // Repeated embedding is bounded by the scene budget ...
+    let big: String = std::iter::once(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">"#.to_string())
+        .chain((0..2_000).map(|i| format!(r#"<rect x="{}" width="1" height="1"/>"#, i % 8)))
+        .chain(std::iter::once("</svg>".to_string()))
+        .collect();
+    let big = SvgDocument::parse(&big).unwrap();
+    let mut scene =
+        VectorScene::new(64, 64, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(10_000));
+    let mut embeds = 0;
+    let err = timed(|| {
+        loop {
+            match scene.push_document(&big, Transform::translate(embeds as f32, 0.0), Color::BLACK, &opts) {
+                Ok(()) => embeds += 1,
+                Err(e) => break e,
+            }
+        }
+    });
+    assert_eq!(err, SvgError::SceneCommandLimit { limit: 10_000 });
+    assert_eq!(embeds, 4);
+    // ... and a full scene does not even build the document again.
+    let mut full = VectorScene::new(8, 8, Vec::new()).with_limits(RenderLimits::default().max_scene_commands(1));
+    full.push_fill(unit_fill(Transform::IDENTITY, Paint::Solid(Color::BLACK)))
+        .unwrap();
+    assert!(
+        full.push_document(&big, Transform::IDENTITY, Color::BLACK, &opts)
+            .is_err()
+    );
+
+    // Deep embedding: documents inside thousands of open layers hit the
+    // nesting ceiling instead of growing without bound.
+    let mut deep = VectorScene::new(8, 8, Vec::new());
+    for _ in 0..svg_flat::scene::MAX_LAYER_NESTING {
+        deep.push_layer(LayerCommand::new(1.0)).unwrap();
+    }
+    assert!(matches!(
+        deep.push_document(&big, Transform::IDENTITY, Color::BLACK, &opts),
+        Err(SvgError::LayerNesting { .. })
+    ));
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn non_finite_colors_transforms_and_opacities_are_harmless() {
+    use svg_flat::{GradientStop, LayerCommand, LinearGradient, StrokeCommand, StrokeStyle, Transform, VectorScene};
+    let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e38, -1e38];
+    let mut scene = VectorScene::new(16, 16, Vec::new());
+    let doc = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>"#,
+    )
+    .unwrap();
+    for &v in &bad {
+        let color = Color::oklch(v, v, v, v);
+        let mut g = LinearGradient::new(
+            0.0,
+            0.0,
+            v,
+            v,
+            vec![GradientStop::new(v, color), GradientStop::new(0.5, Color::BLACK)],
+        );
+        g.opacity = v;
+        g.transform = Transform::scale(v, 1.0);
+        let t = Transform::new(v, 0.0, 0.0, 1.0, v, 0.0);
+        let mut layer = LayerCommand::new(v);
+        layer.clip = Some(svg_flat::ClipPath::new(vec![svg_flat::ClipShape::new(
+            svg_flat::Path::rect(0.0, 0.0, v, 4.0, 0.0, 0.0),
+            t,
+            svg_flat::FillRule::NonZero,
+        )]));
+        scene.push_layer(layer).unwrap();
+        scene.push_fill(unit_fill(t, Paint::from(g))).unwrap();
+        let mut style = StrokeStyle::new(v);
+        style.miter_limit = v;
+        scene
+            .push_stroke(StrokeCommand::new(
+                svg_flat::Path::rect(1.0, 1.0, 4.0, 4.0, 0.0, 0.0),
+                t,
+                Paint::Solid(color),
+                style,
+            ))
+            .unwrap();
+        scene.pop_layer().unwrap();
+        scene.push_layer(LayerCommand::new(v)).unwrap();
+        scene
+            .push_fill(unit_fill(Transform::IDENTITY, Paint::Solid(color)))
+            .unwrap();
+        scene.pop_layer().unwrap();
+        scene.push_document(&doc, t, color, &RenderOptions::default()).unwrap();
+        for c in scene.commands() {
+            let _ = c.device_bounds();
+        }
+    }
+    let pm = timed(|| scene.render());
+    assert_eq!(pm.width(), 16);
+}
