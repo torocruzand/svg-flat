@@ -2170,3 +2170,19 @@ fn radial_gradient_svg2_focal_radius_and_cone() {
     assert_eq!(px(&pm, 30, 0), [0, 0, 0, 0]);
     assert_eq!(px(&pm, 21, 5)[3], 255);
 }
+
+#[test]
+fn invalid_filter_url_is_skipped_inside_a_list() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <rect width="10" height="10" fill="red" filter="url(#missing) opacity(0.5)"/>
+            <rect x="10" width="10" height="10" fill="red" filter="url(#missing)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert!(near(px(&pm, 5, 5), [255, 0, 0, 128], 2), "{:?}", px(&pm, 5, 5));
+    // A lone invalid reference still disables rendering.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}

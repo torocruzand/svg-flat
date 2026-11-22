@@ -3741,6 +3741,7 @@ impl Builder<'_, '_> {
         if !funcs.iter().all(|&(name, args)| css_filter_syntax_ok(name, args)) {
             return Some(None);
         }
+        let list = funcs.len() > 1;
         for (name, args) in funcs {
             if chain.prims.len() > crate::filter::MAX_PRIMITIVES {
                 return None;
@@ -3750,7 +3751,15 @@ impl Builder<'_, '_> {
                 let fid = self
                     .doc
                     .resolve_fragment(target)
-                    .filter(|&f| self.doc.name(f) == "filter")?;
+                    .filter(|&f| self.doc.name(f) == "filter");
+                // A lone invalid reference disables rendering; inside a
+                // list it is skipped (as resvg and Chrome do).
+                let Some(fid) = fid else {
+                    if list {
+                        continue;
+                    }
+                    return None;
+                };
                 self.filter_element(fid, bbox, t, vp, &mut chain)?;
             } else {
                 self.css_filter_function(name, args, bbox, &mut chain)?;
