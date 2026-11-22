@@ -2489,7 +2489,8 @@ impl<'d> Builder<'d, '_> {
             "image" => {}
             _ => {
                 if let Some(path) = self.shape_path(id, vp, style.font_size) {
-                    let markers = matches!(name, "path" | "line" | "polyline" | "polygon");
+                    // SVG 2 draws markers on every basic shape.
+                    let markers = is_shape;
                     let non_scaling = doc.prop(id, "vector-effect").map(str::trim) == Some("non-scaling-stroke");
                     for step in style.paint_order {
                         match step {

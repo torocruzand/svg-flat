@@ -2433,3 +2433,20 @@ fn drop_shadow_function_color_units_and_deviation() {
     let a = px(&pm, 24, 10)[3];
     assert!(a > 0 && a < 40, "alpha {a}");
 }
+
+#[test]
+fn markers_on_basic_shapes() {
+    // SVG 2: a rect's path starts at its top-left corner.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="lime"/></marker>
+            <rect x="5" y="5" width="10" height="10" fill="none" marker-start="url(#m)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 10, 10)[3], 0);
+}
