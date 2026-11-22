@@ -144,11 +144,26 @@ impl Path {
 
     /// Parses SVG path data leniently: on error, the path parsed up to the
     /// error is returned (this is the behaviour mandated by the SVG spec).
-    pub fn from_svg(d: &str) -> Path {
+    ///
+    /// ```
+    /// use svg_flat::Path;
+    ///
+    /// // The dangling `L 20` is an error: everything before it is kept.
+    /// let path = Path::parse_lenient("M 0 0 L 10 10 L 20");
+    /// assert_eq!(path.segments().len(), 2);
+    /// assert!(Path::parse("M 0 0 L 10 10 L 20").is_err());
+    /// ```
+    pub fn parse_lenient(d: &str) -> Path {
         parse_inner(d).0
     }
 
     /// Parses SVG path data strictly, failing on any syntax error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PathError`] with the byte offset of the first syntax
+    /// error. Use [`parse_lenient`](Self::parse_lenient) to keep the path
+    /// up to the error instead, as SVG renderers must.
     pub fn parse(d: &str) -> Result<Path, PathError> {
         match parse_inner(d) {
             (p, None) => Ok(p),
@@ -772,7 +787,7 @@ mod tests {
         assert!(Path::parse("L 10 10").is_err());
         assert!(Path::parse("M 10").is_err());
         assert!(Path::parse("M 0 0 L 10 10 X").is_err());
-        let p = Path::from_svg("M 0 0 L 10 10 L 20");
+        let p = Path::parse_lenient("M 0 0 L 10 10 L 20");
         assert_eq!(p.segments().len(), 2);
         assert!(Path::parse("M0 0 A 1 1 0 2 0 5 5").is_err());
         assert!(Path::parse("").unwrap().is_empty());

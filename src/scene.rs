@@ -2644,7 +2644,7 @@ impl<'d> Builder<'d, '_> {
         let doc = self.doc;
         let len = |name: &str, r: f32| self.length_attr(id, name, fs, r);
         let path = match doc.name(id) {
-            "path" => Path::from_svg(doc.attr(id, "d")?),
+            "path" => Path::parse_lenient(doc.attr(id, "d")?),
             "rect" => {
                 let w = len("width", vp.w)?;
                 let h = len("height", vp.h)?;

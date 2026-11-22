@@ -122,7 +122,7 @@ impl Builder<'_, '_> {
     ) -> Option<(f32, f32)> {
         let doc = self.doc;
         let geometry = match doc.attr(text_path, "path") {
-            Some(d) => Path::from_svg(d),
+            Some(d) => Path::parse_lenient(d),
             None => {
                 let target = doc.href(text_path).and_then(|h| doc.resolve_fragment(h))?;
                 let p = self.shape_path(target, vp, run.style.font_size)?;
