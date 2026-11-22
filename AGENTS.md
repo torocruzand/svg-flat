@@ -45,7 +45,10 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
   budget (see "Resource limits" below). Recursion depth must have an
   explicit bound. Prefer iterative algorithms.
 - **No breaking changes to the public API** without a CHANGELOG entry under
-  "Changed" and a semver-appropriate version bump.
+  "Changed" and a semver-appropriate version bump. The API was frozen for
+  0.1.0; the "API compatibility" CI job checks every pull request against
+  it (`.github/semver-baseline`). Releasing is a maintainer step: see
+  `RELEASING.md`.
 - **Toolchain**: Rust 1.100 (`rust-toolchain.toml`), edition 2024. Use
   modern idioms (let-chains, `let … else`, `is_some_and`, `as_chunks`,
   `Vec::from_fn`, `#[expect(…, reason = "…")]` instead of `#[allow]`).
