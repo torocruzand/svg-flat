@@ -592,9 +592,18 @@ fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: u
             if a == 0 { d == 0 } else { d % a == 0 && d / a >= 0 }
         }
         // Over budget, `:not()` fails too: the caller reports the budget.
-        Pseudo::Not(list) => !list.iter().any(|c| compound_matches(c, el, work, budget)) && *work <= budget,
-        Pseudo::Is { list, .. } => list.iter().any(|c| compound_matches(c, el, work, budget)),
+        Pseudo::Not(list) => !list.iter().any(|c| nested_matches(c, el, work, budget)) && *work <= budget,
+        Pseudo::Is { list, .. } => list.iter().any(|c| nested_matches(c, el, work, budget)),
     })
+}
+
+/// A compound inside `:is()` / `:not()` / `:where()`: every one evaluated
+/// costs a work unit, tag-only ones included. Nested lists multiply (16
+/// arguments × 16 pseudo-classes per level), so leaving them free let one
+/// selector cost ~65k comparisons per element for 2 units (phase 18, H2).
+fn nested_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: usize) -> bool {
+    *work = work.saturating_add(1);
+    *work <= budget && compound_matches(c, el, work, budget)
 }
 
 /// A CSS rule with a single selector (selector lists are split).

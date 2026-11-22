@@ -127,6 +127,28 @@ fn css_fan_out_hits_work_budget() {
     timed(|| SvgDocument::parse(&s)).unwrap();
 }
 
+/// Tag-only compounds nested in `:is()` / `:not()` were free: one 150 KB
+/// selector cost 0.4 ms per element for 2 work units (phase 18, H2).
+#[test]
+fn nested_pseudo_class_lists_are_charged() {
+    fn e(k: u32) -> String {
+        if k == 0 {
+            return "a".into();
+        }
+        let sub = vec![e(k - 1); 16].join(",");
+        format!("{}:is({sub})", format!(":not({sub})").repeat(15))
+    }
+    let mut s = format!("<svg><style>{}{{fill:red}}</style>", e(2));
+    s.push_str(&"<g/>".repeat(2000));
+    s.push_str("</svg>");
+    let opts = ParseOptions::default().max_css_work(1_000_000);
+    let err = timed(|| SvgDocument::parse_with_options(&s, &opts)).unwrap_err();
+    assert_eq!(err, SvgError::StyleTooComplex { limit: 1_000_000 });
+    // Small nested lists stay cheap.
+    let ok = r#"<svg><style>rect:is(.a, .b, :not(.c, .d)) { fill: red }</style><rect class="a"/></svg>"#;
+    SvgDocument::parse_with_options(ok, &ParseOptions::default().max_css_work(100)).unwrap();
+}
+
 #[test]
 fn long_cascaded_values_are_ignored() {
     let big = "a".repeat(40_000);

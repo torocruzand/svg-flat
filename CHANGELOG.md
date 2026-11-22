@@ -20,6 +20,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whose results the output never reads are skipped. A chain of 63
   full-size `feConvolveMatrix` primitives used to ignore cancellation for
   15 s per megapixel; it now stops within milliseconds.
+- Every compound selector evaluated inside `:is()`, `:not()` and
+  `:where()` is charged to `ParseOptions::max_css_work`. Tag-only
+  compounds were free, so one 150 KB selector cost 0.4 ms per element
+  (about 400 s at `max_nodes`); such documents now fail with
+  `StyleTooComplex` within the budget.
 
 ## [0.1.0] - unreleased
 
