@@ -47,9 +47,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `xlink:`, and `xlink:` or `svg:` prefixes bound elsewhere are not
   references. Documents without declarations behave as before. Entities
   are still never expanded.
-- `mix-blend-mode: plus-lighter` (and `feBlend mode="plus-lighter"`):
-  premultiplied source and backdrop are added and clamped, alpha
-  included. New `BlendMode::PlusLighter`.
+- `mix-blend-mode: plus-lighter`: premultiplied source and backdrop are
+  added and clamped, alpha included. New `BlendMode::PlusLighter`
+  (`feBlend` keeps rejecting it, as the Filter Effects spec requires).
 
 ### Performance (phase 18)
 - Decoded `data:` images (and parsed SVG images) are cached per document

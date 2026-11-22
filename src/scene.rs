@@ -4371,7 +4371,12 @@ impl<'d> Builder<'d, '_> {
                 "feBlend" => FilterKind::Blend {
                     input: input("in", chain),
                     input2: input("in2", chain),
-                    mode: fa("mode").and_then(BlendMode::parse).unwrap_or_default(),
+                    // `feBlend` takes the blend modes only: `plus-lighter`
+                    // is a compositing operator and falls back to normal.
+                    mode: fa("mode")
+                        .and_then(BlendMode::parse)
+                        .filter(|m| *m != BlendMode::PlusLighter)
+                        .unwrap_or_default(),
                 },
                 "feMorphology" => {
                     let (rx, ry) = pair("radius", 0.0);
