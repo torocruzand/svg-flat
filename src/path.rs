@@ -826,9 +826,11 @@ mod tests {
 
     #[test]
     fn limited_flattening_stops_at_the_budget() {
+        // Fewer curves under Miri; the assertions scale with the count.
+        let curves = if cfg!(miri) { 100 } else { 1000 };
         let mut p = Path::new();
         p.move_to(Point::new(10.0, 10.0));
-        for _ in 0..1000 {
+        for _ in 0..curves {
             p.cubic_to(
                 Point::new(1010.0, 10.0),
                 Point::new(-990.0, 1010.0),
@@ -837,16 +839,16 @@ mod tests {
         }
         let full = p.flatten(0.1);
         let n: usize = full.iter().map(|q| q.points.len()).sum();
-        assert!(n > 10_000, "{n}");
+        assert!(n > 10 * curves, "{n}");
         assert_eq!(p.flatten_culled_limited(0.1, None, n), Some(full));
         assert_eq!(p.flatten_culled_limited(0.1, None, n - 1), None);
         assert_eq!(p.flatten_culled_limited(0.1, None, 0), None);
         let (mut pts, mut ends) = (Vec::new(), Vec::new());
         assert!(p.flatten_transformed_into(&Transform::IDENTITY, 0.1, None, n, &mut pts, &mut ends));
         assert_eq!(pts.len(), n);
-        assert!(!p.flatten_transformed_into(&Transform::IDENTITY, 0.1, None, 1000, &mut pts, &mut ends));
+        assert!(!p.flatten_transformed_into(&Transform::IDENTITY, 0.1, None, curves, &mut pts, &mut ends));
         // Stopped within one curve's worth of points past the budget.
-        assert!(pts.len() < 1000 + n / 1000 + 1, "{}", pts.len());
+        assert!(pts.len() < curves + n / curves + 1, "{}", pts.len());
     }
 
     #[test]

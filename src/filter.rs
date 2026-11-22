@@ -1786,12 +1786,21 @@ mod tests {
         ];
         let mut src = Buf::new(4, 4, false);
         src.px.iter_mut().for_each(|p| *p = [0.5, 0.25, 1.0, 1.0]);
+        // Miri runs a prime-strided sample of the 24 576 combinations (each
+        // value still reaches every slot), plus the C1 kernel itself.
+        let step = if cfg!(miri) { 97 } else { 1 };
+        let mut case = 0usize;
         for &k in &extremes {
             for &k2 in &extremes {
                 for &bias in &extremes {
                     for &divisor in &extremes {
                         for preserve_alpha in [false, true] {
                             for edge in [EdgeMode::Duplicate, EdgeMode::Wrap, EdgeMode::None] {
+                                case += 1;
+                                let c1 = k == 3e38 && k2 == 3e38 && divisor == 0.0 && bias == 0.0;
+                                if !case.is_multiple_of(step) && !c1 {
+                                    continue;
+                                }
                                 let kernel = [k, k2, k, k2];
                                 let o = convolve(
                                     &src,
