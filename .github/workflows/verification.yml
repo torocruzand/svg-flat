@@ -71,3 +71,18 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         run: cargo "+$NIGHTLY" miri test --test api
+
+  msan:
+    name: Sanitizer (memory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # MSan needs every byte of code instrumented: std is rebuilt, and the
+      # crate has no C dependencies, so nothing is left uninstrumented.
+      RUSTFLAGS: -Zsanitizer=memory -Zsanitizer-memory-track-origins
+      RUSTDOCFLAGS: -Zsanitizer=memory -Zsanitizer-memory-track-origins
+      SVG_FLAT_TEST_TIME_SCALE: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      - run: cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests

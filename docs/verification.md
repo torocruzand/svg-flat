@@ -13,6 +13,8 @@ dependency graph (and none are counted by the unsafe-code check).
 | Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | 1.2M cases nightly (`fuzz.yml`) |
 | cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | 30 s per target | 20 min per target |
 | Miri | undefined behaviour, leaks, data races in the interpreter | unit tests | unit + `tests/api.rs` |
+| AddressSanitizer (+ LeakSanitizer), ThreadSanitizer | whole test suite, std rebuilt | yes | — |
+| MemorySanitizer | whole test suite, std rebuilt | — | yes |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -100,3 +102,33 @@ the sanitizers below run them instead.
 
 **Findings:** none. All 74 unit tests and the 13 API tests pass with no
 UB, leak or race report.
+
+## Sanitizers
+
+The whole test suite (unit and integration tests, including the threaded
+rasterizer tests in `security`, `golden` and `regressions`) runs under the
+nightly sanitizers on Linux, with the standard library rebuilt
+instrumented (`-Zbuild-std`) and `SVG_FLAT_TEST_TIME_SCALE=8` for the
+timing bounds:
+
+- **AddressSanitizer** (pull requests): out-of-bounds and use-after-free;
+  on Linux it includes LeakSanitizer. libFuzzer runs also use ASan.
+- **ThreadSanitizer** (pull requests): data races, mainly in the opt-in
+  rasterizer threads (`std::thread::scope` bands and the job queue).
+  Rebuilding std is required, or TSan reports false races inside std's
+  uninstrumented atomics.
+- **MemorySanitizer** (weekly): reads of uninitialised memory. Practical
+  here because the crate is pure Rust with no C dependencies: with std
+  rebuilt, every instruction is instrumented, which MSan requires.
+
+```sh
+RUSTFLAGS=-Zsanitizer=thread SVG_FLAT_TEST_TIME_SCALE=8 \
+  cargo +nightly-2026-11-22 test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+```
+
+(ASan and TSan also work on `aarch64-apple-darwin`; MSan is Linux-only.)
+
+**Findings:** no sanitizer report. TSan exposed one test bug:
+`tests/security.rs` had four timing checks hard-coded to 30 s instead of
+the scalable `common::time_bound()`, so `fe_image_fan_out_is_bounded`
+failed under instrumentation. They now honour `SVG_FLAT_TEST_TIME_SCALE`.

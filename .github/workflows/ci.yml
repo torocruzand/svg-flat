@@ -116,6 +116,26 @@ jobs:
       # Slow loops sample their inputs under cfg(miri).
       - run: cargo "+$NIGHTLY" miri test --lib
 
+  sanitizers:
+    name: Sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    env:
+      # Sanitizer flags replace the workflow's -D warnings (lints run in `lint`).
+      RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
+      RUSTDOCFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
+      # Instrumented builds are several times slower.
+      SVG_FLAT_TEST_TIME_SCALE: "8"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
+      # std is rebuilt instrumented (required for TSan to see std's atomics,
+      # and for complete ASan coverage). Includes the threaded tests.
+      - run: cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
+
   coverage:
     name: Coverage (informational)
     runs-on: ubuntu-latest
