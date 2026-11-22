@@ -188,6 +188,39 @@ svg-flat embeds no Unicode tables. Every answer is untrusted.
    skipped when the rows it touches are already fully covered; coverage
    within 1/4096 of full snaps to 1 so fractional edges saturate.
 
+## Reference-suite mismatches
+
+`examples/reference_suite.rs` against the resvg tests (commit 433d021):
+1280 of 1754 match in strict mode, 1303 of 1798 with `--lenient-cycles`.
+What remains, and why:
+
+* **Text (about 385 tests).** The suite renders without a
+  `GlyphOutliner`; the library has no fonts or Unicode tables by design.
+  Non-text tests that merely contain a label (the filter-function and
+  clip-path text tests) fail for the same reason.
+* **Rejected documents (47 errors in strict mode).** Reference cycles
+  (`<use>`, clip paths, masks, markers, patterns, gradients, filters) are
+  rejected unless `reject_cyclic_references(false)`; external references
+  (`xlink:href` to files) are always refused. Both are security choices.
+* **External resources and image formats (12).** External images and
+  `feImage` files are never loaded; JPEG, GIF and WebP have no decoder
+  (only PNG and SVG data URIs are supported).
+* **Filters on rotated or skewed elements (about 12).** Filters run in an
+  axis-aligned device-space region; resvg evaluates them in the
+  element's user space and transforms the result. Supporting that needs
+  a filter-space layer in the rasterizer.
+* **resvg-specific behaviour we do not copy.** Light sources ignoring
+  `primitiveUnits="objectBoundingBox"` (Chrome converts them, as we do),
+  `feMorphology` with a zero or invalid radius eroding the edge (the spec
+  passes the input through), `rgba()` with a percent alpha rejected (CSS
+  Color 4 allows it), `<symbol transform>` ignored (SVG 2 allows it),
+  nested markers not drawn, a negative `stroke-width` (undefined).
+* **Not implemented.** XML entities (deliberately: no entity expansion),
+  XML namespace prefixes (`xmlns-validation`), `plus-lighter` blending,
+  intrinsic-size bounding boxes for images without width/height, and
+  sub-pixel differences in `feTile`, `feConvolveMatrix` edge modes,
+  pattern tiles, `stitchTiles` and a few markers and `<svg>` sizes.
+
 ## Invariants
 
 * No `unsafe`, no dependencies, no I/O.
