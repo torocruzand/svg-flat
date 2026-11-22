@@ -1118,6 +1118,13 @@ fn non_finite_colors_transforms_and_opacities_are_harmless() {
             .unwrap();
         scene.pop_layer().unwrap();
         scene.push_document(&doc, t, color, &RenderOptions::default()).unwrap();
+        // Found by the fuzzer: a NaN radius reached `f32::clamp` with a NaN bound.
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, color)];
+        let mut radial = svg_flat::RadialGradient::new(v, v, v, stops);
+        radial.fr = v;
+        scene
+            .push_fill(unit_fill(Transform::IDENTITY, Paint::from(radial)))
+            .unwrap();
         for c in scene.commands() {
             let _ = c.device_bounds();
         }

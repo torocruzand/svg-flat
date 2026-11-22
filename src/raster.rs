@@ -2816,7 +2816,9 @@ impl Shader {
                     return None;
                 }
                 let last = scale4(premul(g.stops[g.stops.len() - 1].color), g.opacity);
-                if g.stops.len() == 1 || g.r <= 1e-9 {
+                // A NaN radius (from a hand-built scene) would make the
+                // clamp below panic.
+                if g.stops.len() == 1 || g.r.is_nan() || g.r <= 1e-9 {
                     return Some(Shader::Solid(last));
                 }
                 let inv = (*object * g.transform).invert()?;
