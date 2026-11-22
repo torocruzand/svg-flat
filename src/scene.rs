@@ -3424,7 +3424,18 @@ impl<'d> Builder<'d, '_> {
         }
         let mut shapes = Vec::new();
         if valid {
-            let clip_style = self.cascade(&Style::initial(Color::BLACK), clip_id, vp);
+            // clip-rule is inherited: the clipPath's ancestors count, not
+            // the referencing element's.
+            let mut initial = Style::initial(Color::BLACK);
+            if let Some(rule) = self
+                .doc
+                .parent(clip_id)
+                .and_then(|p| self.inherited_prop(p, "clip-rule"))
+                .and_then(FillRule::parse)
+            {
+                initial.clip_rule = rule;
+            }
+            let clip_style = self.cascade(&initial, clip_id, vp);
             for child in doc.element_children(clip_id) {
                 if doc.prop(child, "display") == Some("none") {
                     continue;

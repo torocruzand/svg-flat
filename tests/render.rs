@@ -2362,3 +2362,20 @@ fn flood_color_inherit_takes_the_filter_value() {
     );
     assert!(near(px(&pm, 0, 0), [0, 255, 0, 128], 2), "{:?}", px(&pm, 0, 0));
 }
+
+#[test]
+fn clip_rule_is_inherited_from_the_clip_path_ancestors() {
+    // Two nested squares with the same winding: evenodd (from the <g>
+    // around the clipPath) leaves a hole in the middle.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10"><g clip-rule="evenodd"><clipPath id="c">
+            <path d="M 0 0 H 10 V 10 H 0 Z M 3 3 H 7 V 7 H 3 Z"/></clipPath></g>
+            <rect width="10" height="10" fill="lime" clip-path="url(#c)" clip-rule="nonzero"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 1, 1), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 5, 5)[3], 0);
+}
