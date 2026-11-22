@@ -739,7 +739,7 @@ pub(crate) fn apply(
                 let mut o = Buf::new(w, h, lin);
                 for ((o, s), d) in o.px.iter_mut().zip(&a.px).zip(&b.px) {
                     let c = crate::raster::blend_premul(*mode, [s[0], s[1], s[2]], s[3], [d[0], d[1], d[2]], d[3]);
-                    *o = [c[0], c[1], c[2], s[3] + d[3] - s[3] * d[3]];
+                    *o = [c[0], c[1], c[2], crate::raster::blend_alpha(*mode, s[3], d[3])];
                 }
                 o
             }

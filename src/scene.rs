@@ -519,6 +519,9 @@ pub enum BlendMode {
     Color,
     /// `luminosity`: the source luminosity with the backdrop hue and saturation.
     Luminosity,
+    /// `plus-lighter` (Compositing 2): premultiplied source and backdrop
+    /// added and clamped, alpha included (`min(1, Cs + Cb)`).
+    PlusLighter,
 }
 
 impl BlendMode {
@@ -542,6 +545,7 @@ impl BlendMode {
             "saturation" => BlendMode::Saturation,
             "color" => BlendMode::Color,
             "luminosity" => BlendMode::Luminosity,
+            "plus-lighter" => BlendMode::PlusLighter,
             _ => return None,
         })
     }

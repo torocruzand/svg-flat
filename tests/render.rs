@@ -2485,6 +2485,25 @@ fn marker_percentages_refer_to_the_viewport() {
 }
 
 #[test]
+fn plus_lighter_adds_premultiplied_colors() {
+    // Over opaque rgb(0,128,0): premultiplied (100, 50, 0, 0.5) adds to
+    // (100, 178, 0, 1). Over nothing it is plain source. Over itself an
+    // opaque color saturates instead of blending.
+    let pm = render(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="10">
+        <rect width="10" height="10" fill="rgb(0,128,0)"/>
+        <rect x="20" width="10" height="10" fill="rgb(200,150,0)"/>
+        <rect width="30" height="10" fill="rgb(200,100,0)" fill-opacity="0.5" style="mix-blend-mode: plus-lighter"/></svg>"#,
+        30,
+        10,
+    );
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+    assert!(near(px(&pm, 5, 5), [100, 178, 0, 255]), "{:?}", px(&pm, 5, 5));
+    assert!(near(px(&pm, 15, 5), [200, 100, 0, 128]), "{:?}", px(&pm, 15, 5));
+    assert!(near(px(&pm, 25, 5), [255, 200, 0, 255]), "{:?}", px(&pm, 25, 5));
+}
+
+#[test]
 fn namespace_prefixes_are_resolved() {
     // Elements: an explicit `svg:` prefix is SVG; a default namespace that
     // is not SVG hides unprefixed elements.

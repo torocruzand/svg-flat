@@ -2647,7 +2647,7 @@ fn composite_band(dst: &mut Band<'_>, mods: &Modifiers<'_>, layer: &Layer) {
                 for k in 0..3 {
                     d[k] = to_u16(out[k]);
                 }
-                d[3] = to_u16(sa + da - sa * da);
+                d[3] = to_u16(blend_alpha(layer.blend, sa, da));
             }
         }
     }
@@ -2660,7 +2660,22 @@ pub(crate) fn blend_premul(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], b
     blend_pixel(mode, s, sa, b, ba)
 }
 
+/// Result alpha of blending alpha `sa` onto `ba`: source-over, except
+/// `plus-lighter`, which adds.
+pub(crate) fn blend_alpha(mode: BlendMode, sa: f32, ba: f32) -> f32 {
+    if mode == BlendMode::PlusLighter {
+        (sa + ba).min(1.0)
+    } else {
+        sa + ba - sa * ba
+    }
+}
+
 fn blend_pixel(mode: BlendMode, s: [f32; 3], sa: f32, b: [f32; 3], ba: f32) -> [f32; 3] {
+    if mode == BlendMode::PlusLighter {
+        // A compositing operator on premultiplied values, not a blend
+        // function of unpremultiplied colors.
+        return [0, 1, 2].map(|k| (s[k] + b[k]).min(1.0));
+    }
     let un = |c: [f32; 3], a: f32| {
         if a > 0.0 {
             c.map(|v| (v / a).clamp(0.0, 1.0))
@@ -2727,6 +2742,8 @@ fn blend_colors(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         BlendMode::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
         BlendMode::Color => set_lum(cs, lum(cb)),
         BlendMode::Luminosity => set_lum(cb, lum(cs)),
+        // Handled in `blend_pixel` (premultiplied sum).
+        BlendMode::PlusLighter => cs,
     }
 }
 
