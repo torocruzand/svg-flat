@@ -7,10 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security (phase 18)
-- `feConvolveMatrix` no longer panics when the kernel sum overflows to
-  infinity or a hand-built `FilterKind::ConvolveMatrix` holds NaN or
-  infinite values: a non-finite sum or bias is ignored and NaN results
-  become 0 instead of reaching a `clamp` bound.
+- `feConvolveMatrix` no longer panics when the kernel sum overflows or a
+  kernel, divisor or bias value is huge, infinite or NaN (audit C1). An
+  overflowing kernel sum now falls back to a divisor of 1, like a zero
+  sum, and every output channel is finite and in range. `f32::clamp` and
+  `f64::clamp` are banned in the crate in favour of a panic-free helper.
 - Decoded images share a byte budget per document build: new
   `RenderLimits::max_image_bytes` (default 256 MiB, nested SVG images
   included). PNG sizes are charged from the header before inflating, and

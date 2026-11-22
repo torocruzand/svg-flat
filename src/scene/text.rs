@@ -420,7 +420,7 @@ impl PathMeasure {
         let (b, lb) = *self.points.get(i).or(self.points.last())?;
         let seg = lb - la;
         let k = if seg > 0.0 {
-            ((d - la) / seg).clamp(0.0, 1.0)
+            ((d - la) / seg).clamp_safe(0.0, 1.0)
         } else {
             0.0
         };

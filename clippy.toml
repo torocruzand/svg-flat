@@ -2,3 +2,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
+disallowed-methods = [
+    { path = "f32::clamp", reason = "panics on a NaN or inverted bound; use crate::num::ClampSafe::clamp_safe" },
+    { path = "f64::clamp", reason = "panics on a NaN or inverted bound; use crate::num::ClampSafe::clamp_safe" },
+]

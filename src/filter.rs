@@ -10,6 +10,7 @@
 //! O(n) blur / morphology regardless of radius.
 
 use crate::geometry::{Point, Rect};
+use crate::num::ClampSafe as _;
 use crate::scene::BlendMode;
 use crate::style::Color;
 use crate::transform::Transform;
@@ -510,7 +511,7 @@ fn convert_pixel(p: [f32; 4], to_linear: bool) -> [f32; 4] {
 }
 
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = c.clamp_safe(0.0, 1.0);
     if c <= 0.040_45 {
         c / 12.92
     } else {
@@ -519,7 +520,7 @@ pub(crate) fn srgb_to_linear(c: f32) -> f32 {
 }
 
 pub(crate) fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
+    let c = c.clamp_safe(0.0, 1.0);
     if c <= 0.003_130_8 {
         c * 12.92
     } else {
@@ -617,7 +618,7 @@ pub(crate) fn apply(
     }
     let to_px = |r: &Rect| -> PxRect {
         let d = r.transform(&t);
-        let c = |v: f32, hi: usize| -> usize { (v.clamp(0.0, hi as f32)) as usize };
+        let c = |v: f32, hi: usize| -> usize { (v.clamp_safe(0.0, hi as f32)) as usize };
         PxRect {
             x0: c((d.x0 - origin.0).floor(), w),
             y0: c((d.y0 - origin.1).floor(), h),
@@ -1143,7 +1144,7 @@ fn lighting(
                     let hv = normalize([l[0], l[1], l[2] + 1.0]);
                     let f = ks * dot(n, hv).max(0.0).powf(exponent);
                     let f = if f.is_finite() { f } else { 0.0 };
-                    let c = lc.map(|c| (f * c).clamp(0.0, 1.0));
+                    let c = lc.map(|c| (f * c).clamp_safe(0.0, 1.0));
                     // Alpha is the brightest channel, so `c` is premultiplied.
                     [c[0], c[1], c[2], c[0].max(c[1]).max(c[2])]
                 }
@@ -1171,11 +1172,11 @@ fn unpremul(p: [f32; 4]) -> [f32; 4] {
 }
 
 fn repremul(c: [f32; 4]) -> [f32; 4] {
-    let a = c[3].clamp(0.0, 1.0);
+    let a = c[3].clamp_safe(0.0, 1.0);
     [
-        c[0].clamp(0.0, 1.0) * a,
-        c[1].clamp(0.0, 1.0) * a,
-        c[2].clamp(0.0, 1.0) * a,
+        c[0].clamp_safe(0.0, 1.0) * a,
+        c[1].clamp_safe(0.0, 1.0) * a,
+        c[2].clamp_safe(0.0, 1.0) * a,
         a,
     ]
 }
@@ -1212,7 +1213,7 @@ fn transfer_one(c: f32, f: &TransferFn) -> f32 {
 
 fn transfer(p: [f32; 4], funcs: &[TransferFn; 4]) -> [f32; 4] {
     let c = unpremul(p);
-    repremul([0, 1, 2, 3].map(|k| transfer_one(c[k].clamp(0.0, 1.0), &funcs[k])))
+    repremul([0, 1, 2, 3].map(|k| transfer_one(c[k].clamp_safe(0.0, 1.0), &funcs[k])))
 }
 
 fn composite(a: [f32; 4], b: [f32; 4], op: CompositeOp) -> [f32; 4] {
@@ -1224,7 +1225,7 @@ fn composite(a: [f32; 4], b: [f32; 4], op: CompositeOp) -> [f32; 4] {
         CompositeOp::Atop => [0, 1, 2, 3].map(|k| a[k] * ba + b[k] * (1.0 - aa)),
         CompositeOp::Xor => [0, 1, 2, 3].map(|k| a[k] * (1.0 - ba) + b[k] * (1.0 - aa)),
         CompositeOp::Arithmetic { k1, k2, k3, k4 } => {
-            let r = [0, 1, 2, 3].map(|k| (k1 * a[k] * b[k] + k2 * a[k] + k3 * b[k] + k4).clamp(0.0, 1.0));
+            let r = [0, 1, 2, 3].map(|k| (k1 * a[k] * b[k] + k2 * a[k] + k3 * b[k] + k4).clamp_safe(0.0, 1.0));
             [r[0].min(r[3]), r[1].min(r[3]), r[2].min(r[3]), r[3]]
         }
     }
@@ -1352,7 +1353,10 @@ fn offset(b: &Buf, dx: f32, dy: f32) -> Buf {
     // Offsets beyond the buffer just produce transparency; clamping keeps
     // the index arithmetic far from overflow.
     let lim = (b.w + b.h) as f32 + 1.0;
-    let (dx, dy) = (dx.round().clamp(-lim, lim) as i64, dy.round().clamp(-lim, lim) as i64);
+    let (dx, dy) = (
+        dx.round().clamp_safe(-lim, lim) as i64,
+        dy.round().clamp_safe(-lim, lim) as i64,
+    );
     for y in 0..b.h {
         let sy = y as i64 - dy;
         if sy < 0 || sy >= b.h as i64 {
@@ -1439,6 +1443,13 @@ fn tile_buf(b: &Buf, tile: &PxRect) -> Buf {
     o
 }
 
+/// `v` limited to `0..=hi`, with NaN mapped to 0 and infinities saturated.
+/// `hi` must be finite and non-negative. Unlike `clamp`, this never panics
+/// and never returns NaN.
+fn saturate(v: f32, hi: f32) -> f32 {
+    v.max(0.0).min(hi)
+}
+
 #[expect(clippy::too_many_arguments, reason = "mirrors the primitive's attributes")]
 fn convolve(
     b: &Buf,
@@ -1453,8 +1464,9 @@ fn convolve(
     stop: Stop<'_>,
 ) -> Buf {
     let mut o = Buf::new(b.w, b.h, b.linear);
-    // Finite kernel entries can still sum to ±∞ (e.g. four times 3e38), and
-    // hand-built kernels may hold NaN: such a sum is not a usable divisor.
+    // Kernel values are finite or not, and their sum can overflow: the
+    // default divisor is the sum only when it is finite and non-zero, and
+    // 1 otherwise (as for a zero sum, per spec).
     let sum: f32 = kernel.iter().sum();
     let div = if divisor != 0.0 && divisor.is_finite() {
         divisor
@@ -1499,26 +1511,21 @@ fn convolve(
                 }
             }
             let src = b.px[y * b.w + x];
-            // `acc` can still be ±∞ or NaN (∞ − ∞ with huge kernels):
-            // `unit` maps NaN to 0, so no NaN reaches a clamp bound.
+            // The sums can be ±inf or NaN (huge or non-finite kernel and
+            // bias values): `saturate` keeps every channel, and so the
+            // colour bound `a`, finite and in range.
             o.px[y * b.w + x] = if preserve_alpha {
                 let a = src[3];
-                let c = [0, 1, 2].map(|k| unit(acc[k] / div + bias) * a);
+                let c = [0, 1, 2].map(|k| saturate(acc[k] / div + bias, 1.0) * a);
                 [c[0], c[1], c[2], a]
             } else {
-                let a = unit(acc[3] / div + bias);
-                let c = [0, 1, 2].map(|k| unit(acc[k] / div + bias * a).min(a));
+                let a = saturate(acc[3] / div + bias, 1.0);
+                let c = [0, 1, 2].map(|k| saturate(acc[k] / div + bias * a, a));
                 [c[0], c[1], c[2], a]
             };
         }
     }
     o
-}
-
-/// Clamps to `0..=1`, mapping NaN to 0 (a plain `clamp` passes NaN through).
-#[inline]
-fn unit(v: f32) -> f32 {
-    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
 fn displace(src: &Buf, map: &Buf, sx: f32, sy: f32, xc: usize, yc: usize, stop: Stop<'_>) -> Buf {
@@ -1729,11 +1736,11 @@ fn turbulence(
                 }
                 *cv = if p.fractal { (sum + 1.0) / 2.0 } else { sum };
             }
-            let a = c[3].clamp(0.0, 1.0) as f32;
+            let a = c[3].clamp_safe(0.0, 1.0) as f32;
             o.px[y * w + x] = [
-                c[0].clamp(0.0, 1.0) as f32 * a,
-                c[1].clamp(0.0, 1.0) as f32 * a,
-                c[2].clamp(0.0, 1.0) as f32 * a,
+                c[0].clamp_safe(0.0, 1.0) as f32 * a,
+                c[1].clamp_safe(0.0, 1.0) as f32 * a,
+                c[2].clamp_safe(0.0, 1.0) as f32 * a,
                 a,
             ];
         }

@@ -2,6 +2,7 @@
 
 use crate::geometry::{Point, Polyline, Rect, cubic_extrema, eval_cubic, flatten_cubic_culled, quad_to_cubic};
 use crate::lexer::{Lexer, Progress, is_ws};
+use crate::num::ClampSafe as _;
 use crate::transform::Transform;
 use core::fmt;
 
@@ -564,7 +565,7 @@ fn arc_to_cubics(path: &mut Path, p0: Point, rx: f32, ry: f32, phi_deg: f32, lar
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| -> f64 {
         let dot = ux * vx + uy * vy;
         let len = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
-        let mut a = (dot / len).clamp(-1.0, 1.0).acos();
+        let mut a = (dot / len).clamp_safe(-1.0, 1.0).acos();
         if ux * vy - uy * vx < 0.0 {
             a = -a;
         }

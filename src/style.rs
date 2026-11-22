@@ -1,6 +1,7 @@
 //! Colors, paints, lengths and CSS declaration / stylesheet parsing.
 
 use crate::lexer::{Lexer, Progress};
+use crate::num::ClampSafe as _;
 use std::sync::Arc;
 
 /// A straight (non-premultiplied) 8-bit sRGB color with alpha.
@@ -58,7 +59,7 @@ impl Color {
     #[must_use]
     pub fn with_opacity(self, opacity: f32) -> Color {
         let o = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
+            opacity.clamp_safe(0.0, 1.0)
         } else {
             1.0
         };
@@ -195,7 +196,7 @@ fn alpha_component(c: Option<&Component>) -> u8 {
         None => 255,
         Some(c) => {
             let a = if c.percent { c.value / 100.0 } else { c.value };
-            (a.clamp(0.0, 1.0) * 255.0).round() as u8
+            (a.clamp_safe(0.0, 1.0) * 255.0).round() as u8
         }
     }
 }
@@ -207,7 +208,7 @@ fn parse_rgb_args(args: &str) -> Option<Color> {
     }
     let ch = |c: &Component| -> u8 {
         let v = if c.percent { c.value * 2.55 } else { c.value };
-        v.clamp(0.0, 255.0).round() as u8
+        v.clamp_safe(0.0, 255.0).round() as u8
     };
     Some(Color::rgba(ch(&c[0]), ch(&c[1]), ch(&c[2]), alpha_component(c.get(3))))
 }
@@ -218,8 +219,8 @@ fn parse_hsl_args(args: &str) -> Option<Color> {
         return None;
     }
     let h = c[0].value.rem_euclid(360.0) / 360.0;
-    let s = (c[1].value / 100.0).clamp(0.0, 1.0);
-    let l = (c[2].value / 100.0).clamp(0.0, 1.0);
+    let s = (c[1].value / 100.0).clamp_safe(0.0, 1.0);
+    let l = (c[2].value / 100.0).clamp_safe(0.0, 1.0);
     let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
     let p = 2.0 * l - q;
     let hue = |mut t: f32| -> f32 {
@@ -239,7 +240,7 @@ fn parse_hsl_args(args: &str) -> Option<Color> {
             p
         }
     };
-    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let to8 = |v: f32| (v.clamp_safe(0.0, 1.0) * 255.0).round() as u8;
     Some(Color::rgba(
         to8(hue(h + 1.0 / 3.0)),
         to8(hue(h)),

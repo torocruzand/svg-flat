@@ -1,0 +1,15 @@
+<!-- Extreme feConvolveMatrix kernels, divisors and biases (audit C1): overflowing positive, negative and alternating sums, preserveAlpha, a huge bias, a denormal divisor and an all-zero kernel. Also a fuzz seed. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+<filter id="a"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 3e38 3e38" preserveAlpha="true"/></filter>
+<filter id="b"><feConvolveMatrix order="2" kernelMatrix="-3e38 -3e38 -3e38 -3e38"/></filter>
+<filter id="c"><feConvolveMatrix kernelMatrix="3e38 -3e38 3e38 -3e38 3e38 -3e38 3e38 -3e38 3e38" bias="3e38"/></filter>
+<filter id="d"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 3e38 3e38" divisor="1e-45" bias="-3e38"/></filter>
+<filter id="e"><feConvolveMatrix order="2" kernelMatrix="0 0 0 0" edgeMode="wrap"/></filter>
+<filter id="g"><feConvolveMatrix order="2" kernelMatrix="3.4e38 3.4e38 3.4e38 3.4e38" edgeMode="none" preserveAlpha="true" bias="1e38"/></filter>
+<rect width="10" height="10" fill="red" filter="url(#a)"/>
+<rect x="10" width="10" height="10" fill-opacity=".5" filter="url(#b)"/>
+<rect y="10" width="10" height="10" fill="lime" filter="url(#c)"/>
+<rect x="10" y="10" width="10" height="10" filter="url(#d)"/>
+<rect width="20" height="20" opacity=".5" filter="url(#e)"/>
+<rect width="20" height="20" fill="blue" fill-opacity=".3" filter="url(#g)"/>
+</svg>
