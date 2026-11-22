@@ -366,7 +366,7 @@ pub enum LightSource {
 }
 
 impl FilterKind {
-    fn inputs(&self) -> Vec<FilterInput> {
+    pub(crate) fn inputs(&self) -> Vec<FilterInput> {
         match self {
             FilterKind::GaussianBlur { input, .. }
             | FilterKind::Offset { input, .. }

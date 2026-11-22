@@ -4178,7 +4178,27 @@ impl Builder<'_, '_> {
                 n if n.starts_with("fe") => FilterKind::Unsupported,
                 _ => continue,
             };
-            // Primitive subregion (defaults to the filter region).
+            // Primitive subregion. Missing values default to the union of
+            // the subregions of the referenced results (SVG 1.1, as resvg
+            // and browsers do), or to the filter region when an input is a
+            // standard one or there is none. feTile always covers the
+            // filter region: it exists to repeat its input there.
+            let inputs = kind.inputs();
+            let region = if doc.name(fe) == "feTile" || inputs.is_empty() {
+                region
+            } else {
+                inputs
+                    .iter()
+                    .try_fold(None::<Rect>, |acc, inp| match inp {
+                        FilterInput::Result(i) => {
+                            let r = chain.prims.get(*i)?.subregion;
+                            Some(Some(acc.map_or(r, |a| a.union(&r))))
+                        }
+                        _ => None,
+                    })
+                    .flatten()
+                    .unwrap_or(region)
+            };
             let sub = |n: &str, d: f32, reference: f32, origin: f32, size: f32| -> f32 {
                 match fa(n).and_then(Length::parse) {
                     Some(l) if prim_bbox => origin + l.resolve(16.0, 1.0) * size,

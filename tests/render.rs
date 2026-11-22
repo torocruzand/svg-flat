@@ -2222,3 +2222,25 @@ fn number_pair_with_too_many_values_is_invalid() {
     assert_eq!(px(&pm, 5, 10), [255, 0, 0, 255]);
     assert_eq!(px(&pm, 4, 10), [0, 0, 0, 0]);
 }
+
+#[test]
+fn primitive_subregion_defaults_to_its_inputs() {
+    // The offset result keeps the flood's 4x4 subregion: shifted by 4 it
+    // leaves that subregion entirely, so nothing is drawn.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="20">
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="red" x="2" y="2" width="4" height="4"/><feOffset dx="4"/></filter>
+            <filter id="g" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feFlood flood-color="red" x="2" y="12" width="4" height="4" result="a"/><feOffset in="SourceGraphic" dx="4"/></filter>
+            <rect width="20" height="10" filter="url(#f)"/>
+            <rect y="10" width="2" height="10" fill="lime" filter="url(#g)"/></svg>"##
+        ),
+        20,
+        20,
+    );
+    assert_eq!(pm.data().chunks(4).take(200).filter(|p| p[3] != 0).count(), 0);
+    // A standard input keeps the filter region as the default.
+    assert_eq!(px(&pm, 5, 15), [0, 255, 0, 255]);
+}
