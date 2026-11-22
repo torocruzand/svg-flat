@@ -3027,7 +3027,21 @@ impl Builder<'_, '_> {
     fn gradient(&self, id: NodeId, opacity: f32, style: &Style, bbox: Option<Rect>, vp: Viewport) -> Option<Paint> {
         let doc = self.doc;
         let chain = self.gradient_chain(id);
-        let attr = |name: &str| chain.iter().find_map(|&g| doc.attr(g, name));
+        // An attribute is inherited through `href` when it is missing or
+        // invalid; geometry only from gradients of the same kind.
+        let valid = |name: &str, kind: Option<&str>, ok: &dyn Fn(&str) -> bool| {
+            chain
+                .iter()
+                .filter(|&&g| kind.is_none_or(|k| doc.name(g) == k))
+                .find_map(|&g| doc.attr(g, name).map(str::trim).filter(|v| ok(v)))
+        };
+        let attr = |name: &str| match name {
+            "gradientUnits" => valid(name, None, &|v| matches!(v, "userSpaceOnUse" | "objectBoundingBox")),
+            "spreadMethod" => valid(name, None, &|v| matches!(v, "pad" | "reflect" | "repeat")),
+            "gradientTransform" => valid(name, None, &|v| v != "none" && Transform::parse(v).is_some()),
+            "x1" | "y1" | "x2" | "y2" => valid(name, Some("linearGradient"), &|v| Length::parse(v).is_some()),
+            _ => valid(name, Some("radialGradient"), &|v| Length::parse(v).is_some()),
+        };
 
         let stops_owner = chain
             .iter()

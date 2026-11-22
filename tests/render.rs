@@ -2118,3 +2118,29 @@ fn stop_color_inherit_and_current_color_follow_the_gradient_tree() {
     assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
     assert_eq!(px(&pm, 25, 5), [0, 0, 0, 255]);
 }
+
+#[test]
+fn gradient_href_skips_invalid_and_foreign_attributes() {
+    // Invalid values and `none` fall back to the referenced gradient; a
+    // radial gradient's `y2`-like attributes never reach a linear one.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="base" x2="0" y2="1" gradientTransform="translate(0 0)">
+            <stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <linearGradient id="a" href="#base" x2="invalid" y2="nope" gradientTransform="none"/>
+            <radialGradient id="r" x2="0" y2="1"/>
+            <linearGradient id="b" href="#r"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <rect width="10" height="10" fill="url(#a)"/>
+            <rect x="10" width="10" height="10" fill="url(#b)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    // Vertical: the top row is red, the bottom row blue, at any x.
+    let (top, bottom) = (px(&pm, 5, 0), px(&pm, 5, 9));
+    assert!(top[0] > 200 && bottom[2] > 200, "{top:?} {bottom:?}");
+    // Horizontal (default x2 = 100%): the left column is red.
+    let (left, right) = (px(&pm, 10, 5), px(&pm, 19, 5));
+    assert!(left[0] > 200 && right[2] > 200, "{left:?} {right:?}");
+}
