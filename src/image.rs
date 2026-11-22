@@ -468,6 +468,13 @@ mod tests {
     }
 
     #[test]
+    fn png_sixteen_bit_samples_use_the_high_byte() {
+        let pm = decode_png(&png(3, 1, 16, 0, &[0, 0x12, 0x34, 0xab, 0xcd, 0xff, 0x00], &[])).unwrap();
+        let greys: Vec<u8> = pm.data().chunks(4).map(|p| p[0]).collect();
+        assert_eq!(greys, [0x12, 0xab, 0xff]);
+    }
+
+    #[test]
     fn png_rgb_color_key_matches_all_three_channels() {
         let row = [0, 1, 2, 3, 9, 2, 3, 1, 9, 3, 1, 2, 9];
         let key: &[u8] = &[0, 1, 0, 2, 0, 3];
