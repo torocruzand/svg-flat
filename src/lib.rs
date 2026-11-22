@@ -44,7 +44,7 @@ use std::sync::atomic::AtomicBool;
 
 pub use geometry::{Point, Polyline, Rect};
 pub use path::{Path, PathError, PathSegment};
-pub use raster::{Pixmap, RasterOptions, RenderLimits, render_scene, render_scene_with_options};
+pub use raster::{Pixmap, RasterOptions, Rasterizer, RenderLimits, render_scene, render_scene_with_options};
 pub use scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientId, GradientStop, ImageCommand, ImageDecoder,
     LayerCommand, LinearGradient, Mask, MaskKind, Paint, PathId, PatternPaint, RadialGradient, SceneCommand,

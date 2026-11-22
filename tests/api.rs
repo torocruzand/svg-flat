@@ -231,3 +231,65 @@ fn rasterizer_enforces_the_command_limit_on_hand_built_lists() {
     let alphas: Vec<u8> = (0..4).map(|x| pm.pixel(x, 0).unwrap().a).collect();
     assert_eq!(alphas, [255, 255, 0, 0]);
 }
+
+#[test]
+fn render_into_reuses_buffers_and_matches_render() {
+    use svg_flat::Rasterizer;
+    let doc = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+        <g opacity="0.5"><rect width="20" height="20" fill="url(#g)"/><circle cx="20" cy="20" r="9"/></g>
+        <path d="M2 30 Q16 0 30 30" stroke="green" fill="none" stroke-width="3"/></svg>"##,
+    )
+    .unwrap();
+    let mut raster = Rasterizer::new();
+    let mut scene = VectorScene::default();
+    let mut pm = Pixmap::empty();
+    let opts = RasterOptions::default();
+    for size in [32, 32, 17, 32] {
+        doc.flatten_into(
+            &mut scene,
+            size,
+            size,
+            Color::BLACK,
+            &svg_flat::RenderOptions::default(),
+        );
+        raster.render_into(&scene, &mut pm, &opts).unwrap();
+        assert_eq!(pm, scene.render(), "frame at {size} px");
+    }
+    assert!(raster.retained_bytes() > 0);
+    // Invalid sizes fail and leave the target untouched.
+    let before = pm.clone();
+    let empty = VectorScene::new(0, 5, Vec::new());
+    assert_eq!(
+        raster.render_into(&empty, &mut pm, &opts),
+        Err(SvgError::InvalidSize { width: 0, height: 5 })
+    );
+    assert_eq!(pm, before);
+    // Tight limits trim what is kept.
+    let tight = RasterOptions::default().limits(RenderLimits::default().max_layer_bytes(0).max_path_edges(4));
+    raster.render_into(&scene, &mut pm, &tight).unwrap();
+    assert!(raster.retained_bytes() < 64 * 1024, "{}", raster.retained_bytes());
+}
+
+#[test]
+fn cached_gradient_tables_never_outlive_their_stops() {
+    use svg_flat::Rasterizer;
+    // Stop lists are dropped and reallocated between frames; a table keyed
+    // by a stale address must never color a new gradient.
+    let mut raster = Rasterizer::new();
+    let mut pm = Pixmap::empty();
+    for i in 0..64u8 {
+        let c = Color::rgb(i * 4, 255 - i * 4, 0);
+        let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, c)];
+        let fill = FillCommand::new(
+            Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::from(LinearGradient::new(0.0, 0.0, 4.0, 0.0, stops)),
+            FillRule::NonZero,
+        );
+        let scene = VectorScene::new(4, 4, vec![SceneCommand::Fill(fill)]);
+        raster.render_into(&scene, &mut pm, &RasterOptions::default()).unwrap();
+        assert_eq!(pm.pixel(2, 2), Some(c), "frame {i}");
+    }
+}
