@@ -8,7 +8,7 @@ use gpu_scene_bench::cases;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use std::alloc::System;
 use std::hint::black_box;
-use svg_flat::{Color, SvgDocument};
+use svg_flat::{Color, Pixmap, RasterOptions, Rasterizer, RenderOptions, SvgDocument, VectorScene};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -39,9 +39,17 @@ fn main() {
         measure(&format!("flatten/{}", case.name), || {
             black_box(doc.flatten(n, n, Color::BLACK));
         });
+        let mut reused = VectorScene::default();
+        measure(&format!("flatten_into/{}", case.name), || {
+            doc.flatten_into(&mut reused, n, n, Color::BLACK, &RenderOptions::default());
+        });
         let scene = doc.flatten(n, n, Color::BLACK);
         measure(&format!("render/{}", case.name), || {
             black_box(scene.render());
+        });
+        let (mut raster, mut pm) = (Rasterizer::new(), Pixmap::empty());
+        measure(&format!("render_into/{}", case.name), || {
+            let _ = raster.render_into(&scene, &mut pm, &RasterOptions::default());
         });
     }
 }
