@@ -11,6 +11,19 @@ Nothing has been published to crates.io yet: the first release will be
 "Changed" entries describe changes between development snapshots, not
 breaking changes for crate users.
 
+### Added (phase 16: differential testing against resvg)
+- `tools/compare-resvg`, a standalone crate (never a library dependency)
+  that renders SVG files with svg-flat and with resvg 0.50.0 at the same
+  size and reports the maximum channel difference, mean absolute error,
+  share of differing pixels and parse / render times for both, sorted
+  worst first, with `[svg-flat | resvg | heatmap]` images. Each renderer
+  runs in its own child process per file under time and memory limits,
+  and canvases are capped at 4096 px per side and 4 MP. CI builds, lints
+  and smoke-runs it; a manual workflow runs it on the resvg suite. On
+  that suite (1801 files) svg-flat never faulted, the two agree within
+  3/255 on 28 files and within 1% of pixels on 1354, and svg-flat took
+  0.66× resvg's time.
+
 ### Added (phase 15: verification tooling)
 See `docs/verification.md` for how to run each tool and what it found.
 - cargo-fuzz (libFuzzer) targets in the standalone `fuzz-libfuzzer/`
