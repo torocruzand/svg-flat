@@ -54,7 +54,7 @@ pub use scene::{
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
-pub use transform::{AspectRatio, Transform, ViewBox};
+pub use transform::{Align, AspectRatio, Transform, ViewBox};
 
 use css::{CssRule, Element as CssElement};
 use style::parse_url;
