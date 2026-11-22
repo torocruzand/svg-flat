@@ -15,8 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Decoded images share a byte budget per document build: new
   `RenderLimits::max_image_bytes` (default 256 MiB, nested SVG images
   included). PNG sizes are charged from the header before inflating, and
-  identical `data:` URIs are decoded once. Twenty-four copies of a 4096²
-  PNG in a 20 KB `.svgz` previously held 1.7 GB.
+  identical `data:` URIs are decoded once. A PNG decodes only if its
+  peak (RGBA output plus inflated scanlines, known from the header) fits
+  the remaining budget; the decoded pixels stay charged. Nested SVG
+  images share the parent's image budget and element-visit budget
+  (audit L2). Twenty-four copies of a 4096² PNG in a 20 KB `.svgz`
+  previously held 1.7 GB.
 - Filter primitives poll the cancel flag every 16 rows, and primitives
   whose results the output never reads are skipped. A chain of 63
   full-size `feConvolveMatrix` primitives used to ignore cancellation for

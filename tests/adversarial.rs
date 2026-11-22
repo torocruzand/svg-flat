@@ -1388,3 +1388,50 @@ fn smooth_image_sampling_at_huge_coordinates() {
         let _ = timed(|| scene.render());
     }
 }
+
+/// Audit C2: eight `<image>`s with distinct hrefs for one 4096 x 4096 RGBA
+/// PNG (64 MiB decoded each) in a 7 KB `.svgz`. Without an aggregate image
+/// budget every one was decoded and kept (~73 MB per image).
+#[test]
+#[cfg_attr(miri, ignore = "decodes 4096 x 4096 images")]
+fn distinct_png_bombs_share_one_image_budget() {
+    let data = include_bytes!("data/images/png-bomb-distinct.svgz");
+    let doc = SvgDocument::from_bytes(data).unwrap();
+    let images = |limits: RenderLimits| {
+        let opts = RenderOptions::default().limits(limits);
+        let scene = timed(|| doc.flatten_with_options(64, 64, Color::BLACK, &opts));
+        scene
+            .commands()
+            .iter()
+            .filter(|c| matches!(c, SceneCommand::Image(_)))
+            .count()
+    };
+    // Each decode needs 64 MiB of output plus 64 MiB of scanlines at once.
+    assert_eq!(images(RenderLimits::default().max_image_bytes(127 << 20)), 0);
+    assert_eq!(images(RenderLimits::default().max_image_bytes(160 << 20)), 1);
+    // The default (256 MiB) keeps two: the third would not fit beside them.
+    assert_eq!(images(RenderLimits::default()), 2);
+}
+
+/// Audits C2 / E1: eight `<image>`s with the same href for one 4096 x 4096
+/// PNG. They used to decode once per element and again on every frame.
+#[test]
+#[cfg_attr(miri, ignore = "decodes a 4096 x 4096 image")]
+fn shared_png_bomb_decodes_once() {
+    let data = include_bytes!("data/images/png-bomb-shared.svgz");
+    let doc = SvgDocument::from_bytes(data).unwrap();
+    let images = |scene: &svg_flat::VectorScene| -> Vec<std::sync::Arc<svg_flat::Pixmap>> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::Image(i) => Some(i.image.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let a = images(&timed(|| doc.flatten(64, 64, Color::BLACK)));
+    let b = images(&timed(|| doc.flatten(64, 64, Color::BLACK)));
+    assert_eq!((a.len(), b.len()), (8, 8));
+    assert!(a.iter().chain(&b).all(|p| std::sync::Arc::ptr_eq(p, &a[0])));
+}
