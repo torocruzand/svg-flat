@@ -2865,15 +2865,23 @@ impl Builder<'_, '_> {
             SpecPaint::Color(c) => Some(Paint::Solid(c.with_opacity(opacity))),
             SpecPaint::CurrentColor => Some(Paint::Solid(style.color.with_opacity(opacity))),
             SpecPaint::Url(target, fallback) => {
-                if let Some(id) = self.doc.resolve_fragment(target)
-                    && matches!(self.doc.name(id), "linearGradient" | "radialGradient")
-                {
-                    return self.gradient(id, opacity, style, bbox, vp);
-                }
-                if let Some(id) = self.doc.resolve_fragment(target)
-                    && self.doc.name(id) == "pattern"
-                {
-                    return self.pattern(id, opacity, bbox, vp);
+                // A gradient that cannot be used (no stops, objectBoundingBox
+                // units on a zero-size box) gives way to the fallback, as in
+                // resvg; so does a pattern on a zero-size box. A pattern
+                // with an empty tile disables painting (no fallback).
+                match self.doc.resolve_fragment(target) {
+                    Some(id) if matches!(self.doc.name(id), "linearGradient" | "radialGradient") => {
+                        if let Some(paint) = self.gradient(id, opacity, style, bbox, vp) {
+                            return Some(paint);
+                        }
+                    }
+                    Some(id) if self.doc.name(id) == "pattern" => {
+                        let paint = self.pattern(id, opacity, bbox, vp);
+                        if paint.is_some() || bbox.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0) {
+                            return paint;
+                        }
+                    }
+                    _ => {}
                 }
                 // A context paint as fallback is dropped: resolving it
                 // could come back here (`url(#missing) context-fill` as the

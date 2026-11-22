@@ -2186,3 +2186,22 @@ fn invalid_filter_url_is_skipped_inside_a_list() {
     // A lone invalid reference still disables rendering.
     assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
 }
+
+#[test]
+fn unusable_paint_server_falls_back() {
+    // No stops, or objectBoundingBox units on a zero-height line: the
+    // fallback color is used.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="empty"/>
+            <linearGradient id="g"><stop stop-color="red"/></linearGradient>
+            <rect width="10" height="10" fill="url(#empty) lime"/>
+            <path d="M 10 5 H 20" stroke="url(#g) blue" stroke-width="4"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+}
