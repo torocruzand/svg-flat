@@ -56,6 +56,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and reused by later flattens; each build still charges their pixels to
   `max_image_bytes`. Re-flattening a document with a 4096² PNG went from
   128 ms to 42 µs per frame.
+- The scanline rasterizer merges newly active edges into the sorted
+  crossing list instead of re-sorting it, and lets the insertion sort
+  repair more reordering before falling back (still linear per
+  sub-scanline). Output is byte-identical; the stroked icon benchmark
+  renders 16% faster (779 → 655 µs) and the resvg suite 10-13% faster.
 
 ### Fixed (phase 18)
 - Filters on rotated, skewed or mirrored elements run in filter space

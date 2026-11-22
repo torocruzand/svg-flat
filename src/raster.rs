@@ -421,6 +421,7 @@ impl<'a> Renderer<'a> {
         s.ends.shrink_to(max_edges);
         s.edges.shrink_to(max_edges);
         s.crossings.shrink_to(max_edges);
+        s.rows.merge.shrink_to(max_edges);
         s.points.shrink_to(max_edges);
         s
     }
@@ -2309,11 +2310,13 @@ struct RowBufs {
     direct: Vec<f32>,
     delta: Vec<f32>,
     row: Vec<f32>,
+    /// Scratch for merging newly active crossings into the sorted list.
+    merge: Vec<u64>,
 }
 
 impl RowBufs {
     fn bytes(&self) -> usize {
-        (self.direct.capacity() + self.delta.capacity() + self.row.capacity()) * 4
+        (self.direct.capacity() + self.delta.capacity() + self.row.capacity()) * 4 + self.merge.capacity() * 8
     }
 }
 
@@ -2380,7 +2383,12 @@ impl ScanSetup {
     ) -> Result<(), SvgError> {
         let rect = self.rect;
         let mw = rect.w();
-        let RowBufs { direct, delta, row } = bufs;
+        let RowBufs {
+            direct,
+            delta,
+            row,
+            merge,
+        } = bufs;
         for (v, n) in [(&mut *direct, mw + 1), (&mut *delta, mw + 2), (&mut *row, mw)] {
             v.clear();
             v.resize(n, 0.0);
@@ -2418,15 +2426,16 @@ impl ScanSetup {
                 // `crossings` holds (x, edge) for the active edges, kept sorted
                 // across sub-scanlines: edge order changes little between
                 // them, so an insertion sort repairs it in ~O(n).
-                let before = crossings.len();
+                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
+                let kept = crossings.len();
                 while let Some(e) = edges.get(next)
                     && e.y0 <= sy
                 {
-                    crossings.push(next as u64);
+                    if e.y1 > sy {
+                        crossings.push(next as u64);
+                    }
                     next += 1;
                 }
-                let added = crossings.len() - before;
-                crossings.retain(|&c| edge(c).is_some_and(|e| e.y1 > sy));
                 if crossings.is_empty() {
                     continue;
                 }
@@ -2435,18 +2444,23 @@ impl ScanSetup {
                         *c = crossing_key(ed.x0 + (sy - ed.y0) * ed.dxdy, *c as u32);
                     }
                 }
-                // Insertion sort only pays off when the order is mostly kept;
-                // after a fallback (heavily crossing edges) or a burst of new
-                // edges, use the general sort for a while. Both give the
-                // same order: the key (x, rank) is unique.
-                if insertion_cooldown == 0 && added <= crossings.len() / 4 + 16 {
-                    if !sort_crossings(crossings) {
+                // Crossings kept from the previous sub-scanline are nearly
+                // sorted: an insertion sort repairs them, falling back to the
+                // general sort for a while after heavy crossing. Newly active
+                // edges (stroke outlines start many) are sorted on their own
+                // and merged in, instead of re-sorting the whole list. Every
+                // way gives the same order: the key (x, rank) is unique.
+                let (old, new) = crossings.split_at_mut(kept);
+                if insertion_cooldown == 0 {
+                    if !sort_crossings(old) {
                         insertion_cooldown = 16;
                     }
                 } else {
-                    crossings.sort_unstable();
-                    insertion_cooldown = insertion_cooldown.saturating_sub(1);
+                    old.sort_unstable();
+                    insertion_cooldown -= 1;
                 }
+                new.sort_unstable();
+                merge_runs(crossings, kept, merge);
                 let mut winding = 0i32;
                 let mut span_start = 0f32;
                 for &c in crossings.iter() {
@@ -2545,8 +2559,32 @@ fn crossing_x(c: u64) -> f32 {
 /// once it has done more than a linear amount of work, so adversarial
 /// inputs (many edges starting together) stay bounded.
 /// Returns `false` if it had to fall back.
+/// Merges the sorted runs `c[..mid]` and `c[mid..]` in O(n), using
+/// `scratch` for the right run.
+fn merge_runs(c: &mut [u64], mid: usize, scratch: &mut Vec<u64>) {
+    let Some((&last_left, right)) = c.get(..mid).and_then(<[u64]>::last).zip(c.get(mid..)) else {
+        return;
+    };
+    if right.first().is_none_or(|&first| last_left <= first) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(right);
+    let (mut i, mut w) = (mid, c.len());
+    while let Some(&s) = scratch.last() {
+        w -= 1;
+        if i > 0 && c[i - 1] > s {
+            c[w] = c[i - 1];
+            i -= 1;
+        } else {
+            c[w] = s;
+            scratch.pop();
+        }
+    }
+}
+
 fn sort_crossings(c: &mut [u64]) -> bool {
-    let budget = c.len() * 2 + 32;
+    let budget = c.len() * 8 + 64;
     let mut moves = 0usize;
     for i in 1..c.len() {
         let mut j = i;
@@ -3371,6 +3409,29 @@ mod png {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_runs_equals_a_full_sort() {
+        let mut scratch = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % 50
+        };
+        for n in 0..40usize {
+            for mid in 0..=n {
+                let mut v: Vec<u64> = (0..n).map(|_| next()).collect();
+                v[..mid].sort_unstable();
+                v[mid..].sort_unstable();
+                let mut expected = v.clone();
+                expected.sort_unstable();
+                merge_runs(&mut v, mid, &mut scratch);
+                assert_eq!(v, expected, "n={n} mid={mid}");
+            }
+        }
+    }
 
     fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<Point> {
         vec![
