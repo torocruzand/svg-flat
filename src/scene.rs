@@ -1601,9 +1601,70 @@ struct Style {
     word_spacing: f32,
     /// `image-rendering` allows smoothing.
     smooth_images: bool,
+    /// Fill and stroke of the context element (SVG 2 `context-fill` /
+    /// `context-stroke`): the nearest `<use>` ancestor or the shape a marker
+    /// is drawn on.
+    context: Option<Rc<[ContextPaint; 2]>>,
+}
+
+/// One paint of a context element. A paint server is resolved in the
+/// context element's user space and against its bounding box, so those are
+/// kept with it.
+#[derive(Clone, Debug)]
+struct ContextPaint {
+    /// Never a context paint itself.
+    spec: SpecPaint,
+    transform: Transform,
+    bbox: Option<Rect>,
+    vp: Viewport,
 }
 
 impl Style {
+    /// Replaces a context paint by the context element's color (`none`
+    /// without a context element, as in resvg and browsers). A context paint
+    /// server stays a context paint and is resolved when drawing.
+    fn resolve_context(&self, v: SpecPaint) -> SpecPaint {
+        let slot = match v {
+            SpecPaint::ContextFill => 0,
+            SpecPaint::ContextStroke => 1,
+            v => return v,
+        };
+        match self.context.as_deref().map(|c| &c[slot].spec) {
+            Some(SpecPaint::Url(..)) => v,
+            Some(spec) => spec.clone(),
+            None => SpecPaint::None,
+        }
+    }
+
+    /// Makes this element's (already cascaded) fill and stroke the context
+    /// for its descendants: `transform` is its user space and `bbox` (only
+    /// needed for paint servers) its bounding box there. `currentColor` is
+    /// frozen to this element's color.
+    fn set_context(&mut self, transform: Transform, vp: Viewport, bbox: impl Fn() -> Option<Rect>) {
+        let mut bbox_cache = None;
+        let mut entry = |p: &SpecPaint| match (p, self.context.as_deref()) {
+            // Inherited from an outer context element: keep its space.
+            (SpecPaint::ContextFill, Some(c)) => c[0].clone(),
+            (SpecPaint::ContextStroke, Some(c)) => c[1].clone(),
+            _ => ContextPaint {
+                spec: match p {
+                    SpecPaint::CurrentColor => SpecPaint::Color(self.color),
+                    SpecPaint::ContextFill | SpecPaint::ContextStroke => SpecPaint::None,
+                    p => p.clone(),
+                },
+                transform,
+                bbox: if matches!(p, SpecPaint::Url(..)) {
+                    *bbox_cache.get_or_insert_with(&bbox)
+                } else {
+                    None
+                },
+                vp,
+            },
+        };
+        let paints = [entry(&self.fill), entry(&self.stroke)];
+        self.context = Some(Rc::new(paints));
+    }
+
     fn initial(color: Color) -> Style {
         Style {
             fill: SpecPaint::Color(Color::BLACK),
@@ -1637,6 +1698,7 @@ impl Style {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             smooth_images: true,
+            context: None,
         }
     }
 }
@@ -2082,7 +2144,7 @@ impl Builder<'_, '_> {
             s.font_size = fs;
         }
         if let Some(v) = p("fill").and_then(SpecPaint::parse) {
-            s.fill = v;
+            s.fill = s.resolve_context(v);
         }
         if let Some(v) = p("fill-opacity").and_then(parse_opacity) {
             s.fill_opacity = v;
@@ -2091,7 +2153,7 @@ impl Builder<'_, '_> {
             s.fill_rule = v;
         }
         if let Some(v) = p("stroke").and_then(SpecPaint::parse) {
-            s.stroke = v;
+            s.stroke = s.resolve_context(v);
         }
         if let Some(v) = p("stroke-opacity").and_then(parse_opacity) {
             s.stroke_opacity = v;
@@ -2516,6 +2578,8 @@ impl Builder<'_, '_> {
         let x = self.length_attr(id, "x", style.font_size, vp.w).unwrap_or(0.0);
         let y = self.length_attr(id, "y", style.font_size, vp.h).unwrap_or(0.0);
         let t2 = t * Transform::translate(x, y);
+        let mut style = style;
+        style.set_context(t, vp, || self.node_bbox(id, vp, depth));
         self.use_stack.push(target);
         stack.push(Task::PopUse);
         match doc.name(target) {
@@ -2670,7 +2734,7 @@ impl Builder<'_, '_> {
         }
         let bbox = path.bounds();
         if style.fill != SpecPaint::None
-            && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp)
+            && let Some(paint) = self.resolve_paint(&style.fill, style.fill_opacity * paint_opacity, style, bbox, vp, t)
         {
             if self.draw_budget == 0 {
                 return;
@@ -2708,7 +2772,7 @@ impl Builder<'_, '_> {
         if style.stroke != SpecPaint::None
             && style.stroke_width > 0.0
             && let Some(paint) =
-                self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp)
+                self.resolve_paint(&style.stroke, style.stroke_opacity * paint_opacity, style, bbox, vp, t)
         {
             if self.draw_budget == 0 {
                 return;
@@ -2767,9 +2831,37 @@ impl Builder<'_, '_> {
         style: &Style,
         bbox: Option<Rect>,
         vp: Viewport,
+        t: Transform,
     ) -> Option<Paint> {
         match spec {
             SpecPaint::None => None,
+            // Only paint servers are left as context paints by the cascade.
+            SpecPaint::ContextFill | SpecPaint::ContextStroke => {
+                let slot = usize::from(*spec == SpecPaint::ContextStroke);
+                let entry = style.context.as_deref()?.get(slot)?.clone();
+                if !matches!(entry.spec, SpecPaint::Url(..)) {
+                    return None; // never context paints: no recursion
+                }
+                // Drawn in this element's space: map the context element's
+                // paint space into it.
+                let adjust = t.invert()? * entry.transform;
+                let paint = self.resolve_paint(&entry.spec, opacity, style, entry.bbox, entry.vp, entry.transform)?;
+                Some(match paint {
+                    Paint::LinearGradient(mut g) => {
+                        g.transform = adjust * g.transform;
+                        Paint::LinearGradient(g)
+                    }
+                    Paint::RadialGradient(mut g) => {
+                        g.transform = adjust * g.transform;
+                        Paint::RadialGradient(g)
+                    }
+                    Paint::Pattern(mut p) => {
+                        p.transform = adjust * p.transform;
+                        Paint::Pattern(p)
+                    }
+                    other => other,
+                })
+            }
             SpecPaint::Color(c) => Some(Paint::Solid(c.with_opacity(opacity))),
             SpecPaint::CurrentColor => Some(Paint::Solid(style.color.with_opacity(opacity))),
             SpecPaint::Url(target, fallback) => {
@@ -2783,9 +2875,12 @@ impl Builder<'_, '_> {
                 {
                     return self.pattern(id, opacity, bbox, vp);
                 }
+                // A context paint as fallback is dropped: resolving it
+                // could come back here (`url(#missing) context-fill` as the
+                // context paint itself).
                 match fallback.as_deref() {
-                    Some(SpecPaint::Url(..)) | None => None,
-                    Some(f) => self.resolve_paint(f, opacity, style, bbox, vp),
+                    Some(SpecPaint::Url(..) | SpecPaint::ContextFill | SpecPaint::ContextStroke) | None => None,
+                    Some(f) => self.resolve_paint(f, opacity, style, bbox, vp, t),
                 }
             }
         }
@@ -3454,6 +3549,10 @@ impl Builder<'_, '_> {
         }
         let vertices = marker_vertices(path);
         let n = vertices.len();
+        // The shape is the context element of its markers.
+        let mut shape = style.clone();
+        shape.set_context(t, vp, || path.bounds());
+        let context = shape.context;
         for (i, v) in vertices.iter().enumerate() {
             let slot = if i == 0 {
                 0
@@ -3472,7 +3571,7 @@ impl Builder<'_, '_> {
             else {
                 continue;
             };
-            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, t, vp, depth) {
+            if !self.draw_marker(marker, v, slot == 0, style.stroke_width, context.clone(), t, vp, depth) {
                 return; // budget exhausted or recursion
             }
         }
@@ -3486,6 +3585,7 @@ impl Builder<'_, '_> {
         v: &MarkerVertex,
         is_start: bool,
         stroke_width: f32,
+        context: Option<Rc<[ContextPaint; 2]>>,
         t: Transform,
         vp: Viewport,
         depth: usize,
@@ -3554,7 +3654,9 @@ impl Builder<'_, '_> {
             }));
         }
         self.marker_stack.push(marker);
-        let mstyle = self.cascade(&Style::initial(self.current_color), marker, vp);
+        let mut initial = Style::initial(self.current_color);
+        initial.context = context;
+        let mstyle = self.cascade(&initial, marker, vp);
         let inner = viewport * content;
         let mvp = vb.map_or(Viewport { w: mw, h: mh }, |vb| Viewport {
             w: vb.width,

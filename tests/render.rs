@@ -2039,3 +2039,59 @@ fn single_child_group_opacity_folds_into_the_child() {
     assert_eq!(layers(&scene), 1);
     assert_eq!(scene.render().pixel(1, 1).map(|c| c.a), Some(128));
 }
+
+#[test]
+fn context_fill_and_stroke() {
+    // `<use>` is the context element: its fill and stroke (even through a
+    // nested `<use>` that forwards them) reach the referenced shape.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="10">
+            <defs><rect id="r" width="10" height="10" fill="context-stroke" stroke="context-fill"/>
+            <use id="u" href="#r" fill="context-fill" stroke="context-stroke"/></defs>
+            <use href="#u" fill="blue" stroke="lime" stroke-width="0"/>
+            <rect x="10" width="10" height="10" fill="context-fill"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    // Without a context element the paint is `none`.
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn context_gradient_uses_context_element_space() {
+    // The gradient is resolved against the `<use>` bounding box (0..20), not
+    // the 10-unit rect it is drawn on: the left half is red to purple only.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="20" height="10">
+            <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+            <defs><g id="p"><rect width="10" height="10" fill="context-fill"/>
+            <rect x="10" width="10" height="10" fill="none"/></g></defs>
+            <use href="#p" fill="url(#g)"/></svg>"##
+        ),
+        20,
+        10,
+    );
+    let [r, _, b, a] = px(&pm, 9, 5);
+    assert_eq!(a, 255);
+    assert!(r > b, "left half stays red-ish, got r={r} b={b}");
+    assert_eq!(px(&pm, 15, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn context_fill_on_marker() {
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="10" height="10">
+            <marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2" markerUnits="userSpaceOnUse">
+            <rect width="4" height="4" fill="context-stroke"/></marker>
+            <path d="M 5 5 h 0.001" stroke="lime" stroke-width="0.001" marker-start="url(#m)"/></svg>"##
+        ),
+        10,
+        10,
+    );
+    assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
+}
