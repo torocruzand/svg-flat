@@ -162,8 +162,9 @@ All limits are configurable through `ParseOptions` and `RenderLimits`. See
 
 Parsing and rendering never read files, open sockets or run longer or
 allocate more than these bounds allow (wall-clock time is bounded by the
-host through `RenderOptions::cancel`). The defaults suit untrusted input
-on a desktop or server:
+host through `RenderOptions::cancel`). Parsing can't be cancelled: its
+time is bounded only by the limits below, stylesheet matching by
+`max_css_work`. The defaults suit untrusted input on a desktop or server:
 
 | Limit | Default | Exceeding it |
 |---|---|---|
@@ -172,7 +173,7 @@ on a desktop or server:
 | `ParseOptions::max_depth` | 128 (never above `MAX_DEPTH_CEILING` = 4096) | `SvgError::TooDeep` |
 | `ParseOptions::max_expanded_nodes` | 8,000,000 (weighted by geometry size) | `SvgError::ExpansionLimit` |
 | `ParseOptions::max_attributes` | 1024 per element | `SvgError::TooManyAttributes` |
-| `ParseOptions::max_css_work` | 50,000,000 matching steps | `SvgError::StyleTooComplex` |
+| `ParseOptions::max_css_work` | 50,000,000 matching steps (one per compound selector tested, nested `:not()` / `:is()` ones included) | `SvgError::StyleTooComplex` |
 | `RenderLimits::max_scene_commands` | 1,000,000 draws and layers | the rest of the document is dropped; `push_*` returns `SvgError::SceneCommandLimit` |
 | `RenderLimits::max_path_edges` | 4,000,000 per fill or stroke | strokes fall back to bevel joins and butt caps, then are skipped; fills are skipped |
 | `RenderLimits::max_layer_depth` | 64 layers allocated at once | deeper layers are applied to each draw directly |
