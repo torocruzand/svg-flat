@@ -216,7 +216,7 @@ fn invalid_output_sizes() {
         Err(SvgError::InvalidSize { .. })
     ));
     assert_eq!(doc.render_rgba(0, 0, Color::BLACK).width(), 0);
-    assert!(doc.flatten(0, 0, Color::BLACK).commands.is_empty());
+    assert!(doc.flatten(0, 0, Color::BLACK).commands().is_empty());
 }
 
 /// A cheap deterministic fuzz: random mutations of a valid document must

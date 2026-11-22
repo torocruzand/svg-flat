@@ -43,7 +43,7 @@ let png: Vec<u8> = pixmap.encode_png(); // e.g. std::fs::write("icon.png", png)
 
 // GPU: resolved paths, transforms, paints, layers and clips.
 let scene = doc.flatten(64, 64, Color::BLACK);
-for cmd in &scene.commands {
+for cmd in scene.commands() {
     // match on SceneCommand::{Fill, Stroke, PushLayer, PopLayer}
 }
 # Ok::<(), Box<dyn std::error::Error>>(())

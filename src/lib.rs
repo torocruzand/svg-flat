@@ -443,7 +443,25 @@ impl SvgDocument {
         current_color: Color,
         options: &RenderOptions<'_>,
     ) -> VectorScene {
-        scene::build_scene(self, target_width, target_height, current_color, options)
+        let mut scene = VectorScene::default();
+        self.flatten_into(&mut scene, target_width, target_height, current_color, options);
+        scene
+    }
+
+    /// Like [`flatten_with_options`](Self::flatten_with_options), but
+    /// writes into `scene`, replacing its contents and reusing its memory:
+    /// a host that redraws every frame keeps one scene and avoids
+    /// reallocating the command list. Geometry and gradient stops are
+    /// cached by the document, so repeated flattens also skip parsing.
+    pub fn flatten_into(
+        &self,
+        scene: &mut VectorScene,
+        target_width: u32,
+        target_height: u32,
+        current_color: Color,
+        options: &RenderOptions<'_>,
+    ) {
+        scene::build_scene_into(scene, self, target_width, target_height, current_color, options);
     }
 
     /// Like [`flatten_with_options`](Self::flatten_with_options), but

@@ -9,7 +9,7 @@ use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, Filt
 use crate::geometry::{Point, Rect};
 use crate::lexer::{parse_number_list, parse_single_number};
 use crate::path::Path;
-use crate::raster::{Pixmap, render_scene};
+use crate::raster::{Pixmap, RenderLimits, render_scene};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
 use crate::style::{Color, FillRule, Length, SpecPaint, parse_color, parse_url};
 use crate::transform::{AspectRatio, Transform, ViewBox, view_box_transform};
@@ -23,7 +23,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 mod text;
 
 /// A resolved, renderer-agnostic draw list.
-#[derive(Clone, Debug, PartialEq, Default)]
+///
+/// Build one by flattening a document ([`SvgDocument::flatten`],
+/// [`SvgDocument::flatten_into`] to reuse its memory every frame), from a
+/// command list ([`VectorScene::new`]), or command by command.
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct VectorScene {
     /// Target width in pixels.
@@ -31,13 +35,68 @@ pub struct VectorScene {
     /// Target height in pixels.
     pub height: u32,
     /// Draw commands in painter's order.
-    pub commands: Vec<SceneCommand>,
+    commands: Vec<SceneCommand>,
+    /// Limits the scene was built under: they bound the capacity kept by
+    /// [`clear`](Self::clear).
+    limits: RenderLimits,
+}
+
+impl PartialEq for VectorScene {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.commands == other.commands
+    }
 }
 
 impl VectorScene {
     /// Rasterizes the scene with the built-in CPU rasterizer.
     pub fn render(&self) -> Pixmap {
         render_scene(self, 0.1)
+    }
+
+    /// Draw commands in painter's order.
+    pub fn commands(&self) -> &[SceneCommand] {
+        &self.commands
+    }
+
+    /// Consumes the scene, returning its commands.
+    pub fn into_commands(self) -> Vec<SceneCommand> {
+        self.commands
+    }
+
+    /// The limits the scene is built under (the defaults unless set by
+    /// [`with_limits`](Self::with_limits) or a flatten).
+    pub fn limits(&self) -> RenderLimits {
+        self.limits
+    }
+
+    /// Sets the limits the scene is built under.
+    pub fn with_limits(mut self, limits: RenderLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Removes all commands, keeping the allocation for the next frame.
+    /// Kept capacity is bounded: above
+    /// [`retained_commands`](Self::retained_commands) it shrinks back, so
+    /// one huge frame does not pin its memory forever.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        let keep = self.retained_commands();
+        if self.commands.capacity() > keep {
+            self.commands.shrink_to(keep);
+        }
+    }
+
+    /// Most commands' worth of capacity [`clear`](Self::clear) keeps:
+    /// twice [`RenderLimits::max_scene_commands`] (draws plus the layers
+    /// around them).
+    pub fn retained_commands(&self) -> usize {
+        self.limits.max_scene_commands.saturating_mul(2)
+    }
+
+    /// Capacity of the command list.
+    pub fn capacity(&self) -> usize {
+        self.commands.capacity()
     }
 
     /// Returns `true` if the scene draws nothing.
@@ -990,6 +1049,7 @@ impl VectorScene {
             width,
             height,
             commands,
+            limits: RenderLimits::default(),
         }
     }
 }
@@ -1476,14 +1536,21 @@ impl DocCache {
     }
 }
 
-pub(crate) fn build_scene(
+/// Flattens `doc` into `scene`, reusing its command allocation.
+pub(crate) fn build_scene_into(
+    scene: &mut VectorScene,
     doc: &SvgDocument,
     width: u32,
     height: u32,
     current_color: Color,
     options: &RenderOptions<'_>,
-) -> VectorScene {
-    build_scene_at(doc, width, height, current_color, options, 0)
+) {
+    scene.limits = options.limits;
+    scene.clear();
+    scene.width = width;
+    scene.height = height;
+    let commands = std::mem::take(&mut scene.commands);
+    scene.commands = build_commands(doc, width, height, current_color, options, 0, commands);
 }
 
 /// Builds a scene; `image_depth` counts enclosing SVG `<image>` documents.
@@ -1495,6 +1562,21 @@ fn build_scene_at(
     options: &RenderOptions<'_>,
     image_depth: usize,
 ) -> VectorScene {
+    let commands = build_commands(doc, width, height, current_color, options, image_depth, Vec::new());
+    VectorScene::new(width, height, commands).with_limits(options.limits)
+}
+
+/// Builds the commands of a scene into `commands` (empty, possibly with
+/// capacity to reuse).
+fn build_commands(
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    current_color: Color,
+    options: &RenderOptions<'_>,
+    image_depth: usize,
+    commands: Vec<SceneCommand>,
+) -> Vec<SceneCommand> {
     let mut b = Builder {
         options: *options,
         image_depth,
@@ -1502,7 +1584,7 @@ fn build_scene_at(
         image_cache: HashMap::new(),
         doc,
         outliner: options.glyph_outliner,
-        commands: Vec::new(),
+        commands,
         use_stack: Vec::new(),
         clip_stack: Vec::new(),
         clip_shapes: 0,
@@ -1529,17 +1611,9 @@ fn build_scene_at(
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     {
         // Cancelled: return no commands rather than a misleading partial scene.
-        return VectorScene {
-            width,
-            height,
-            commands: Vec::new(),
-        };
+        b.commands.clear();
     }
-    VectorScene {
-        width,
-        height,
-        commands: b.commands,
-    }
+    b.commands
 }
 
 impl Builder<'_, '_> {
@@ -3091,7 +3165,7 @@ impl Builder<'_, '_> {
             }
             ImageSource::Svg(nested) => {
                 let opts = RenderOptions {
-                    limits: crate::raster::RenderLimits {
+                    limits: RenderLimits {
                         max_scene_commands: self.draw_budget,
                         ..self.options.limits
                     },

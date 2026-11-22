@@ -125,7 +125,7 @@ fn repeated_flattens_share_geometry_and_stops() {
     .unwrap();
     let ids = |scene: &VectorScene| -> Vec<(PathId, Option<GradientId>)> {
         scene
-            .commands
+            .commands()
             .iter()
             .filter_map(|c| match c {
                 SceneCommand::Fill(f) => Some((
@@ -148,4 +148,28 @@ fn repeated_flattens_share_geometry_and_stops() {
     let copy = doc.clone();
     assert_eq!(ids(&copy.flatten(20, 20, Color::BLACK)), first);
     assert_eq!(ids(&doc.flatten(20, 20, Color::BLACK)), first);
+}
+
+#[test]
+fn flatten_into_reuses_and_bounds_the_command_list() {
+    let doc = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="4" height="4"/><circle cx="6" cy="6" r="2"/></svg>"#,
+    )
+    .unwrap();
+    let mut scene = VectorScene::default();
+    let opts = svg_flat::RenderOptions::default();
+    doc.flatten_into(&mut scene, 8, 8, Color::BLACK, &opts);
+    assert_eq!(scene, doc.flatten(8, 8, Color::BLACK));
+    let cap = scene.capacity();
+    doc.flatten_into(&mut scene, 16, 16, Color::BLACK, &opts);
+    assert_eq!((scene.width, scene.height), (16, 16));
+    assert_eq!(scene, doc.flatten(16, 16, Color::BLACK));
+    assert_eq!(scene.capacity(), cap, "steady-state frames reuse the allocation");
+
+    // A frame far larger than the limits allow is not kept after clear().
+    let mut big =
+        VectorScene::new(1, 1, Vec::with_capacity(4096)).with_limits(RenderLimits::default().max_scene_commands(100));
+    big.clear();
+    assert!(big.capacity() <= big.retained_commands(), "{}", big.capacity());
+    assert_eq!(big.retained_commands(), 200);
 }

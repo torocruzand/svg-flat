@@ -497,7 +497,7 @@ fn scene_output_structure() {
     let scene = doc.flatten(20, 20, Color::BLACK);
     assert_eq!((scene.width, scene.height), (20, 20));
     let kinds: Vec<&str> = scene
-        .commands
+        .commands()
         .iter()
         .map(|c| match c {
             SceneCommand::Fill(_) => "fill",
@@ -508,7 +508,7 @@ fn scene_output_structure() {
         })
         .collect();
     assert_eq!(kinds, ["push", "fill", "stroke", "pop"]);
-    if let SceneCommand::Fill(f) = &scene.commands[1] {
+    if let SceneCommand::Fill(f) = &scene.commands()[1] {
         assert_eq!(f.transform.apply(Point::new(10.0, 10.0)), Point::new(20.0, 20.0));
         assert_eq!(f.paint, Paint::Solid(Color::rgb(255, 0, 0)));
     }

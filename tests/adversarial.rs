@@ -167,7 +167,7 @@ fn gradient_stops_are_capped_and_shared() {
     let doc = timed(|| SvgDocument::parse(&s)).unwrap();
     let scene = timed(|| doc.flatten(64, 64, Color::BLACK));
     let mut first = None;
-    for cmd in &scene.commands {
+    for cmd in scene.commands() {
         if let SceneCommand::Fill(f) = cmd
             && let Paint::LinearGradient(g) = &f.paint
         {
@@ -188,7 +188,7 @@ fn long_dash_arrays_are_rejected() {
     let doc = SvgDocument::parse(&s).unwrap();
     let scene = doc.flatten(10, 10, Color::BLACK);
     let stroke = scene
-        .commands
+        .commands()
         .iter()
         .find_map(|c| match c {
             SceneCommand::Stroke(st) => Some(st),
@@ -352,7 +352,7 @@ fn scene_command_budget_caps_amplification() {
     let opts = RenderOptions::default().limits(RenderLimits::default().max_scene_commands(100));
     let scene = doc.flatten_with_options(10, 10, Color::BLACK, &opts);
     let draws = scene
-        .commands
+        .commands()
         .iter()
         .filter(|c| matches!(c, SceneCommand::Fill(_) | SceneCommand::Stroke(_)))
         .count();
@@ -593,7 +593,7 @@ fn scene_building_is_cancellable() {
     );
     assert!(
         doc.flatten_with_options(64, 64, Color::BLACK, &opts)
-            .commands
+            .commands()
             .is_empty()
     );
 
@@ -601,7 +601,7 @@ fn scene_building_is_cancellable() {
     let full = std::time::Instant::now();
     let complete = doc.flatten(64, 64, Color::BLACK);
     let full = full.elapsed();
-    assert!(complete.commands.len() > 100_000);
+    assert!(complete.commands().len() > 100_000);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&cancel);
     let doc = std::sync::Arc::new(doc);

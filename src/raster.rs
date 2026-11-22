@@ -238,13 +238,13 @@ pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) 
     // Filters near an edge must see content just outside the canvas: shift
     // the scene so the canvas sits inside a larger "world" whose margins
     // only filtered layers may use. The base layer stays canvas-sized.
-    let [left, top, right, bottom] = filter_bleed(&scene.commands, w, h);
+    let [left, top, right, bottom] = filter_bleed(scene.commands(), w, h);
     let shifted;
     let commands = if left > 0 || top > 0 {
-        shifted = prefix_transform(&scene.commands, &Transform::translate(left as f32, top as f32));
+        shifted = prefix_transform(scene.commands(), &Transform::translate(left as f32, top as f32));
         &shifted
     } else {
-        &scene.commands
+        scene.commands()
     };
     let view = IRect {
         x0: left,
