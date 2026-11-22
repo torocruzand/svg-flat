@@ -331,3 +331,34 @@ fn documents_embed_into_scenes_at_a_transform() {
     );
     assert_eq!(scene.commands().len(), before);
 }
+
+#[test]
+fn draw_commands_report_device_bounds() {
+    use svg_flat::Rect;
+    let fill = SceneCommand::Fill(FillCommand::new(
+        Path::rect(1.0, 2.0, 3.0, 4.0, 0.0, 0.0),
+        Transform::scale(2.0, 2.0),
+        Paint::Solid(Color::BLACK),
+        FillRule::NonZero,
+    ));
+    assert_eq!(fill.device_bounds(), Some(Rect::from_xywh(2.0, 4.0, 6.0, 8.0)));
+    let mut style = StrokeStyle::new(2.0);
+    style.join = svg_flat::LineJoin::Bevel;
+    let stroke = SceneCommand::Stroke(StrokeCommand::new(
+        Path::rect(0.0, 0.0, 4.0, 4.0, 0.0, 0.0),
+        Transform::IDENTITY,
+        Paint::Solid(Color::BLACK),
+        style,
+    ));
+    let b = stroke.device_bounds().unwrap();
+    assert!(b.x0 < -1.0 && b.x1 > 5.0, "grown by the stroke's reach: {b:?}");
+    assert_eq!(SceneCommand::PopLayer.device_bounds(), None);
+    assert_eq!(SceneCommand::PushLayer(LayerCommand::new(1.0)).device_bounds(), None);
+    let nan = SceneCommand::Fill(FillCommand::new(
+        Path::rect(0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+        Transform::scale(f32::NAN, 1.0),
+        Paint::Solid(Color::BLACK),
+        FillRule::NonZero,
+    ));
+    assert_eq!(nan.device_bounds(), None);
+}

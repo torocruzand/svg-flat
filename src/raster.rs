@@ -608,6 +608,27 @@ fn union_opt(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
     }
 }
 
+impl SceneCommand {
+    /// Conservative device-space bounds of what a draw command can paint:
+    /// the control polygon of its path (grown by the stroke's reach for a
+    /// stroke) or the image quad. `None` for layer commands and for draws
+    /// with no finite geometry.
+    ///
+    /// Computed on each call (a pass over the path), not stored: hosts
+    /// that cull or batch by bounds can cache them per [`PathId`](crate::PathId).
+    pub fn device_bounds(&self) -> Option<Rect> {
+        match self {
+            SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
+            SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
+            SceneCommand::Image(i) => {
+                let r = image_rect(i).transform(&i.transform);
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()).then_some(r)
+            }
+            SceneCommand::PushLayer(_) | SceneCommand::PopLayer => None,
+        }
+    }
+}
+
 /// Device-space bounds of a path's control polygon (a superset of the
 /// geometry), ignoring non-finite points.
 fn device_bounds(path: &Path, t: &Transform) -> Option<Rect> {
@@ -828,9 +849,7 @@ fn layer_bounds(
     };
     for cmd in commands {
         let b = match cmd {
-            SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
-            SceneCommand::Stroke(s) => device_bounds(&s.path, &s.transform).map(|r| r.outset(stroke_extent(s))),
-            SceneCommand::Image(i) => Some(image_rect(i).transform(&i.transform)),
+            SceneCommand::Fill(_) | SceneCommand::Stroke(_) | SceneCommand::Image(_) => cmd.device_bounds(),
             SceneCommand::PushLayer(l) => {
                 let clip = l.clip.as_ref().map(|c| clip_bounds(c, 0));
                 // A mask region limits the layer like a clip does.
