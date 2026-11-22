@@ -19,7 +19,7 @@ use crate::scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
     SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
 };
-use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
+use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines};
 use crate::style::{Color, FillRule};
 use crate::transform::Transform;
 use std::collections::HashMap;
@@ -1428,7 +1428,7 @@ impl Renderer<'_> {
         let user_tol = self.tol / scale;
         let polys: Vec<Polyline> = s.path.flatten_culled(user_tol, Some(user_cull));
         let budget = self.limits.max_path_edges;
-        let outlines = match stroke_polylines_limited(&polys, &s.style, user_tol, budget) {
+        let outlines = match stroke_polylines(&polys, &s.style, user_tol, budget) {
             Some(o) => o,
             None => {
                 // Degrade gracefully: cheap joins/caps, then give up.
@@ -1437,7 +1437,7 @@ impl Renderer<'_> {
                     cap: LineCap::Butt,
                     ..s.style.clone()
                 };
-                match stroke_polylines_limited(&polys, &cheap, user_tol, budget) {
+                match stroke_polylines(&polys, &cheap, user_tol, budget) {
                     Some(o) => o,
                     None => return Ok(()),
                 }

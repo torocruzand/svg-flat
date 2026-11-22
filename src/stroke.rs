@@ -202,8 +202,8 @@ fn dedupe(points: &[Point]) -> Vec<Point> {
     out
 }
 
-/// Default cap on the number of outline points [`stroke_polylines`] may
-/// produce (16M points ≈ 128 MiB).
+/// A reasonable outline point budget for [`stroke_polylines`] and
+/// [`stroke_to_path`] (16M points ≈ 128 MiB).
 pub const DEFAULT_MAX_STROKE_POINTS: usize = 1 << 24;
 
 /// Maximum number of segments used for a full circle (caps) or a 180° arc
@@ -256,18 +256,13 @@ fn circle(c: Point, r: f32, tolerance: f32) -> Vec<Point> {
     })
 }
 
-/// Expands polylines into stroke outline polygons (fill with non-zero).
+/// Expands polylines into stroke outline polygons (to be filled with the
+/// non-zero rule), applying the style's dash pattern first.
 ///
-/// Returns an empty list if the outline would exceed
-/// [`DEFAULT_MAX_STROKE_POINTS`]; use [`stroke_polylines_limited`] to choose
-/// the budget and detect that case.
-pub fn stroke_polylines(polys: &[Polyline], style: &StrokeStyle, tolerance: f32) -> Vec<Vec<Point>> {
-    stroke_polylines_limited(polys, style, tolerance, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default()
-}
-
-/// Expands polylines into stroke outline polygons, or returns `None` if the
-/// outline would need more than `max_points` points.
-pub fn stroke_polylines_limited(
+/// Returns `None` if the outline would need more than `max_points` points
+/// ([`DEFAULT_MAX_STROKE_POINTS`] is a reasonable budget). `tolerance` is
+/// the maximum deviation of round joins and caps from true arcs.
+pub fn stroke_polylines(
     polys: &[Polyline],
     style: &StrokeStyle,
     tolerance: f32,
@@ -437,9 +432,24 @@ fn add_join(
 
 /// Expands a path's stroke into a fill path (to be filled with the
 /// non-zero rule). Useful for renderers without native stroking.
-pub fn stroke_to_path(path: &Path, style: &StrokeStyle, tolerance: f32) -> Path {
+///
+/// Returns `None` if the outline would need more than `max_points` points
+/// ([`DEFAULT_MAX_STROKE_POINTS`] is a reasonable budget).
+///
+/// ```
+/// use svg_flat::{Path, Point, StrokeStyle, stroke};
+///
+/// let mut line = Path::new();
+/// line.move_to(Point::new(0.0, 0.0));
+/// line.line_to(Point::new(10.0, 0.0));
+/// let outline = stroke::stroke_to_path(&line, &StrokeStyle::new(2.0), 0.1, stroke::DEFAULT_MAX_STROKE_POINTS)
+///     .expect("within budget");
+/// let bounds = outline.bounds().expect("non-empty");
+/// assert_eq!((bounds.y0, bounds.y1), (-1.0, 1.0));
+/// ```
+pub fn stroke_to_path(path: &Path, style: &StrokeStyle, tolerance: f32, max_points: usize) -> Option<Path> {
     let polys = path.flatten(tolerance);
-    let outlines = stroke_polylines(&polys, style, tolerance);
+    let outlines = stroke_polylines(&polys, style, tolerance, max_points)?;
     let mut out = Path::new();
     for poly in outlines {
         let mut it = poly.into_iter();
@@ -451,7 +461,7 @@ pub fn stroke_to_path(path: &Path, style: &StrokeStyle, tolerance: f32) -> Path 
             out.close();
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -505,7 +515,8 @@ mod tests {
                     cap,
                     ..Default::default()
                 };
-                let polys = stroke_polylines(std::slice::from_ref(&l), &style, 0.1);
+                let polys = stroke_polylines(std::slice::from_ref(&l), &style, 0.1, DEFAULT_MAX_STROKE_POINTS)
+                    .unwrap_or_default();
                 assert!(!polys.is_empty());
                 for p in &polys {
                     assert!(signed_area(p) > 0.0);
@@ -522,12 +533,28 @@ mod tests {
             cap,
             ..Default::default()
         };
-        assert!(stroke_polylines(std::slice::from_ref(&dot), &style(LineCap::Butt), 0.1).is_empty());
+        assert!(
+            stroke_polylines(
+                std::slice::from_ref(&dot),
+                &style(LineCap::Butt),
+                0.1,
+                DEFAULT_MAX_STROKE_POINTS
+            )
+            .unwrap_or_default()
+            .is_empty()
+        );
         assert_eq!(
-            stroke_polylines(std::slice::from_ref(&dot), &style(LineCap::Round), 0.1).len(),
+            stroke_polylines(
+                std::slice::from_ref(&dot),
+                &style(LineCap::Round),
+                0.1,
+                DEFAULT_MAX_STROKE_POINTS
+            )
+            .unwrap_or_default()
+            .len(),
             1
         );
-        let sq = stroke_polylines(&[dot], &style(LineCap::Square), 0.1);
+        let sq = stroke_polylines(&[dot], &style(LineCap::Square), 0.1, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default();
         assert!((signed_area(&sq[0]) - 16.0).abs() < 1e-4);
     }
 
@@ -539,14 +566,15 @@ mod tests {
             join: LineJoin::Round,
             ..Default::default()
         };
-        let polys = stroke_polylines(std::slice::from_ref(&l), &style, 0.1);
+        let polys =
+            stroke_polylines(std::slice::from_ref(&l), &style, 0.1, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default();
         // 2 segment quads + 1 wedge (quarter turn => far fewer points than a circle).
         assert_eq!(polys.len(), 3);
         assert!(polys[2].len() < 40);
         // Area of quads (2 * 10 * 4) plus a quarter disc of radius 2.
         let area: f32 = polys.iter().map(|p| signed_area(p)).sum();
         assert!((area - (80.0 + std::f32::consts::PI)).abs() < 0.1, "{area}");
-        assert!(stroke_polylines_limited(&[l], &style, 0.1, 8).is_none());
+        assert!(stroke_polylines(&[l], &style, 0.1, 8).is_none());
     }
 
     #[test]
@@ -557,7 +585,7 @@ mod tests {
             join: LineJoin::Round,
             ..Default::default()
         };
-        let polys = stroke_polylines(&[l], &style, 0.05);
+        let polys = stroke_polylines(&[l], &style, 0.05, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default();
         let wedge = polys.iter().find(|p| p.len() > 4).unwrap();
         assert!(wedge.iter().any(|p| p.x > 10.9), "wedge must cover the far end");
     }
@@ -570,7 +598,7 @@ mod tests {
             width: 2.0,
             ..Default::default()
         };
-        let polys = stroke_polylines(&[l], &style, 0.1);
+        let polys = stroke_polylines(&[l], &style, 0.1, DEFAULT_MAX_STROKE_POINTS).unwrap_or_default();
         // 2 segment quads + 1 bevel triangle.
         assert_eq!(polys.len(), 3);
         assert_eq!(polys[2].len(), 3);

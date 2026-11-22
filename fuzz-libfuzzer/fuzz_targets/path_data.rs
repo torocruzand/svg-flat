@@ -18,5 +18,5 @@ fuzz_target!(|data: &[u8]| {
     if mode & 0x80 != 0 {
         style.dash_array = [1.0, 0.5, 2.0].into();
     }
-    let _ = stroke::stroke_polylines_limited(&polys, &style, 0.25, common::limits().max_path_edges);
+    let _ = stroke::stroke_polylines(&polys, &style, 0.25, common::limits().max_path_edges);
 });
