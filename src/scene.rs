@@ -3033,12 +3033,13 @@ impl Builder<'_, '_> {
             .iter()
             .copied()
             .find(|&g| doc.element_children(g).any(|c| doc.name(c) == "stop"))?;
-        let key = (stops_owner, style.color);
+        // Stops depend on the document tree only.
+        let key = (stops_owner, self.current_color);
         let cached = self.doc.cache().stops(key);
         let stops = match cached {
             Some(hit) => hit,
             None => {
-                let built = self.build_stops(stops_owner, style);
+                let built = self.build_stops(stops_owner);
                 // Charge the work and bound the cache: varying `color` per
                 // element must not grow memory or time without limit.
                 for _ in 0..built.as_ref().map_or(0, |s| s.len() / 16) {
@@ -3137,9 +3138,26 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// `id` and its ancestors, nearest first (at most `max_depth + 1`).
+    fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        core::iter::successors(Some(id), |&n| self.doc.parent(n)).take(self.max_depth.saturating_add(1))
+    }
+
     /// Resolves up to [`MAX_GRADIENT_STOPS`] stops of a gradient element.
-    fn build_stops(&self, owner: NodeId, style: &Style) -> Option<Arc<[GradientStop]>> {
+    ///
+    /// `stop-color: inherit` and `currentColor` take values from the stop's
+    /// own ancestors (the gradient's place in the
+    /// tree, not the referencing element). Those walks run at most once per
+    /// call.
+    fn build_stops(&self, owner: NodeId) -> Option<Arc<[GradientStop]>> {
         let doc = self.doc;
+        let is_inherit_color = |v: &str| v == "inherit" || v.eq_ignore_ascii_case("currentcolor");
+        let inherited_color = |from: NodeId| {
+            self.ancestors(from)
+                .find_map(|a| doc.prop(a, "color").map(str::trim).filter(|v| !is_inherit_color(v)))
+        };
+        let mut owner_color: Option<Option<Color>> = None;
+        let mut owner_stop_color: Option<Option<&str>> = None;
         let mut stops = Vec::new();
         let mut prev = 0.0f32;
         for s in doc
@@ -3149,9 +3167,24 @@ impl Builder<'_, '_> {
         {
             let offset = doc.attr(s, "offset").and_then(parse_opacity).unwrap_or(0.0).max(prev);
             prev = offset;
-            let base = match doc.prop(s, "stop-color").map(str::trim) {
+            let spec = match doc.prop(s, "stop-color").map(str::trim) {
+                // Not inherited: `inherit` takes the parent's computed
+                // value, which is only explicit through more `inherit`s.
+                Some("inherit") => *owner_stop_color.get_or_insert_with(|| {
+                    self.ancestors(owner)
+                        .map(|a| doc.prop(a, "stop-color").map(str::trim))
+                        .find(|v| *v != Some("inherit"))
+                        .flatten()
+                }),
+                v => v,
+            };
+            let base = match spec {
                 Some(v) if v.eq_ignore_ascii_case("currentcolor") => {
-                    doc.prop(s, "color").and_then(parse_color).unwrap_or(style.color)
+                    match doc.prop(s, "color").map(str::trim).filter(|v| !is_inherit_color(v)) {
+                        Some(v) => parse_color(v),
+                        None => *owner_color.get_or_insert_with(|| inherited_color(owner).and_then(parse_color)),
+                    }
+                    .unwrap_or(self.current_color)
                 }
                 Some(v) => parse_color(v).unwrap_or(Color::BLACK),
                 None => Color::BLACK,

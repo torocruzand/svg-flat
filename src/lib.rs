@@ -336,6 +336,8 @@ pub struct SvgDocument {
     ids: HashMap<String, NodeId>,
     /// Cascaded presentation properties per node (attributes < CSS < `style`).
     props: Vec<Vec<style::Decl>>,
+    /// Parent element per node (`usize::MAX` for the root and text).
+    parents: Vec<NodeId>,
     options: ParseOptions,
     width: f32,
     height: f32,
@@ -390,6 +392,7 @@ impl SvgDocument {
             root: tree.root,
             ids: HashMap::new(),
             props: Vec::new(),
+            parents: Vec::new(),
             options: options.clone(),
             width: 100.0,
             height: 100.0,
@@ -595,6 +598,11 @@ impl SvgDocument {
 
     pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&str> {
         self.props.get(id)?.iter().find(|(n, _)| *n == name).map(|(_, v)| &**v)
+    }
+
+    /// The parent element of `id`, if any.
+    pub(crate) fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.parents.get(id).copied().filter(|&p| p != usize::MAX)
     }
 
     pub(crate) fn children(&self, id: NodeId) -> &[NodeId] {
@@ -819,6 +827,7 @@ impl SvgDocument {
             props.push(list);
         }
         self.props = props;
+        self.parents = parent;
         Ok(())
     }
 

@@ -2095,3 +2095,26 @@ fn context_fill_on_marker() {
     );
     assert_eq!(px(&pm, 4, 4), [0, 255, 0, 255]);
 }
+
+#[test]
+fn stop_color_inherit_and_current_color_follow_the_gradient_tree() {
+    // `currentColor` takes the color of the gradient's ancestors, not the
+    // referencing element's; `inherit` takes the parent's (non-inherited)
+    // stop-color only.
+    let pm = render(
+        &format!(
+            r##"<svg {SVG} width="30" height="10">
+            <g color="lime"><linearGradient id="a"><stop stop-color="currentColor"/></linearGradient></g>
+            <linearGradient id="b" stop-color="blue"><stop stop-color="inherit"/></linearGradient>
+            <g stop-color="blue"><linearGradient id="c"><stop stop-color="inherit"/></linearGradient></g>
+            <rect width="10" height="10" fill="url(#a)" color="red"/>
+            <rect x="10" width="10" height="10" fill="url(#b)"/>
+            <rect x="20" width="10" height="10" fill="url(#c)"/></svg>"##
+        ),
+        30,
+        10,
+    );
+    assert_eq!(px(&pm, 5, 5), [0, 255, 0, 255]);
+    assert_eq!(px(&pm, 15, 5), [0, 0, 255, 255]);
+    assert_eq!(px(&pm, 25, 5), [0, 0, 0, 255]);
+}
