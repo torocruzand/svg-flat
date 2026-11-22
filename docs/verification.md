@@ -16,6 +16,7 @@ dependency graph (and none are counted by the unsafe-code check).
 | AddressSanitizer (+ LeakSanitizer), ThreadSanitizer | whole test suite, std rebuilt | yes | — |
 | MemorySanitizer | whole test suite, std rebuilt | — | yes |
 | cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
+| Kani 0.68.0 | 9 bounded proofs of small critical functions | yes (~30 s of proving) | — |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -154,3 +155,38 @@ packages outside that graph, so their dependencies (libfuzzer-sys,
 criterion, …) are deliberately not counted.
 
 **Findings:** 0/0 unsafe in every category; `forbid(unsafe_code)` found.
+
+## Kani proofs
+
+Kani model-checks a function for *every* input within stated bounds, so
+these are proofs rather than samples. The harnesses live in
+`#[cfg(kani)] mod kani_proofs` at the end of `src/raster.rs` and
+`src/image.rs` (`cfg(kani)` is declared in `[lints.rust]`
+`unexpected_cfgs`, so normal builds never see them).
+
+| Harness | Property |
+|---|---|
+| `crossing_key_round_trips` | the scanline crossing key (an `f32` packed into a sortable `u64`) round-trips every bit pattern, NaN included, and keeps the rank |
+| `crossing_key_orders_like_total_cmp` | integer order of keys equals `f32::total_cmp` order, then rank |
+| `sort_crossings_sorts` | the bounded insertion sort sorts every input of length ≤ 4 without reaching its fallback (stubbed to panic) |
+| `to_u16_saturates` | channel conversion maps NaN and ≤ 0 to 0 and ≥ 1 to 65535, for every `f32` |
+| `sanitize_opacity_is_unit` | opacity is in `[0, 1]` for every `f32` |
+| `lut_lookup_in_bounds` | gradient lookup-table indexing is in bounds for every `f32` |
+| `add_span_in_bounds` | coverage accumulation stays in bounds for every `0 ≤ a < b ≤ width` (widths ≤ 4) and weight `|w| ≤ 1` |
+| `sample_in_bounds` | PNG pixel sampling stays in bounds for every valid color type / bit depth, pixel, row sized as the decoder sizes it (widths ≤ 3) and palette / `tRNS` length ≤ 4 |
+| `unfilter_in_bounds` | all five PNG row filters stay in bounds for rows ≤ 6 bytes and any bytes-per-pixel 1–8 |
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
+cargo kani --lib -Z stubbing
+```
+
+Kani 0.68.0 (the latest release) bundles `nightly-2026-08-21`, which
+predates the stabilisation of `Vec::from_fn`; `src/lib.rs` enables that
+feature under `cfg(kani)` only.
+
+**Findings:** all nine harnesses verify. The first draft of
+`add_span_in_bounds` failed with "NaN on subtraction" because it allowed
+an infinite coverage weight; real weights are finite and at most 1 in
+magnitude, so that is a precondition rather than a bug, and the harness
+now states it.

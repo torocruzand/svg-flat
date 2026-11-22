@@ -29,6 +29,8 @@ missing_debug_implementations = "warn"
 unused_must_use = "deny"
 unused_qualifications = "warn"
 trivial_casts = "warn"
+# Kani proofs live in `#[cfg(kani)]` modules (see docs/verification.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 # Robustness: library code must never panic on input.

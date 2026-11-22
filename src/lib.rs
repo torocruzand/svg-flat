@@ -2,6 +2,8 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+// Kani 0.68 bundles a nightly from before `Vec::from_fn` was stabilized.
+#![cfg_attr(kani, feature(vec_from_fn))]
 
 mod color4;
 mod css;

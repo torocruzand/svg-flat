@@ -389,3 +389,46 @@ mod tests {
         assert!(decode_png(b"not a png").is_none());
     }
 }
+
+/// Kani model-checking proofs (`cargo kani`). See `docs/verification.md`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `sample` never reads out of bounds for any valid (color type, bit
+    /// depth), any pixel of a row sized as `decode_png` sizes it (widths up
+    /// to 3), and palettes / `tRNS` chunks of any length up to 4.
+    #[kani::proof]
+    fn sample_in_bounds() {
+        let color: u8 = kani::any();
+        let depth: u8 = kani::any();
+        let channels = match (color, depth) {
+            (0, 1 | 2 | 4 | 8 | 16) => 1,
+            (2, 8 | 16) => 3,
+            (3, 1 | 2 | 4 | 8) => 1,
+            (4, 8 | 16) => 2,
+            (6, 8 | 16) => 4,
+            _ => return,
+        };
+        let width: usize = kani::any_where(|&w| (1..=3).contains(&w));
+        let x: usize = kani::any_where(|&x| x < width);
+        let row_bytes = (width * channels * depth as usize).div_ceil(8);
+        let row: [u8; 24] = kani::any();
+        let palette: [[u8; 3]; 4] = kani::any();
+        let trns: [u8; 4] = kani::any();
+        let (np, nt): (usize, usize) = (kani::any_where(|&n| n <= 4), kani::any_where(|&n| n <= 4));
+        let _ = sample(&row[..row_bytes], x, depth, color, &palette[..np], &trns[..nt]);
+    }
+
+    /// Every PNG filter stays in bounds when the previous row has the same
+    /// length (as `decode_png` guarantees), for rows up to 6 bytes.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn unfilter_in_bounds() {
+        let len: usize = kani::any_where(|&n| n <= 6);
+        let bpp: usize = kani::any_where(|&n| (1..=8).contains(&n));
+        let mut cur: [u8; 6] = kani::any();
+        let prev: [u8; 6] = kani::any();
+        let _ = unfilter(kani::any(), &mut cur[..len], &prev[..len], bpp);
+    }
+}
