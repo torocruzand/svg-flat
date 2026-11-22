@@ -15,6 +15,7 @@ dependency graph (and none are counted by the unsafe-code check).
 | Miri | undefined behaviour, leaks, data races in the interpreter | unit tests | unit + `tests/api.rs` |
 | AddressSanitizer (+ LeakSanitizer), ThreadSanitizer | whole test suite, std rebuilt | yes | — |
 | MemorySanitizer | whole test suite, std rebuilt | — | yes |
+| cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -132,3 +133,24 @@ RUSTFLAGS=-Zsanitizer=thread SVG_FLAT_TEST_TIME_SCALE=8 \
 `tests/security.rs` had four timing checks hard-coded to 30 s instead of
 the scalable `common::time_bound()`, so `fe_image_fan_out_is_bounded`
 failed under instrumentation. They now honour `SVG_FLAT_TEST_TIME_SCALE`.
+
+## Unsafe audit (cargo-geiger)
+
+`#![forbid(unsafe_code)]` and `unsafe_code = "forbid"` already make
+`unsafe` a compile error, and the `lint` job checks both are present.
+cargo-geiger checks the result independently: it scans every source file
+of the build and the CI job (`unsafe-audit`) fails unless svg-flat reports
+zero unsafe functions, expressions, impls, traits and methods (used or
+not) and declares `forbid(unsafe_code)`.
+
+```sh
+cargo install cargo-geiger --version 0.14.0 --locked
+cargo geiger --output-format Ascii
+```
+
+The scan covers svg-flat and its dependency graph, which is empty. The
+fuzz crates (`fuzz/`, `fuzz-libfuzzer/`) and `tools/` are separate
+packages outside that graph, so their dependencies (libfuzzer-sys,
+criterion, …) are deliberately not counted.
+
+**Findings:** 0/0 unsafe in every category; `forbid(unsafe_code)` found.
