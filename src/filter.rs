@@ -55,6 +55,7 @@ pub struct FilterPrimitive {
 impl Filter {
     /// A filter chain over `region` (user space) with `transform` (user →
     /// device pixels).
+    #[must_use]
     pub fn new(region: Rect, transform: Transform, primitives: Vec<FilterPrimitive>) -> Self {
         Filter {
             region,
@@ -66,6 +67,7 @@ impl Filter {
 
 impl FilterPrimitive {
     /// A primitive with the given subregion, operating in linearRGB.
+    #[must_use]
     pub fn new(kind: FilterKind, subregion: Rect) -> Self {
         FilterPrimitive {
             kind,
@@ -77,6 +79,7 @@ impl FilterPrimitive {
 
 /// A primitive input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilterInput {
     /// The element's rendering.
     SourceGraphic,
@@ -88,14 +91,30 @@ pub enum FilterInput {
 
 /// `feComposite` operators.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[expect(missing_docs, reason = "operator names follow the SVG keywords")]
+#[non_exhaustive]
 pub enum CompositeOp {
+    /// `over`: the first input drawn on top of the second (source-over).
     Over,
+    /// `in`: the first input where the second is opaque.
     In,
+    /// `out`: the first input where the second is transparent.
     Out,
+    /// `atop`: the first input over the second, only where the second is.
     Atop,
+    /// `xor`: each input where the other is transparent.
     Xor,
-    Arithmetic { k1: f32, k2: f32, k3: f32, k4: f32 },
+    /// `arithmetic`: `k1·i1·i2 + k2·i1 + k3·i2 + k4` per premultiplied
+    /// channel, clamped to `[0, 1]`.
+    Arithmetic {
+        /// Weight of the product of both inputs.
+        k1: f32,
+        /// Weight of the first input.
+        k2: f32,
+        /// Weight of the second input.
+        k3: f32,
+        /// Constant offset.
+        k4: f32,
+    },
 }
 
 /// A `feComponentTransfer` function.

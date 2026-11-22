@@ -25,11 +25,13 @@ impl Color {
     pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
 
     /// An opaque color.
+    #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Color { r, g, b, a: 255 }
     }
 
     /// A color with alpha.
+    #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Color { r, g, b, a }
     }
@@ -39,6 +41,7 @@ impl Color {
     /// Colors outside sRGB are clipped per channel; a non-finite component
     /// (or one so large the conversion overflows) gives transparent black,
     /// so hostile input never draws.
+    #[must_use]
     pub fn oklab(l: f32, a: f32, b: f32, alpha: f32) -> Color {
         crate::color4::oklab(l, a, b, alpha)
     }
@@ -46,11 +49,13 @@ impl Color {
     /// A color from OKLCh coordinates: lightness `l` in `0..=1`, chroma `c`
     /// (about `0..=0.4`), hue `h` in degrees, `alpha` in `0..=1` (as CSS
     /// `oklch()`). Clipping and non-finite input as for [`oklab`](Self::oklab).
+    #[must_use]
     pub fn oklch(l: f32, c: f32, h: f32, alpha: f32) -> Color {
         crate::color4::oklch(l, c, h, alpha)
     }
 
     /// Returns the color with its alpha multiplied by `opacity` (0..=1).
+    #[must_use]
     pub fn with_opacity(self, opacity: f32) -> Color {
         let o = if opacity.is_finite() {
             opacity.clamp(0.0, 1.0)
@@ -68,6 +73,16 @@ impl Color {
     ///
     /// `currentColor` is not a concrete color and returns `None` here; it is
     /// handled by the paint resolver.
+    ///
+    /// ```
+    /// use svg_flat::Color;
+    ///
+    /// assert_eq!(Color::parse("#f80"), Some(Color::rgb(255, 136, 0)));
+    /// assert_eq!(Color::parse("rgb(0 0 255 / 50%)"), Some(Color::rgba(0, 0, 255, 128)));
+    /// assert_eq!(Color::parse("rebeccapurple"), Some(Color::rgb(102, 51, 153)));
+    /// assert_eq!(Color::parse("currentColor"), None);
+    /// ```
+    #[must_use]
     pub fn parse(s: &str) -> Option<Color> {
         parse_color(s)
     }
@@ -87,7 +102,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Parses a CSS color. See [`Color::parse`].
-pub fn parse_color(s: &str) -> Option<Color> {
+pub(crate) fn parse_color(s: &str) -> Option<Color> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix('#') {
         let h = hex.as_bytes();
@@ -589,7 +604,7 @@ pub(crate) const PRESENTATION_ATTRS: &[&str] = &[
 ];
 
 /// All 148 CSS / SVG named colors, sorted by name.
-pub const NAMED_COLORS: &[(&str, u32)] = &[
+pub(crate) const NAMED_COLORS: &[(&str, u32)] = &[
     ("aliceblue", 0xf0f8ff),
     ("antiquewhite", 0xfaebd7),
     ("aqua", 0x00ffff),

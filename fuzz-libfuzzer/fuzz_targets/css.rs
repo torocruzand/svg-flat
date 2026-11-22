@@ -13,7 +13,7 @@ const DOC_TAIL: &str = r##"</style><defs><linearGradient id="g"><stop offset="0"
 fuzz_target!(|data: &[u8]| {
     let Ok(css) = std::str::from_utf8(data) else { return };
     let _ = Color::parse(css);
-    let _ = svg_flat::style::parse_color(css);
+    let _ = svg_flat::Color::parse(css);
     if css.contains("</style") {
         return;
     }

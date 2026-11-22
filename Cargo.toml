@@ -10,8 +10,10 @@ documentation = "https://docs.rs/svg-flat"
 readme = "README.md"
 keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
 categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
-# Repository-only files (CI, logos referenced by absolute URL, agent rules).
-exclude = [".github/", "assets/", "fuzz/", "fuzz-libfuzzer/", "AGENTS.md", "CLAUDE.md"]
+# Ship only what building and reading the library needs. Tests, golden
+# images, examples, tools, fuzzers and CI stay in the repository (the
+# README links to them by absolute URL).
+include = ["/src/", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 # Intentionally empty: svg-flat is built on `std` only.
@@ -51,3 +53,7 @@ needless_pass_by_value = "warn"
 redundant_clone = "warn"
 semicolon_if_nothing_returned = "warn"
 manual_let_else = "warn"
+# API: a pure function whose result is dropped is a bug at the call site.
+must_use_candidate = "warn"
+return_self_not_must_use = "warn"
+missing_errors_doc = "warn"

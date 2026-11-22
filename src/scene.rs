@@ -26,7 +26,27 @@ mod text;
 ///
 /// Build one by flattening a document ([`SvgDocument::flatten`],
 /// [`SvgDocument::flatten_into`] to reuse its memory every frame), from a
-/// command list ([`VectorScene::new`]), or command by command.
+/// command list ([`VectorScene::new`]), or command by command. The
+/// `push_*` methods enforce the scene's [`RenderLimits`].
+///
+/// ```
+/// use svg_flat::{Color, FillCommand, FillRule, LayerCommand, Paint, Path, Transform, VectorScene};
+///
+/// let mut scene = VectorScene::new(32, 32, Vec::new());
+/// scene.push_layer(LayerCommand::new(0.5))?;
+/// scene.push_fill(FillCommand::new(
+///     Path::rect(4.0, 4.0, 24.0, 24.0, 0.0, 0.0),
+///     Transform::IDENTITY,
+///     Paint::Solid(Color::rgb(0, 0, 255)),
+///     FillRule::NonZero,
+/// ))?;
+/// scene.pop_layer()?;
+///
+/// let pixmap = scene.render();
+/// assert_eq!(pixmap.pixel(16, 16).map(|c| c.b), Some(255));
+/// assert_eq!(pixmap.pixel(16, 16).map(|c| c.a), Some(128));
+/// # Ok::<(), svg_flat::SvgError>(())
+/// ```
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct VectorScene {
@@ -116,27 +136,32 @@ impl PartialEq for VectorScene {
 
 impl VectorScene {
     /// Rasterizes the scene with the built-in CPU rasterizer.
+    #[must_use]
     pub fn render(&self) -> Pixmap {
         render_scene(self, 0.1)
     }
 
     /// Draw commands in painter's order.
+    #[must_use]
     pub fn commands(&self) -> &[SceneCommand] {
         &self.commands
     }
 
     /// Consumes the scene, returning its commands.
+    #[must_use]
     pub fn into_commands(self) -> Vec<SceneCommand> {
         self.commands
     }
 
     /// The limits the scene is built under (the defaults unless set by
     /// [`with_limits`](Self::with_limits) or a flatten).
+    #[must_use]
     pub fn limits(&self) -> RenderLimits {
         self.limits
     }
 
     /// Sets the limits the scene is built under.
+    #[must_use]
     pub fn with_limits(mut self, limits: RenderLimits) -> Self {
         self.limits = limits;
         self
@@ -152,12 +177,20 @@ impl VectorScene {
         self.push_counted(SceneCommand::Fill(fill))
     }
 
-    /// Appends a stroke (errors as [`push_fill`](Self::push_fill)).
+    /// Appends a stroke.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_fill`](Self::push_fill).
     pub fn push_stroke(&mut self, stroke: StrokeCommand) -> Result<(), SvgError> {
         self.push_counted(SceneCommand::Stroke(stroke))
     }
 
-    /// Appends an image (errors as [`push_fill`](Self::push_fill)).
+    /// Appends an image.
+    ///
+    /// # Errors
+    ///
+    /// As [`push_fill`](Self::push_fill).
     pub fn push_image(&mut self, image: ImageCommand) -> Result<(), SvgError> {
         self.push_counted(SceneCommand::Image(image))
     }
@@ -282,6 +315,7 @@ impl VectorScene {
 
     /// Layers opened by [`push_layer`](Self::push_layer) (or a command
     /// list) and not yet closed. The rasterizer closes any left open.
+    #[must_use]
     pub fn open_layers(&self) -> usize {
         self.open_layers
     }
@@ -330,16 +364,19 @@ impl VectorScene {
     /// Most commands' worth of capacity [`clear`](Self::clear) keeps:
     /// twice [`RenderLimits::max_scene_commands`] (draws plus the layers
     /// around them).
+    #[must_use]
     pub fn retained_commands(&self) -> usize {
         self.limits.max_scene_commands.saturating_mul(2)
     }
 
     /// Capacity of the command list.
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.commands.capacity()
     }
 
     /// Returns `true` if the scene draws nothing.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.commands.iter().any(|c| {
             matches!(
@@ -447,29 +484,46 @@ pub struct LayerCommand {
 
 /// Compositing blend modes (CSS Compositing Level 1 `mix-blend-mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[expect(missing_docs, reason = "the variant names are the CSS keywords")]
+#[non_exhaustive]
 pub enum BlendMode {
+    /// `normal`: the source replaces the backdrop.
     #[default]
     Normal,
+    /// `multiply`: backdrop × source (darkens).
     Multiply,
+    /// `screen`: inverse of multiplying the inverses (lightens).
     Screen,
+    /// `overlay`: multiply or screen, depending on the backdrop.
     Overlay,
+    /// `darken`: the darker of backdrop and source.
     Darken,
+    /// `lighten`: the lighter of backdrop and source.
     Lighten,
+    /// `color-dodge`: brightens the backdrop towards the source.
     ColorDodge,
+    /// `color-burn`: darkens the backdrop towards the source.
     ColorBurn,
+    /// `hard-light`: multiply or screen, depending on the source.
     HardLight,
+    /// `soft-light`: a softer version of `hard-light`.
     SoftLight,
+    /// `difference`: the absolute difference of backdrop and source.
     Difference,
+    /// `exclusion`: like `difference`, with lower contrast.
     Exclusion,
+    /// `hue`: the source hue with the backdrop saturation and luminosity.
     Hue,
+    /// `saturation`: the source saturation with the backdrop hue and luminosity.
     Saturation,
+    /// `color`: the source hue and saturation with the backdrop luminosity.
     Color,
+    /// `luminosity`: the source luminosity with the backdrop hue and saturation.
     Luminosity,
 }
 
 impl BlendMode {
     /// Parses a `mix-blend-mode` keyword.
+    #[must_use]
     pub fn parse(s: &str) -> Option<BlendMode> {
         Some(match s.trim() {
             "normal" => BlendMode::Normal,
@@ -593,6 +647,7 @@ pub struct PathId(usize);
 
 impl PathId {
     /// The id of `path`'s shared allocation.
+    #[must_use]
     pub fn of(path: &Arc<Path>) -> PathId {
         PathId(Arc::as_ptr(path) as usize)
     }
@@ -607,6 +662,7 @@ pub struct GradientId(usize);
 
 impl GradientId {
     /// The id of a stop list's shared allocation.
+    #[must_use]
     pub fn of(stops: &Arc<[GradientStop]>) -> GradientId {
         GradientId(Arc::as_ptr(stops) as *const GradientStop as usize)
     }
@@ -614,6 +670,7 @@ impl GradientId {
 
 impl FillCommand {
     /// Identity of the shared geometry (see [`PathId`]).
+    #[must_use]
     pub fn path_id(&self) -> PathId {
         PathId::of(&self.path)
     }
@@ -621,6 +678,7 @@ impl FillCommand {
 
 impl StrokeCommand {
     /// Identity of the shared geometry (see [`PathId`]).
+    #[must_use]
     pub fn path_id(&self) -> PathId {
         PathId::of(&self.path)
     }
@@ -628,6 +686,7 @@ impl StrokeCommand {
 
 impl LinearGradient {
     /// Identity of the shared stop list (see [`GradientId`]).
+    #[must_use]
     pub fn stops_id(&self) -> GradientId {
         GradientId::of(&self.stops)
     }
@@ -635,6 +694,7 @@ impl LinearGradient {
 
 impl RadialGradient {
     /// Identity of the shared stop list (see [`GradientId`]).
+    #[must_use]
     pub fn stops_id(&self) -> GradientId {
         GradientId::of(&self.stops)
     }
@@ -1289,6 +1349,7 @@ impl VectorScene {
     /// The list is not checked against the limits (the rasterizer enforces
     /// them when rendering), but it counts towards them for commands added
     /// later with [`push_fill`](Self::push_fill) and friends.
+    #[must_use]
     pub fn new(width: u32, height: u32, commands: Vec<SceneCommand>) -> Self {
         let mut scene = VectorScene {
             width,
@@ -1331,6 +1392,7 @@ impl StrokeCommand {
 
 impl ImageCommand {
     /// A smoothly sampled image placed by `transform` (image pixels → device).
+    #[must_use]
     pub fn new(image: Arc<Pixmap>, transform: Transform) -> Self {
         ImageCommand {
             image,
@@ -1342,6 +1404,7 @@ impl ImageCommand {
 
 impl LayerCommand {
     /// A layer with `opacity` and no clip, mask, filter or blending.
+    #[must_use]
     pub fn new(opacity: f32) -> Self {
         LayerCommand {
             opacity,
@@ -1355,6 +1418,7 @@ impl LayerCommand {
 
 impl ClipPath {
     /// The union of `shapes`.
+    #[must_use]
     pub fn new(shapes: Vec<ClipShape>) -> Self {
         ClipPath { shapes, clip: None }
     }
@@ -1374,6 +1438,7 @@ impl ClipShape {
 
 impl Mask {
     /// A mask rendered from `commands`, without a region or nested mask.
+    #[must_use]
     pub fn new(kind: MaskKind, commands: Vec<SceneCommand>) -> Self {
         Mask {
             kind,
@@ -1399,6 +1464,7 @@ impl PatternPaint {
 
 impl GradientStop {
     /// A stop at `offset` (0..=1).
+    #[must_use]
     pub fn new(offset: f32, color: Color) -> Self {
         GradientStop { offset, color }
     }
@@ -1443,6 +1509,7 @@ impl RadialGradient {
 
 impl TextOutline {
     /// Outlines (origin at the start of the baseline, y down) and advance.
+    #[must_use]
     pub fn new(path: Path, advance: f32) -> Self {
         TextOutline { path, advance }
     }
@@ -2644,7 +2711,7 @@ impl<'d> Builder<'d, '_> {
         let doc = self.doc;
         let len = |name: &str, r: f32| self.length_attr(id, name, fs, r);
         let path = match doc.name(id) {
-            "path" => Path::from_svg(doc.attr(id, "d")?),
+            "path" => Path::parse_lenient(doc.attr(id, "d")?),
             "rect" => {
                 let w = len("width", vp.w)?;
                 let h = len("height", vp.h)?;

@@ -170,7 +170,7 @@ fn path(r: &mut Rng) -> Path {
     if r.chance(50) {
         Path::rect(float(r), float(r), float(r), float(r), float(r), float(r))
     } else {
-        Path::from_svg(&path_data(r))
+        Path::parse_lenient(&path_data(r))
     }
 }
 

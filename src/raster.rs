@@ -19,7 +19,7 @@ use crate::scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GradientStop, ImageCommand, LayerCommand, Mask, MaskKind, Paint,
     SceneCommand, SpreadMethod, StrokeCommand, VectorScene,
 };
-use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines_limited};
+use crate::stroke::{LineCap, LineJoin, StrokeStyle, stroke_polylines};
 use crate::style::{Color, FillRule};
 use crate::transform::Transform;
 use std::collections::HashMap;
@@ -43,6 +43,7 @@ pub struct Pixmap {
 
 impl Pixmap {
     /// Creates a transparent pixmap, or `None` if the size is zero or exceeds [`MAX_PIXELS`].
+    #[must_use]
     pub fn new(width: u32, height: u32) -> Option<Pixmap> {
         let n = width as u64 * height as u64;
         if n == 0 || n > MAX_PIXELS {
@@ -56,6 +57,7 @@ impl Pixmap {
     }
 
     /// An empty 0×0 pixmap.
+    #[must_use]
     pub fn empty() -> Pixmap {
         Pixmap {
             width: 0,
@@ -65,6 +67,7 @@ impl Pixmap {
     }
 
     /// Wraps existing straight-alpha RGBA8 data. Returns `None` if the length does not match.
+    #[must_use]
     pub fn from_rgba(width: u32, height: u32, data: Vec<u8>) -> Option<Pixmap> {
         if data.len() as u64 != width as u64 * height as u64 * 4 {
             return None;
@@ -73,26 +76,31 @@ impl Pixmap {
     }
 
     /// Width in pixels.
+    #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Height in pixels.
+    #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
 
     /// Straight-alpha RGBA8 bytes.
+    #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
     /// Consumes the pixmap, returning its RGBA8 bytes.
+    #[must_use]
     pub fn into_data(self) -> Vec<u8> {
         self.data
     }
 
     /// Returns the pixel at `(x, y)` or `None` when out of bounds.
+    #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> Option<Color> {
         if x >= self.width || y >= self.height {
             return None;
@@ -107,6 +115,7 @@ impl Pixmap {
     }
 
     /// Premultiplied-alpha RGBA8 copy (the layout `tiny-skia` uses).
+    #[must_use]
     pub fn to_premultiplied(&self) -> Vec<u8> {
         self.data
             .as_chunks::<4>()
@@ -122,6 +131,7 @@ impl Pixmap {
 
     /// Composites over an opaque `background` and packs as `0x00RRGGBB`
     /// (the format `softbuffer` expects).
+    #[must_use]
     pub fn to_0rgb_u32(&self, background: Color) -> Vec<u32> {
         self.data
             .as_chunks::<4>()
@@ -136,6 +146,7 @@ impl Pixmap {
     }
 
     /// Encodes the pixmap as an (uncompressed) PNG file.
+    #[must_use]
     pub fn encode_png(&self) -> Vec<u8> {
         png::encode(self.width, self.height, &self.data)
     }
@@ -151,6 +162,8 @@ pub struct RenderLimits {
     /// skipped if that is still too large. Fills exceeding it are skipped.
     pub max_path_edges: usize,
     /// Maximum number of simultaneously allocated compositing layers.
+    /// Layers beyond it are approximated like layers beyond
+    /// [`max_layer_bytes`](Self::max_layer_bytes).
     pub max_layer_depth: usize,
     /// Maximum bytes of simultaneously allocated layer and clip buffers
     /// (the base canvas included). Layers beyond the budget are approximated
@@ -215,6 +228,7 @@ pub const MAX_THREADS: usize = 64;
 /// curve flattening tolerance in device pixels.
 ///
 /// Returns an empty pixmap if the scene size is zero or exceeds [`MAX_PIXELS`].
+#[must_use]
 pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
     let opts = RasterOptions {
         tolerance,
@@ -224,6 +238,15 @@ pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
 }
 
 /// Renders a scene into a pixmap.
+///
+/// Use a [`Rasterizer`] instead to reuse buffers between frames.
+///
+/// # Errors
+///
+/// As [`Rasterizer::render_into`]: [`SvgError::InvalidSize`] for an empty
+/// or oversized scene and [`SvgError::Cancelled`] when the cancel flag is
+/// set. Draws past [`RenderLimits::max_scene_commands`] are skipped, not
+/// reported.
 pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) -> Result<Pixmap, SvgError> {
     let mut pm = Pixmap::empty();
     Rasterizer::new().render_into(scene, &mut pm, opts)?;
@@ -267,11 +290,13 @@ struct Scratch {
 
 impl Rasterizer {
     /// A rasterizer with no buffers yet.
+    #[must_use]
     pub fn new() -> Rasterizer {
         Rasterizer::default()
     }
 
     /// Approximate bytes of buffers kept for the next frame.
+    #[must_use]
     pub fn retained_bytes(&self) -> usize {
         let s = &self.scratch;
         s.edges.capacity() * size_of::<Edge>()
@@ -624,6 +649,7 @@ impl SceneCommand {
     ///
     /// Computed on each call (a pass over the path), not stored: hosts
     /// that cull or batch by bounds can cache them per [`PathId`](crate::PathId).
+    #[must_use]
     pub fn device_bounds(&self) -> Option<Rect> {
         match self {
             SceneCommand::Fill(f) => device_bounds(&f.path, &f.transform),
@@ -1428,7 +1454,7 @@ impl Renderer<'_> {
         let user_tol = self.tol / scale;
         let polys: Vec<Polyline> = s.path.flatten_culled(user_tol, Some(user_cull));
         let budget = self.limits.max_path_edges;
-        let outlines = match stroke_polylines_limited(&polys, &s.style, user_tol, budget) {
+        let outlines = match stroke_polylines(&polys, &s.style, user_tol, budget) {
             Some(o) => o,
             None => {
                 // Degrade gracefully: cheap joins/caps, then give up.
@@ -1437,7 +1463,7 @@ impl Renderer<'_> {
                     cap: LineCap::Butt,
                     ..s.style.clone()
                 };
-                match stroke_polylines_limited(&polys, &cheap, user_tol, budget) {
+                match stroke_polylines(&polys, &cheap, user_tol, budget) {
                     Some(o) => o,
                     None => return Ok(()),
                 }

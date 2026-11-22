@@ -14,42 +14,49 @@ pub struct Point {
 impl Point {
     /// Creates a new point.
     #[inline]
+    #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Point { x, y }
     }
 
     /// Linear interpolation between `self` and `o`.
     #[inline]
+    #[must_use]
     pub fn lerp(self, o: Point, t: f32) -> Point {
         Point::new(self.x + (o.x - self.x) * t, self.y + (o.y - self.y) * t)
     }
 
     /// Dot product.
     #[inline]
+    #[must_use]
     pub fn dot(self, o: Point) -> f32 {
         self.x * o.x + self.y * o.y
     }
 
     /// 2D cross product (z component).
     #[inline]
+    #[must_use]
     pub fn cross(self, o: Point) -> f32 {
         self.x * o.y - self.y * o.x
     }
 
     /// Vector length.
     #[inline]
+    #[must_use]
     pub fn length(self) -> f32 {
         self.x.hypot(self.y)
     }
 
     /// Distance to another point.
     #[inline]
+    #[must_use]
     pub fn distance(self, o: Point) -> f32 {
         (o - self).length()
     }
 
     /// Unit vector in the same direction, or `None` for (near) zero vectors.
     #[inline]
+    #[must_use]
     pub fn normalize(self) -> Option<Point> {
         let l = self.length();
         if l > 1e-12 && l.is_finite() {
@@ -61,12 +68,14 @@ impl Point {
 
     /// The vector rotated by +90° (`(-y, x)`).
     #[inline]
+    #[must_use]
     pub fn perp(self) -> Point {
         Point::new(-self.y, self.x)
     }
 
     /// Returns `true` if both coordinates are finite.
     #[inline]
+    #[must_use]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
@@ -119,6 +128,7 @@ pub struct Rect {
 
 impl Rect {
     /// Creates a rectangle from origin and size.
+    #[must_use]
     pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
         Rect {
             x0: x,
@@ -129,6 +139,7 @@ impl Rect {
     }
 
     /// A degenerate rectangle containing a single point.
+    #[must_use]
     pub fn from_point(p: Point) -> Self {
         Rect {
             x0: p.x,
@@ -139,11 +150,13 @@ impl Rect {
     }
 
     /// Width.
+    #[must_use]
     pub fn width(&self) -> f32 {
         self.x1 - self.x0
     }
 
     /// Height.
+    #[must_use]
     pub fn height(&self) -> f32 {
         self.y1 - self.y0
     }
@@ -157,11 +170,13 @@ impl Rect {
     }
 
     /// Returns `true` if the rectangles overlap (touching edges count).
+    #[must_use]
     pub fn intersects(&self, o: &Rect) -> bool {
         self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
     }
 
     /// The overlapping region, or `None` if the rectangles are disjoint.
+    #[must_use]
     pub fn intersection(&self, o: &Rect) -> Option<Rect> {
         let r = Rect {
             x0: self.x0.max(o.x0),
@@ -173,6 +188,7 @@ impl Rect {
     }
 
     /// The rectangle grown by `d` on every side.
+    #[must_use]
     pub fn outset(&self, d: f32) -> Rect {
         Rect {
             x0: self.x0 - d,
@@ -183,6 +199,7 @@ impl Rect {
     }
 
     /// The smallest rectangle containing both rectangles.
+    #[must_use]
     pub fn union(&self, o: &Rect) -> Rect {
         Rect {
             x0: self.x0.min(o.x0),
@@ -193,6 +210,7 @@ impl Rect {
     }
 
     /// Bounding box of this rectangle after applying a transform.
+    #[must_use]
     pub fn transform(&self, t: &crate::Transform) -> Rect {
         let pts = [
             Point::new(self.x0, self.y0),
@@ -226,7 +244,8 @@ const MAX_DEPTH: u32 = 16;
 ///
 /// Uses adaptive De Casteljau subdivision with a flatness criterion that
 /// bounds the distance between the curve and its chord by `tolerance`.
-pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
+#[cfg(test)]
+pub(crate) fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32, out: &mut Vec<Point>) {
     flatten_cubic_culled(p0, p1, p2, p3, tolerance, None, out);
 }
 
@@ -238,7 +257,7 @@ pub fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tolerance: f32,
 /// points, so the region between a culled sub-curve and its chord never
 /// intersects `cull`. It bounds the work for curves with huge off-screen
 /// excursions, which would otherwise be subdivided to full depth.
-pub fn flatten_cubic_culled(
+pub(crate) fn flatten_cubic_culled(
     p0: Point,
     p1: Point,
     p2: Point,
@@ -298,27 +317,21 @@ fn subdivide_cubic(p: [Point; 4], threshold: f32, depth: u32, cull: Option<&Rect
     subdivide_cubic([mid, p123, p23, p3], threshold, depth - 1, cull, out);
 }
 
-/// Flattens a quadratic Bézier (by exact degree elevation to a cubic).
-pub fn flatten_quad(p0: Point, p1: Point, p2: Point, tolerance: f32, out: &mut Vec<Point>) {
-    let (c1, c2) = quad_to_cubic(p0, p1, p2);
-    flatten_cubic(p0, c1, c2, p2, tolerance, out);
-}
-
 /// Returns the two cubic control points equivalent to a quadratic curve.
 #[inline]
-pub fn quad_to_cubic(p0: Point, p1: Point, p2: Point) -> (Point, Point) {
+pub(crate) fn quad_to_cubic(p0: Point, p1: Point, p2: Point) -> (Point, Point) {
     (p0 + (p1 - p0) * (2.0 / 3.0), p2 + (p1 - p2) * (2.0 / 3.0))
 }
 
 /// Evaluates a cubic Bézier at `t`.
 #[inline]
-pub fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
+pub(crate) fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
     let mt = 1.0 - t;
     p0 * (mt * mt * mt) + p1 * (3.0 * mt * mt * t) + p2 * (3.0 * mt * t * t) + p3 * (t * t * t)
 }
 
 /// Parameters in `(0, 1)` where the cubic has an axis-aligned extremum.
-pub fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
+pub(crate) fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
     let mut ts = Vec::with_capacity(4);
     for (a0, a1, a2, a3) in [(p0.x, p1.x, p2.x, p3.x), (p0.y, p1.y, p2.y, p3.y)] {
         // Derivative / 3: a t^2 + b t + c
@@ -343,7 +356,7 @@ pub fn cubic_extrema(p0: Point, p1: Point, p2: Point, p3: Point) -> Vec<f32> {
 }
 
 /// Signed area of a closed polygon (positive for clockwise in y-down space).
-pub fn signed_area(points: &[Point]) -> f32 {
+pub(crate) fn signed_area(points: &[Point]) -> f32 {
     let n = points.len();
     if n < 3 {
         return 0.0;

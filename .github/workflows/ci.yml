@@ -219,5 +219,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
-      # Nothing is published yet: compare against the PR's base branch.
-      - run: cargo semver-checks --baseline-rev "origin/${{ github.base_ref }}"
+      # Nothing is published yet: compare against the commit holding the
+      # API frozen for 0.1.0 (.github/semver-baseline). After the first
+      # release this becomes --baseline-version (see RELEASING.md).
+      - run: cargo semver-checks --baseline-rev "$(cat .github/semver-baseline)"

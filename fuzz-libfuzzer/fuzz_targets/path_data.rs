@@ -8,7 +8,7 @@ use svg_flat::{Path, Rect, StrokeStyle, Transform, stroke};
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else { return };
     let Ok(d) = std::str::from_utf8(rest) else { return };
-    let path = Path::from_svg(d);
+    let path = Path::parse_lenient(d);
     let _ = Path::parse(d);
     let _ = path.bounds();
     let scaled = path.transform(&Transform::new(1.5, 0.25, -0.5, 2.0, 3.0, -4.0));
@@ -18,5 +18,5 @@ fuzz_target!(|data: &[u8]| {
     if mode & 0x80 != 0 {
         style.dash_array = [1.0, 0.5, 2.0].into();
     }
-    let _ = stroke::stroke_polylines_limited(&polys, &style, 0.25, common::limits().max_path_edges);
+    let _ = stroke::stroke_polylines(&polys, &style, 0.25, common::limits().max_path_edges);
 });

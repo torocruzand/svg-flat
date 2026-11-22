@@ -25,6 +25,21 @@ pub enum PathSegment {
 /// Elliptical arcs are converted to cubic Béziers at parse time, so a path
 /// only ever contains move/line/quad/cubic/close segments, which maps
 /// directly onto GPU path APIs such as `vello`/`kurbo`.
+///
+/// ```
+/// use svg_flat::{Path, PathSegment, Point, Transform};
+///
+/// let mut triangle = Path::new();
+/// triangle.move_to(Point::new(0.0, 0.0));
+/// triangle.line_to(Point::new(10.0, 0.0));
+/// triangle.line_to(Point::new(0.0, 10.0));
+/// triangle.close();
+/// assert_eq!(triangle, Path::parse("M0 0 H10 L0 10 Z")?);
+///
+/// let moved = triangle.transform(&Transform::translate(5.0, 5.0));
+/// assert_eq!(moved.segments()[0], PathSegment::MoveTo(Point::new(5.0, 5.0)));
+/// # Ok::<(), svg_flat::PathError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Path {
     segments: Vec<PathSegment>,
@@ -34,6 +49,7 @@ pub struct Path {
 
 /// Error produced by the strict path data parser.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PathError {
     /// Byte offset of the offending input.
     pub position: usize,
@@ -53,16 +69,19 @@ const KAPPA: f32 = 0.552_284_8;
 
 impl Path {
     /// Creates an empty path.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// The path segments.
+    #[must_use]
     pub fn segments(&self) -> &[PathSegment] {
         &self.segments
     }
 
     /// Returns `true` if the path has no drawing segments.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.segments.iter().any(|s| !matches!(s, PathSegment::MoveTo(_)))
     }
@@ -117,6 +136,7 @@ impl Path {
     }
 
     /// The current point (end of the last segment).
+    #[must_use]
     pub fn current_point(&self) -> Point {
         self.current
     }
@@ -144,11 +164,27 @@ impl Path {
 
     /// Parses SVG path data leniently: on error, the path parsed up to the
     /// error is returned (this is the behaviour mandated by the SVG spec).
-    pub fn from_svg(d: &str) -> Path {
+    ///
+    /// ```
+    /// use svg_flat::Path;
+    ///
+    /// // The dangling `L 20` is an error: everything before it is kept.
+    /// let path = Path::parse_lenient("M 0 0 L 10 10 L 20");
+    /// assert_eq!(path.segments().len(), 2);
+    /// assert!(Path::parse("M 0 0 L 10 10 L 20").is_err());
+    /// ```
+    #[must_use]
+    pub fn parse_lenient(d: &str) -> Path {
         parse_inner(d).0
     }
 
     /// Parses SVG path data strictly, failing on any syntax error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PathError`] with the byte offset of the first syntax
+    /// error. Use [`parse_lenient`](Self::parse_lenient) to keep the path
+    /// up to the error instead, as SVG renderers must.
     pub fn parse(d: &str) -> Result<Path, PathError> {
         match parse_inner(d) {
             (p, None) => Ok(p),
@@ -157,6 +193,7 @@ impl Path {
     }
 
     /// An axis-aligned rectangle with optional rounded corners.
+    #[must_use]
     pub fn rect(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Path {
         let mut p = Path::new();
         // Not `clamp`: it panics when the bound is negative or NaN.
@@ -202,6 +239,7 @@ impl Path {
     }
 
     /// An ellipse.
+    #[must_use]
     pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Path {
         let mut p = Path::new();
         let (kx, ky) = (rx * KAPPA, ry * KAPPA);
@@ -231,11 +269,13 @@ impl Path {
     }
 
     /// A circle.
+    #[must_use]
     pub fn circle(cx: f32, cy: f32, r: f32) -> Path {
         Path::ellipse(cx, cy, r, r)
     }
 
     /// Returns a copy of the path with every point transformed.
+    #[must_use]
     pub fn transform(&self, t: &Transform) -> Path {
         if t.is_identity() {
             return self.clone();
@@ -260,6 +300,7 @@ impl Path {
 
     /// Tight axis-aligned bounds of the path geometry (control points are
     /// not included unless they lie on the curve), or `None` if empty.
+    #[must_use]
     pub fn bounds(&self) -> Option<Rect> {
         let mut r: Option<Rect> = None;
         let mut add = |p: Point| {
@@ -312,13 +353,20 @@ impl Path {
 
     /// Flattens the path into polylines whose deviation from the true
     /// curves is at most `tolerance` (in the path's coordinate units).
+    #[must_use]
     pub fn flatten(&self, tolerance: f32) -> Vec<Polyline> {
         self.flatten_culled(tolerance, None)
     }
 
-    /// Like [`flatten`](Self::flatten), but curve portions entirely outside
-    /// `cull` are replaced by chords (see
-    /// [`flatten_cubic_culled`]).
+    /// Like [`flatten`](Self::flatten), but curve portions whose control
+    /// polygon lies entirely outside `cull` are replaced by their chords.
+    ///
+    /// This is exact for filling and stroking clipped to `cull` (expanded
+    /// by the stroke extent): a chord lies inside the convex hull of its
+    /// control points, so the area between a culled curve and its chord
+    /// never meets `cull`. It bounds the work for curves with huge
+    /// off-screen excursions.
+    #[must_use]
     pub fn flatten_culled(&self, tolerance: f32, cull: Option<Rect>) -> Vec<Polyline> {
         let mut out = Vec::new();
         let mut cur_poly: Vec<Point> = Vec::new();
@@ -767,7 +815,7 @@ mod tests {
         assert!(Path::parse("L 10 10").is_err());
         assert!(Path::parse("M 10").is_err());
         assert!(Path::parse("M 0 0 L 10 10 X").is_err());
-        let p = Path::from_svg("M 0 0 L 10 10 L 20");
+        let p = Path::parse_lenient("M 0 0 L 10 10 L 20");
         assert_eq!(p.segments().len(), 2);
         assert!(Path::parse("M0 0 A 1 1 0 2 0 5 5").is_err());
         assert!(Path::parse("").unwrap().is_empty());
