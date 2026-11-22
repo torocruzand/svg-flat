@@ -6,7 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- `feConvolveMatrix` no longer panics when the kernel sum overflows or a
+  kernel, divisor or bias value is huge, infinite or NaN (security audit
+  C1). An overflowing kernel sum now falls back to a divisor of 1, like a
+  zero sum, and every output channel is finite and in range.
 
 ## [0.1.0] - unreleased
 

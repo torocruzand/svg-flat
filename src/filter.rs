@@ -1336,6 +1336,13 @@ fn tile_buf(b: &Buf, tile: &PxRect) -> Buf {
     o
 }
 
+/// `v` limited to `0..=hi`, with NaN mapped to 0 and infinities saturated.
+/// `hi` must be finite and non-negative. Unlike `clamp`, this never panics
+/// and never returns NaN.
+fn saturate(v: f32, hi: f32) -> f32 {
+    v.max(0.0).min(hi)
+}
+
 #[expect(clippy::too_many_arguments, reason = "mirrors the primitive's attributes")]
 fn convolve(
     b: &Buf,
@@ -1349,10 +1356,13 @@ fn convolve(
     preserve_alpha: bool,
 ) -> Buf {
     let mut o = Buf::new(b.w, b.h, b.linear);
+    // Kernel values are finite or not, and their sum can overflow: the
+    // default divisor is the sum only when it is finite and non-zero, and
+    // 1 otherwise (as for a zero sum, per spec).
     let sum: f32 = kernel.iter().sum();
     let div = if divisor != 0.0 && divisor.is_finite() {
         divisor
-    } else if sum != 0.0 {
+    } else if sum != 0.0 && sum.is_finite() {
         sum
     } else {
         1.0
@@ -1389,13 +1399,16 @@ fn convolve(
                 }
             }
             let src = b.px[y * b.w + x];
+            // The sums can be ±inf or NaN (huge or non-finite kernel and
+            // bias values): `saturate` keeps every channel, and so the
+            // colour bound `a`, finite and in range.
             o.px[y * b.w + x] = if preserve_alpha {
                 let a = src[3];
-                let c = [0, 1, 2].map(|k| (acc[k] / div + bias).clamp(0.0, 1.0) * a);
+                let c = [0, 1, 2].map(|k| saturate(acc[k] / div + bias, 1.0) * a);
                 [c[0], c[1], c[2], a]
             } else {
-                let a = (acc[3] / div + bias).clamp(0.0, 1.0);
-                let c = [0, 1, 2].map(|k| (acc[k] / div + bias * a).clamp(0.0, a));
+                let a = saturate(acc[3] / div + bias, 1.0);
+                let c = [0, 1, 2].map(|k| saturate(acc[k] / div + bias * a, a));
                 [c[0], c[1], c[2], a]
             };
         }
