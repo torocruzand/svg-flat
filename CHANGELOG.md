@@ -6,10 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Nothing has been published to crates.io yet: the first release will be
-**0.1.0**. Until then this section records development history; the
-"Changed" entries describe changes between development snapshots, not
+Nothing yet.
+
+## [0.1.0] - unreleased
+
+The first release. It has not been tagged or published yet; see
+`RELEASING.md`. The public API is frozen as of this section: from here
+on, breaking changes need a new minor version and a "Changed" entry. The
+entries below record development history; "Changed" entries before
+phase 17 describe changes between unpublished development snapshots, not
 breaking changes for crate users.
+
+### Changed (phase 17: API freeze)
+- Internal helpers are no longer public: the `geometry` Bézier functions
+  (`flatten_cubic`, `flatten_cubic_culled`, `flatten_quad`,
+  `quad_to_cubic`, `eval_cubic`, `cubic_extrema`, `signed_area`),
+  `style::parse_color` and `style::NAMED_COLORS` (use `Color::parse`),
+  and `stroke::dash_polylines` (dashing happens inside stroking). Use
+  `Path::flatten` / `Path::flatten_culled` to flatten curves.
+- `stroke::stroke_polylines` takes a point budget and returns `None` when
+  the outline would exceed it (it was `stroke_polylines_limited`; the
+  old unbudgeted `stroke_polylines` is gone). `stroke::stroke_to_path`
+  takes the same budget and returns `Option<Path>` instead of an empty
+  path. `stroke::DEFAULT_MAX_STROKE_POINTS` is a reasonable budget.
+- `Path::from_svg` is now `Path::parse_lenient`.
+- `LineJoin`, `BlendMode`, `filter::CompositeOp`, `filter::FilterInput`
+  and `PathError` are `#[non_exhaustive]`.
+- Pure public functions (constructors, accessors, conversions, parsers,
+  renderers) are `#[must_use]`.
+
+### Added (phase 17)
+- `Align` is re-exported at the crate root, next to `AspectRatio`.
+- Compile-time `Send + Sync` guarantees for `SvgDocument`, `VectorScene`,
+  `SceneCommand`, `Pixmap`, `Rasterizer`, the option, limit and error
+  types.
+- Documentation: every enum variant and every error case is documented,
+  runnable examples on the main types, and README sections on default
+  limits, Cargo features and `cfg`s (there are none besides `kani`), the
+  MSRV policy and API stability.
+- `RELEASING.md` with the steps for the first release (not done yet).
+- The API compatibility CI job compares against the frozen API
+  (`.github/semver-baseline`) instead of the pull request's base branch.
+- The package ships only `src/`, the README, CHANGELOG, SECURITY.md and
+  licenses: 26 files, 193 KiB compressed (was 108 files, 286 KiB).
 
 ### Added (phase 16: differential testing against resvg)
 - `tools/compare-resvg`, a standalone crate (never a library dependency)
