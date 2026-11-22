@@ -74,6 +74,35 @@ jobs:
           name: fuzz-smoke-findings
           path: fuzz/findings
 
+  libfuzzer-smoke:
+    name: cargo-fuzz (smoke)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fuzz-libfuzzer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Installs the nightly pinned in fuzz-libfuzzer/rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Seed corpora (repository inputs only)
+        run: SKIP_RESVG=1 ./seed-corpora.sh
+      - name: Build targets
+        run: cargo fuzz build --fuzz-dir . -O
+      - name: Fuzz each target for 30 s
+        run: |
+          for t in $(cargo fuzz list --fuzz-dir .); do
+            cargo fuzz run --fuzz-dir . -O "$t" "corpus/$t" -- \
+              -max_total_time=30 -timeout=10 -rss_limit_mb=2048 -max_len=65536
+          done
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libfuzzer-smoke-artifacts
+          path: fuzz-libfuzzer/artifacts
+
   coverage:
     name: Coverage (informational)
     runs-on: ubuntu-latest

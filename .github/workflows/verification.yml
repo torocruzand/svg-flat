@@ -1,0 +1,50 @@
+# Heavy verification: long coverage-guided fuzzing and the slower tools
+# (see docs/verification.md). Quick versions of each run on every PR in
+# ci.yml. Actions are pinned by commit SHA, tools by exact version.
+name: Verification
+
+on:
+  schedule:
+    - cron: "41 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per cargo-fuzz target
+        default: "1200"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  libfuzzer:
+    name: cargo-fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, render, css, path_data, png, image_href, scene]
+    defaults:
+      run:
+        working-directory: fuzz-libfuzzer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Seed corpora (repository inputs and the resvg suite)
+        run: ./seed-corpora.sh
+      - name: Fuzz
+        run: |
+          cargo fuzz run --fuzz-dir . -O "${{ matrix.target }}" "corpus/${{ matrix.target }}" -- \
+            -max_total_time="${{ github.event.inputs.fuzz_seconds || '1200' }}" \
+            -timeout=10 -rss_limit_mb=2048 -max_len=65536
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libfuzzer-artifacts-${{ matrix.target }}
+          path: fuzz-libfuzzer/artifacts

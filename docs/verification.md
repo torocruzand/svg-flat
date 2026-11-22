@@ -1,0 +1,73 @@
+# Verification
+
+svg-flat parses hostile input, so beyond unit, pixel, adversarial and
+golden tests it is checked with several independent tools. This page says
+what each one covers, how to run it locally, where it runs in CI and what
+it has found. Library code stays zero-dependency: every tool below is
+either installed by CI or lives in a standalone, unpublished crate with its
+own `Cargo.toml` and lock file, so none of them appear in the library's
+dependency graph (and none are counted by the unsafe-code check).
+
+| Tool | Scope | Pull requests | Scheduled (`verification.yml`, weekly + manual) |
+|---|---|---|---|
+| Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | 1.2M cases nightly (`fuzz.yml`) |
+| cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | 30 s per target | 20 min per target |
+
+Pinned versions: nightly `nightly-2026-11-22` (in
+`fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
+0.4.10. GitHub Actions in the verification jobs are pinned by commit SHA.
+
+## cargo-fuzz (libFuzzer)
+
+`fuzz-libfuzzer/` is a standalone nightly-only crate (its own
+`[workspace]`, never published). Each target uses deliberately small
+limits (`fuzz_targets/common.rs`) so executions stay fast and limit
+boundaries are reachable with short inputs. cargo-fuzz builds with
+AddressSanitizer by default, and the release profile keeps overflow checks
+and debug assertions on, so silent wrap-arounds become findings.
+
+| Target | Input | Exercises |
+|---|---|---|
+| `parse` | raw bytes | encodings, `.svgz`/inflate, XML, CSS cascade, reference graph, scene building (cyclic references both rejected and rendered) |
+| `render` | size byte + SVG | the above plus rasterization at 1–64 px with 1–3 threads |
+| `css` | a style sheet | selector parsing and matching against a fixed document; `Color::parse` / `style::parse_color` |
+| `path_data` | mode byte + path data | path parser, transforms, bounds, culled flattening, dashed stroking under an edge budget |
+| `png` | raw bytes | the PNG decoder (chunks, CRC, zlib, filters, palettes, `tRNS`, 1–16-bit depths) |
+| `image_href` | mode byte + payload | `data:` URIs (base64, percent-encoding), PNG and nested-SVG images, the host `ImageDecoder` hook with fuzzer-chosen sizes (svg-flat has no JPEG decoder of its own; JPEG goes through this hook) |
+| `scene` | byte-coded program | the programmatic API: `push_fill` / `push_stroke` / `push_image` / `push_layer` / `pop_layer` with hostile floats, gradients, patterns, clips, masks, blend modes, tight scene / layer limits, two frames through one reused `Rasterizer` |
+
+Run locally (from the repository root):
+
+```sh
+rustup toolchain install nightly-2026-11-22 --component rust-src,llvm-tools-preview
+cargo install cargo-fuzz --version 0.13.2 --locked
+cd fuzz-libfuzzer
+./seed-corpora.sh                       # SKIP_RESVG=1 for repository inputs only
+cargo fuzz run --fuzz-dir . -O parse corpus/parse -- -max_total_time=300 -timeout=5 -rss_limit_mb=2048
+```
+
+Seed corpora are built, not committed: `seed-corpora.sh` collects
+`tests/data` (regression inputs, `.svgz`, PNG fixtures) and the logo
+assets, and fetches the resvg test suite (Apache-2.0 OR MIT) at the same
+pinned commit as the reference-suite workflow, deriving per-target seeds
+(whole files, `<style>` contents, `d` attributes, PNGs). The `scene`
+target starts from a minimal program.
+
+A crash is written to `artifacts/<target>/`. Minimize it
+(`cargo fuzz tmin --fuzz-dir . -O <target> <file>`), reproduce it as a
+test in `tests/adversarial.rs` (or, for SVG input, a file in
+`tests/data/regressions/`), then fix it.
+
+### Findings
+
+Local runs of about 10 minutes per target (2026-11-22; roughly 7M `png`,
+1.3M `css`, 450k `path_data`, 275k `parse`, 220k `render`, 140k
+`image_href` executions):
+
+- `scene`: an `ImageCommand` whose transform is nearly singular maps
+  device pixels to texel coordinates beyond `i64`; the saturating
+  float-to-int cast was followed by `x0 + 1` for the bilinear neighbour,
+  an overflow panic in debug builds (and a wrap to `i64::MIN` in release).
+  Fixed with saturating neighbour indices; regression test
+  `smooth_image_sampling_at_huge_coordinates`.
+- All other targets: no crashes, timeouts or out-of-memory reports.

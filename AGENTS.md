@@ -80,6 +80,8 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
 | `tools/gpu-scene-bench/` | Frame-reuse benchmarks (criterion, stats_alloc; standalone crate, never a library dependency) and `baseline.md` |
 | `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
+| `fuzz-libfuzzer/` | cargo-fuzz (libFuzzer) targets: standalone nightly-only crate, never a library dependency |
+| `docs/verification.md` | Fuzzing, Miri, sanitizers, unsafe audit, Kani proofs, mutation testing: how to run them and what they found |
 
 ## Resource limits (where the bounds live)
 
@@ -121,7 +123,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 CI additionally builds for `wasm32-unknown-unknown`, runs a 20k-case fuzz
-smoke test on every PR, reports coverage, and fuzzes 1.2M cases nightly.
+smoke test and a short cargo-fuzz run of every libFuzzer target on every
+PR, reports coverage, and fuzzes 1.2M cases nightly. The heavier
+verification tools run weekly; see `docs/verification.md`. When you add a
+parser, decoder or public entry point, add or extend a cargo-fuzz target
+for it.
 
 Also:
 
