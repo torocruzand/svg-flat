@@ -306,9 +306,14 @@ impl Rasterizer {
         }
         target.width = scene.width;
         target.height = scene.height;
-        target.data.resize(n as usize * 4, 0);
+        // A reused buffer of the right size keeps its old pixels, which the
+        // conversion overwrites; otherwise start from allocator zeros.
+        let dirty = target.data.len() == n as usize * 4;
+        if !dirty {
+            target.data = vec![0; n as usize * 4];
+        }
         let mut r = Renderer::new(opts, core::mem::take(&mut self.scratch));
-        let result = r.render_frame(scene, &mut target.data);
+        let result = r.render_frame(scene, &mut target.data, dirty);
         self.scratch = r.into_scratch();
         result
     }
@@ -374,7 +379,8 @@ impl<'a> Renderer<'a> {
     }
 
     /// Renders a whole scene into straight RGBA8 `out` (`width × height × 4`).
-    fn render_frame(&mut self, scene: &VectorScene, out: &mut [u8]) -> Result<(), SvgError> {
+    /// `out` may hold an old frame when `dirty`.
+    fn render_frame(&mut self, scene: &VectorScene, out: &mut [u8], dirty: bool) -> Result<(), SvgError> {
         let (w, h) = (scene.width as usize, scene.height as usize);
         // Filters near an edge must see content just outside the canvas: shift
         // the scene so the canvas sits inside a larger "world" whose margins
@@ -407,7 +413,7 @@ impl<'a> Renderer<'a> {
         let stride = w * 4;
         let bands = self.bands(h, w, 0);
         if bands <= 1 {
-            to_rgba8(out, &base.data);
+            to_rgba8(out, &base.data, dirty);
         } else {
             let rows_per = h.div_ceil(bands).max(1);
             let jobs: Vec<_> = out
@@ -415,7 +421,7 @@ impl<'a> Renderer<'a> {
                 .zip(base.data.chunks(rows_per * stride))
                 .collect();
             run_jobs(jobs, |(dst, src)| {
-                to_rgba8(dst, src);
+                to_rgba8(dst, src, dirty);
                 Ok(())
             })?;
         }
@@ -425,7 +431,8 @@ impl<'a> Renderer<'a> {
 }
 
 /// Converts premultiplied 16-bit pixels to straight 8-bit RGBA.
-fn to_rgba8(dst: &mut [u8], src: &[u16]) {
+/// Transparent pixels are written only when `dirty` (`dst` not all zeros).
+fn to_rgba8(dst: &mut [u8], src: &[u16], dirty: bool) {
     for (dst, src) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = src[3] as u32;
         if a == 65535 {
@@ -436,8 +443,9 @@ fn to_rgba8(dst: &mut [u8], src: &[u16]) {
         }
         let a8 = ((a * 255 + 32767) / 65535) as u8;
         if a8 == 0 {
-            // `dst` may hold a previous frame (`Rasterizer::render_into`).
-            *dst = [0; 4];
+            if dirty {
+                *dst = [0; 4];
+            }
             continue;
         }
         let k = 255.0 / a as f32;
@@ -959,11 +967,9 @@ struct Layer {
 }
 
 impl Layer {
-    /// A transparent layer over `rect` in `data` (any contents; resized and
-    /// cleared here).
-    fn new(rect: IRect, opacity: f32, clip: Option<Vec<u8>>, mut data: Vec<u16>) -> Layer {
-        data.clear();
-        data.resize(rect.area() * 4, 0);
+    /// A layer over `rect` backed by `data`: `rect.area() * 4` zeros (see
+    /// [`Renderer::layer_buf`]).
+    fn new(rect: IRect, opacity: f32, clip: Option<Vec<u8>>, data: Vec<u16>) -> Layer {
         Layer {
             rect,
             data,
@@ -1301,17 +1307,20 @@ impl Renderer<'_> {
         Ok(())
     }
 
-    /// A layer buffer of at least `n` elements (contents unspecified):
-    /// a spare one if it fits, else a new one after dropping spares until
-    /// spare and live bytes stay within `max_layer_bytes`.
+    /// `n` zeros for a layer: a spare buffer if one is large enough, else
+    /// a new one (zeroed by the allocator, which is cheaper than clearing)
+    /// after dropping spares until spare and live bytes stay within
+    /// `max_layer_bytes`.
     fn layer_buf(&mut self, n: usize) -> Vec<u16> {
         if let Some(i) = self.spare.iter().position(|b| b.capacity() >= n) {
-            let b = self.spare.swap_remove(i);
+            let mut b = self.spare.swap_remove(i);
             self.spare_bytes -= b.capacity() * 2;
+            b.clear();
+            b.resize(n, 0);
             return b;
         }
         self.evict_spare(n.saturating_mul(2));
-        Vec::with_capacity(n)
+        vec![0; n]
     }
 
     /// Drops spare buffers until `extra` more bytes fit the layer budget.
