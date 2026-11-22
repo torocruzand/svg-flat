@@ -6,7 +6,7 @@
 //! are never expanded, which makes "billion laughs" style attacks impossible.
 
 use crate::SvgError;
-use crate::lexer::is_ws;
+use crate::lexer::{Progress, is_ws};
 use std::collections::HashSet;
 
 /// Index of a node in [`XmlTree::nodes`].
@@ -136,7 +136,11 @@ pub(crate) fn parse(
         }
     };
 
+    let mut progress = Progress::default();
     while i < len {
+        if !progress.advanced(i) {
+            return Err(xml_err(i, "parser made no progress"));
+        }
         if b[i] == b'<' {
             if b[i..].starts_with(b"<!--") {
                 let end = find(b, i + 4, b"-->").ok_or_else(|| xml_err(i, "unterminated comment"))?;
@@ -217,7 +221,11 @@ pub(crate) fn parse(
                 let mut attrs: Vec<Attribute> = Vec::new();
                 let mut seen: Option<HashSet<String>> = None;
                 let self_closing;
+                let mut attr_progress = Progress::default();
                 loop {
+                    if !attr_progress.advanced(j) {
+                        return Err(xml_err(j, "parser made no progress in start tag"));
+                    }
                     while j < len && is_ws(b[j]) {
                         j += 1;
                     }

@@ -2,7 +2,7 @@
 //! `oklch()` and `color()` (`srgb`, `srgb-linear`, `display-p3`, `xyz`,
 //! `xyz-d50`, `xyz-d65`). Out-of-gamut results are clamped to sRGB.
 
-use crate::lexer::{Lexer, is_ws};
+use crate::lexer::{Lexer, Progress, is_ws};
 use crate::style::Color;
 
 /// One numeric component: value and unit (`""`, `"%"`, or an angle unit).
@@ -21,7 +21,11 @@ fn components(args: &str) -> Option<(Vec<Comp>, Option<Comp>)> {
     let mut comps = Vec::new();
     let mut alpha = None;
     let mut after_slash = false;
+    let mut progress = Progress::default();
     loop {
+        if !progress.advanced(lex.pos) || comps.len() > args.len() {
+            return None;
+        }
         lex.skip_ws();
         match lex.peek() {
             None => break,

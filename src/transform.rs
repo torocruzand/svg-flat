@@ -1,7 +1,7 @@
 //! 2D affine transforms and the SVG `transform` attribute parser.
 
 use crate::geometry::{Point, Rect};
-use crate::lexer::Lexer;
+use crate::lexer::{Lexer, Progress};
 use core::ops::Mul;
 
 /// A 2D affine transform.
@@ -181,7 +181,11 @@ impl Transform {
         }
         let mut lex = Lexer::new(s);
         let mut result = Transform::IDENTITY;
+        let mut progress = Progress::default();
         loop {
+            if !progress.advanced(lex.pos) {
+                return None;
+            }
             lex.skip_ws_comma();
             if lex.at_end() {
                 break;
@@ -198,7 +202,11 @@ impl Transform {
             let mut args = [0f32; 6];
             let mut n = 0;
             lex.skip_ws();
+            let mut args_progress = Progress::default();
             while lex.peek() != Some(b')') {
+                if !args_progress.advanced(lex.pos) {
+                    return None;
+                }
                 let v = lex.number()?;
                 // CSS units: angles become degrees, `px` is a plain number.
                 let factor = match lex.ident() {

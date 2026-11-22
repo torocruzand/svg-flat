@@ -6,6 +6,25 @@ pub(crate) fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
 }
 
+/// Defence in depth for loops whose only exit is a cursor moving forward.
+///
+/// [`Progress::advanced`] returns `false` when the position has not moved
+/// since the previous call, so a cursor bug (or a mutation testing tool's
+/// mutant) that stops advancing ends the loop instead of spinning forever
+/// or growing a `Vec` until memory runs out.
+#[derive(Default)]
+pub(crate) struct Progress(Option<usize>);
+
+impl Progress {
+    /// Records `pos`; `true` on the first call and whenever `pos` grew.
+    #[inline]
+    pub(crate) fn advanced(&mut self, pos: usize) -> bool {
+        let moved = self.0.is_none_or(|last| pos > last);
+        self.0 = Some(pos);
+        moved
+    }
+}
+
 /// A byte cursor over an ASCII-oriented micro-syntax.
 ///
 /// All delimiters handled here are ASCII, so slicing the original `&str`
@@ -145,8 +164,13 @@ impl<'a> Lexer<'a> {
 pub(crate) fn parse_number_list(s: &str) -> Vec<f32> {
     let mut lex = Lexer::new(s);
     let mut out = Vec::new();
+    let mut progress = Progress::default();
     lex.skip_ws();
-    while let Some(n) = lex.number() {
+    // Every number consumes at least one byte: the cap is a second bound.
+    while progress.advanced(lex.pos)
+        && out.len() < s.len()
+        && let Some(n) = lex.number()
+    {
         out.push(n);
         lex.skip_ws_comma();
     }
@@ -158,8 +182,13 @@ pub(crate) fn parse_number_list(s: &str) -> Vec<f32> {
 pub(crate) fn parse_number_list_strict(s: &str) -> Option<Vec<f32>> {
     let mut lex = Lexer::new(s);
     let mut out = Vec::new();
+    let mut progress = Progress::default();
     lex.skip_ws();
-    while let Some(n) = lex.number() {
+    // Every number consumes at least one byte: the cap is a second bound.
+    while progress.advanced(lex.pos)
+        && out.len() < s.len()
+        && let Some(n) = lex.number()
+    {
         out.push(n);
         lex.skip_ws_comma();
     }
@@ -199,5 +228,22 @@ mod tests {
         assert_eq!(parse_number_list_strict("  "), Some(vec![]));
         assert_eq!(parse_number_list_strict("1px"), None);
         assert_eq!(parse_number_list_strict("1 x 2"), None);
+    }
+
+    #[test]
+    fn progress_guard_stops_stalled_loops() {
+        let mut p = Progress::default();
+        assert!(p.advanced(0)); // first iteration
+        assert!(p.advanced(3));
+        assert!(!p.advanced(3)); // stalled
+        assert!(!p.advanced(1)); // moved backwards
+        assert!(p.advanced(4));
+        // A loop whose cursor never moves runs exactly once.
+        let mut p = Progress::default();
+        let mut iterations = 0;
+        while p.advanced(7) {
+            iterations += 1;
+        }
+        assert_eq!(iterations, 1);
     }
 }

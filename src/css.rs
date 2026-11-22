@@ -14,6 +14,7 @@
 //! compound test is charged to a caller-provided work counter so hostile
 //! selectors cannot cause unbounded work.
 
+use crate::lexer::Progress;
 use crate::style::{Decl, filter_declarations, parse_declarations, strip_css_comments};
 use std::sync::Arc;
 
@@ -275,7 +276,11 @@ impl<'a> SelParser<'a> {
             c.tag = Some(tag.to_string());
             any = true;
         }
+        let mut progress = Progress::default();
         loop {
+            if !progress.advanced(self.pos) {
+                return None;
+            }
             match self.peek() {
                 Some(b'.') => {
                     self.pos += 1;
@@ -411,7 +416,11 @@ impl<'a> SelParser<'a> {
         let mut compounds = Vec::new();
         let mut combinators = Vec::new();
         self.skip_ws();
+        let mut progress = Progress::default();
         loop {
+            if !progress.advanced(self.pos) {
+                return None;
+            }
             compounds.push(self.compound()?);
             if compounds.len() > MAX_COMPOUNDS {
                 return None;
@@ -715,7 +724,11 @@ fn media_query(q: &str, scheme: crate::ColorScheme) -> Option<bool> {
     }
     let mut result = true;
     let mut first = true;
+    let mut progress = Progress::default();
     loop {
+        if !progress.advanced(q.len() - rest.len()) {
+            return None;
+        }
         rest = rest.trim_start();
         if !first {
             if rest.is_empty() {

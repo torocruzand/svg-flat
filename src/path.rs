@@ -1,7 +1,7 @@
 //! Vector paths and the SVG 1.1 / 2.0 path data (`d` attribute) parser.
 
 use crate::geometry::{Point, Polyline, Rect, cubic_extrema, eval_cubic, flatten_cubic_culled, quad_to_cubic};
-use crate::lexer::{Lexer, is_ws};
+use crate::lexer::{Lexer, Progress, is_ws};
 use crate::transform::Transform;
 use core::fmt;
 
@@ -546,7 +546,11 @@ fn parse_inner(d: &str) -> (Path, Option<PathError>) {
     if lex.at_end() {
         return (path, None);
     }
+    let mut progress = Progress::default();
     loop {
+        if !progress.advanced(lex.pos) {
+            return (path, Some(err(lex.pos, "path parser made no progress")));
+        }
         lex.skip_ws();
         if lex.at_end() {
             break;
