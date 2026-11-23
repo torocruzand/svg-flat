@@ -2032,36 +2032,66 @@ impl Renderer<'_> {
     /// averaged down by an integer factor, filtered with a scaled
     /// transform and upsampled), so a filtered element at a large output
     /// size is drawn softer instead of disappearing.
+    ///
+    /// Each attempt costs its filter area times
+    /// [`work_per_pixel`](crate::filter::work_per_pixel) of `max_pixel_work`.
+    /// Attempts get cheaper in order and are charged only what they cost
+    /// beyond the attempts before them; one the remaining budget cannot
+    /// pay for is skipped, so a filter over the budget at full resolution
+    /// degrades to a reduced one, like a filter over its memory limit. Only
+    /// a filter that fits at no resolution is hidden, and spends the rest
+    /// of the budget (which drops the rest of the scene).
     fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
-        let r = layer.rect;
-        if !self.charge_work(r.area().saturating_mul(crate::filter::work_per_pixel(filter))) {
-            // Over the work budget: hidden, like a filter over its limits.
-            layer.data.fill(0);
-            return;
-        }
+        let per = crate::filter::work_per_pixel(filter);
+        let cost =
+            |r: IRect, k: usize| (r.w().div_ceil(k).saturating_mul(r.h().div_ceil(k)).saturating_mul(per)) as u64;
+        let mut charged = 0u64;
         let stop = crate::filter::Stop(self.cancel);
-        if self.try_filter(layer, filter, 1) {
+        if self.afford(&mut charged, cost(layer.rect, 1)) && self.try_filter(layer, filter, 1) {
             return;
         }
         if let Some(clipped) = layer.fallback.take()
             && !stop.hit()
             && crop_layer(layer, clipped)
+            && self.afford(&mut charged, cost(clipped, 1))
             && self.try_filter(layer, filter, 1)
         {
             return;
         }
         let area = layer.rect.area() as f64;
         let mut k = ((area / crate::filter::MAX_FILTER_PIXELS as f64).sqrt().ceil() as usize).max(2);
-        for _ in 0..3 {
-            if stop.hit() {
+        let mut tries = 0;
+        // Up to three attempts, over at most four halvings of resolution.
+        for _ in 0..4 {
+            if stop.hit() || tries == 3 {
                 break;
             }
-            if self.try_filter(layer, filter, k) {
-                return;
+            if self.afford(&mut charged, cost(layer.rect, k)) {
+                tries += 1;
+                if self.try_filter(layer, filter, k) {
+                    return;
+                }
             }
             k *= 2;
         }
+        if charged == 0 {
+            // No resolution fits the budget: hidden, and the budget spent.
+            self.work_left = 0;
+        }
         layer.data.fill(0);
+    }
+
+    /// Raises what a filter has paid, `charged`, to `units`: `false` (and
+    /// nothing spent) if the remaining work budget cannot pay the
+    /// difference.
+    fn afford(&mut self, charged: &mut u64, units: u64) -> bool {
+        let extra = units.saturating_sub(*charged);
+        if extra > self.work_left {
+            return false;
+        }
+        self.work_left -= extra;
+        *charged = (*charged).max(units);
+        true
     }
 
     /// One filter attempt at `1/k` resolution; `false` if it could not run
@@ -3867,6 +3897,41 @@ mod phase19 {
             let cap = (1usize << 10) + next(1 << 24) as usize;
             check(core, reach, cap / (1 + next(8) as usize), cap);
         }
+    }
+
+    /// N11: a filter over the remaining work budget at full resolution runs
+    /// at reduced resolution instead of vanishing.
+    #[test]
+    fn filter_over_the_work_budget_degrades() {
+        let kernel = vec!["1"; 225].join(" ");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1"><feConvolveMatrix order="15" kernelMatrix="{kernel}"/></filter><rect width="100" height="100" fill="red" filter="url(#f)"/></svg>"#
+        );
+        let size = if cfg!(miri) { 24 } else { 128 };
+        let scene = crate::SvgDocument::parse(&svg)
+            .unwrap()
+            .flatten(size, size, Color::TRANSPARENT);
+        let per = scene
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::PushLayer(l) => l.filter.as_deref().map(crate::filter::work_per_pixel),
+                _ => None,
+            })
+            .unwrap() as u64;
+        assert!(per >= 64, "a 15×15 convolution weighs {per}");
+        let area = u64::from(size * size);
+        let render = |work: u64| {
+            let opts = RasterOptions::default().limits(RenderLimits::default().max_pixel_work(work));
+            render_scene_with_options(&scene, &opts).unwrap()
+        };
+        let centre = |p: &Pixmap| p.pixel(size / 2, size / 2).unwrap();
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(centre(&render(u64::MAX)), red);
+        // The layer and the fill cost a few times the area; the filter at
+        // full resolution `per` times it, at half resolution a quarter.
+        let p = render(area * (per / 2 + 8));
+        assert_eq!(centre(&p), red, "half the full filter cost");
     }
 
     /// N8: the depth-bounded copy renders exactly like the original, which
