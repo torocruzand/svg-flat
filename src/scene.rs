@@ -432,7 +432,8 @@ pub trait ImageDecoder {
 #[derive(Clone)]
 enum ImageSource {
     Raster(Arc<Pixmap>),
-    Svg(Arc<SvgDocument>),
+    /// A nested document and the bytes it holds ([`document_bytes`]).
+    Svg(Arc<SvgDocument>, usize),
 }
 
 /// Fills `path` (in user space) transformed by `transform` (user → pixels).
@@ -1887,13 +1888,80 @@ struct Builder<'d, 'o> {
 /// current color) and decoded `data:` images. An entry is stored only once
 /// it is complete, so a cancelled or budget-limited build never leaves a
 /// wrong entry behind. Memory is bounded: one path per node (`max_nodes`),
-/// at most `MAX_CACHED_GRADIENTS` stop lists, and images within the
-/// `max_image_bytes` of the build that decoded them.
+/// at most `MAX_CACHED_GRADIENTS` stop lists, raster images within the
+/// `max_image_bytes` of the build that decoded them, and nested SVG
+/// documents within the nested-parse allowance ([`NestedAllowance`]).
 #[derive(Default)]
 pub(crate) struct DocCache {
     paths: OnceLock<Box<[PathSlot]>>,
     stops: Mutex<HashMap<(NodeId, Color), Option<StopList>>>,
     images: Mutex<ImageCache>,
+    /// Unset until the first nested SVG image is parsed.
+    nested: Mutex<Option<NestedAllowance>>,
+}
+
+/// What every build of a document may still spend, over the document's
+/// lifetime, on decoding and parsing SVG documents nested as `data:`
+/// images: in total a quarter of its `max_input_bytes`
+/// ([`NESTED_INPUT_SHARE`]) of decoded text (or of parsed size, when
+/// larger), not a fresh `max_input_bytes` per distinct URI.
+///
+/// Each parse takes a grant of half what is left and returns the unused
+/// part, so a failing document cannot starve the ones after it. Parsed
+/// documents are always kept in the [`DocCache`] (the allowance bounds
+/// them), so later builds never parse them again.
+#[derive(Clone, Copy)]
+struct NestedAllowance {
+    input: usize,
+}
+
+/// The nested-parse allowance of a document is its `max_input_bytes`
+/// divided by this (16 MiB by default; the first nested document may use
+/// half of it).
+const NESTED_INPUT_SHARE: usize = 4;
+
+/// Parsed bytes per node a nested document may use (node, children,
+/// properties and parent links take about 110; this also covers the
+/// transient per-node tables of the cascade). Bounds the node count of a
+/// nested parse by its byte grant.
+const NESTED_NODE_BYTES: usize = 256;
+
+/// Estimated heap bytes a parsed document holds: its nodes, names,
+/// attribute and text strings, computed properties and ids. O(nodes +
+/// attributes).
+fn document_bytes(doc: &SvgDocument) -> usize {
+    use crate::xml::{Attribute, Node, NodeKind};
+    use std::mem::size_of;
+    let per_node = size_of::<Node>() + size_of::<Vec<crate::style::Decl>>() + size_of::<NodeId>();
+    let mut n = doc.nodes.len().saturating_mul(per_node);
+    for node in &doc.nodes {
+        n = n.saturating_add(node.children.len().saturating_mul(size_of::<NodeId>()));
+        match &node.kind {
+            NodeKind::Element { name, attrs } => {
+                n = n
+                    .saturating_add(name.len())
+                    .saturating_add(attrs.len().saturating_mul(size_of::<Attribute>()));
+                for a in attrs {
+                    n = n.saturating_add(a.name.len()).saturating_add(a.value.len());
+                }
+            }
+            NodeKind::Text(t) => n = n.saturating_add(t.len()),
+        }
+    }
+    for list in &doc.props {
+        n = n.saturating_add(list.len().saturating_mul(size_of::<crate::style::Decl>()));
+        // Values shared by many nodes (stylesheet declarations) come from
+        // the `<style>` text, already counted; per-node copies are not.
+        for (_, v) in list {
+            if Arc::strong_count(v) == 1 {
+                n = n.saturating_add(v.len());
+            }
+        }
+    }
+    for k in doc.ids.keys() {
+        n = n.saturating_add(k.len()).saturating_add(size_of::<(String, NodeId)>());
+    }
+    n
 }
 
 /// Decoded `data:` images shared by every build of a document, keyed by
@@ -1907,13 +1975,13 @@ struct ImageCache {
 }
 
 /// Decoded bytes an image source holds (nested documents count their
-/// source text; their own images are cached by the nested document).
-fn image_source_bytes(source: &ImageSource, uri_len: usize) -> usize {
+/// parsed size; their own images are cached by the nested document).
+fn image_source_bytes(source: &ImageSource) -> usize {
     match source {
         ImageSource::Raster(p) => (p.width() as usize)
             .saturating_mul(p.height() as usize)
             .saturating_mul(4),
-        ImageSource::Svg(_) => uri_len,
+        ImageSource::Svg(_, bytes) => *bytes,
     }
 }
 
@@ -1967,16 +2035,47 @@ impl DocCache {
         (doc.href(*node) == Some(href)).then(|| source.clone())
     }
 
-    /// Keeps a decoded image for later builds while the cache stays within
-    /// `max_bytes` (the build's image budget).
-    fn insert_image(&self, node: NodeId, key: (usize, u64), href: &str, source: &ImageSource, max_bytes: usize) {
-        let bytes = image_source_bytes(source, href.len());
+    /// Keeps a decoded image for later builds: rasters while the cache
+    /// stays within `max_bytes` (the build's image budget), nested
+    /// documents always (their [`NestedAllowance`] already bounds them).
+    fn insert_image(&self, node: NodeId, key: (usize, u64), source: &ImageSource, max_bytes: usize) {
         let mut cache = self.images.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.map.contains_key(&key) || cache.bytes.saturating_add(bytes) > max_bytes {
+        if cache.map.contains_key(&key) {
             return;
         }
-        cache.bytes += bytes;
+        if let ImageSource::Raster(_) = source {
+            let bytes = image_source_bytes(source);
+            if cache.bytes.saturating_add(bytes) > max_bytes {
+                return;
+            }
+            cache.bytes += bytes;
+        }
         cache.map.insert(key, (node, source.clone()));
+    }
+
+    /// Takes a grant from the document's nested-parse allowance: half of
+    /// what is left (rounded up), at most `cap`.
+    fn reserve_nested(&self, doc: &SvgDocument, cap: usize) -> usize {
+        let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = nested.get_or_insert(NestedAllowance {
+            input: doc.options.max_input_bytes / NESTED_INPUT_SHARE,
+        });
+        let grant = (left.input - left.input / 2).min(cap);
+        left.input -= grant;
+        grant
+    }
+
+    /// Settles a grant of which `used` bytes were spent: returns the rest,
+    /// or takes the excess from what is left.
+    fn settle_nested(&self, grant: usize, used: usize) {
+        let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(left) = nested.as_mut() {
+            left.input = if used <= grant {
+                left.input.saturating_add(grant - used)
+            } else {
+                left.input.saturating_sub(used - grant)
+            };
+        }
     }
 }
 
@@ -3714,24 +3813,27 @@ impl<'d> Builder<'d, '_> {
         {
             return hit.clone();
         }
-        // Decoded by an earlier build of this document: charge its pixels to
-        // this build (the scene holds them) without decoding again. Nested
-        // documents are charged for their own images when built, as below.
+        // Decoded by an earlier build of this document: charge its bytes to
+        // this build (the scene holds the pixels, the build the nested
+        // document) without decoding again. Nested documents are charged
+        // for their own images when built (`place_image`).
         let decoded = match doc.cache().image(doc, key, href) {
-            Some(source) => {
-                let pixels = match &source {
-                    ImageSource::Raster(_) => image_source_bytes(&source, 0),
-                    ImageSource::Svg(_) => 0,
-                };
-                self.charge_image(pixels as u64).then_some(source)
-            }
+            Some(source) => self.charge_image(image_source_bytes(&source) as u64).then_some(source),
             None => {
                 let decoded = self.decode_image(href);
                 if let Some(source) = &decoded {
                     doc.cache()
-                        .insert_image(id, key, href, source, self.options.limits.max_image_bytes);
+                        .insert_image(id, key, source, self.options.limits.max_image_bytes);
                 }
-                decoded
+                match decoded {
+                    // Rasters are charged by `decode_image`; a nested document
+                    // is cached first, so a build without room for it does not
+                    // make the next one parse it again.
+                    Some(svg @ ImageSource::Svg(..)) => {
+                        self.charge_image(image_source_bytes(&svg) as u64).then_some(svg)
+                    }
+                    other => other,
+                }
             }
         };
         // A colliding key keeps its first entry (the other URI just isn't shared).
@@ -3772,27 +3874,52 @@ impl<'d> Builder<'d, '_> {
             if self.image_depth > 0 {
                 return None; // SVG images inside SVG images are not rendered
             }
-            // The nested document's size and reference expansion come out of
-            // this build's budget rather than a fresh set of limits.
-            let left = self.budget.get();
-            let opts = crate::ParseOptions {
-                max_nodes: doc.options.max_nodes.min(left),
-                max_expanded_nodes: doc.options.max_expanded_nodes.min(left),
-                ..doc.options.clone()
-            };
-            let nested = SvgDocument::from_bytes_with_options(&uri.data, &opts).ok()?;
-            for _ in 0..nested.node_count() {
-                if !self.spend() {
-                    return None;
-                }
-            }
-            Some(nested).map(|d| ImageSource::Svg(Arc::new(d)))
+            self.parse_nested(&uri.data)
         } else {
             let p = self.options.image_decoder?.decode(&uri.mime, &uri.data)?;
             let pixels = p.width() as u64 * p.height() as u64;
             (pixels > 0 && pixels <= crate::image::MAX_IMAGE_PIXELS && self.charge_image(pixels * 4))
                 .then(|| ImageSource::Raster(Arc::new(p)))
         }
+    }
+
+    /// Parses an SVG document nested as an image. Its decoded size comes
+    /// out of the document's [`NestedAllowance`] and a quarter of this
+    /// build's remaining image bytes (the parse holds the text and its
+    /// tree at once), its nodes and reference expansion out of this
+    /// build's visits, rather than from a fresh set of limits. The parsed
+    /// size it returns is charged by the caller.
+    fn parse_nested(&mut self, data: &[u8]) -> Option<ImageSource> {
+        let doc = self.doc;
+        let cache = doc.cache();
+        let grant = cache.reserve_nested(doc, self.image_bytes_left / 4);
+        let left = self.budget.get();
+        let opts = crate::ParseOptions {
+            max_input_bytes: grant,
+            max_nodes: doc.options.max_nodes.min(left).min(grant / NESTED_NODE_BYTES),
+            max_expanded_nodes: doc.options.max_expanded_nodes.min(left),
+            ..doc.options.clone()
+        };
+        let (used, parsed) = match crate::encoding::decode(data, &opts) {
+            // Inflating may have produced up to the whole grant first.
+            Err(_) if crate::inflate::is_gzip(data) => (grant, None),
+            Err(_) => (data.len().min(grant), None),
+            Ok(text) => match SvgDocument::parse_with_options(&text, &opts) {
+                Ok(d) => {
+                    let bytes = document_bytes(&d).max(text.len());
+                    (bytes, Some((d, bytes)))
+                }
+                Err(_) => (text.len(), None),
+            },
+        };
+        cache.settle_nested(grant, used);
+        let (nested, bytes) = parsed?;
+        for _ in 0..nested.node_count() {
+            if !self.spend() {
+                return None;
+            }
+        }
+        Some(ImageSource::Svg(Arc::new(nested), bytes))
     }
 
     // Kept out of line so its locals don't enlarge the
@@ -3802,7 +3929,7 @@ impl<'d> Builder<'d, '_> {
         let Some(source) = self.image_source(id) else { return };
         let (iw, ih) = match &source {
             ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
-            ImageSource::Svg(d) => d.size(),
+            ImageSource::Svg(d, _) => d.size(),
         };
         if !(iw > 0.0 && ih > 0.0) {
             return;
@@ -3834,7 +3961,7 @@ impl<'d> Builder<'d, '_> {
     fn place_image(&mut self, source: ImageSource, rect: Rect, ar: AspectRatio, t: Transform, smooth: bool) {
         let (iw, ih) = match &source {
             ImageSource::Raster(p) => (p.width() as f32, p.height() as f32),
-            ImageSource::Svg(d) => d.size(),
+            ImageSource::Svg(d, _) => d.size(),
         };
         let (x, y, w, h) = (rect.x0, rect.y0, rect.width(), rect.height());
         if !(iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
@@ -3879,7 +4006,7 @@ impl<'d> Builder<'d, '_> {
                     }));
                 }
             }
-            ImageSource::Svg(nested) => {
+            ImageSource::Svg(nested, _) => {
                 let opts = RenderOptions {
                     limits: RenderLimits {
                         max_scene_commands: self.draw_budget,

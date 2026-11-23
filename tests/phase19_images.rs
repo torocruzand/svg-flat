@@ -33,3 +33,66 @@ fn image_href_is_not_rehashed_per_use_instance() {
         }
     });
 }
+
+/// Fill commands in a flattened scene (each nested test document draws one).
+fn fills(scene: &svg_flat::VectorScene) -> usize {
+    scene
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, svg_flat::SceneCommand::Fill(_)))
+        .count()
+}
+
+/// Ten distinct `<image>`s, each a gzipped nested SVG document holding a
+/// 3 MiB attribute and one rect: 1.1 KB that inflates to 30 MiB.
+fn nested_bomb() -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/images/nested-svg-distinct.svgz");
+    std::fs::read(path).unwrap()
+}
+
+/// N2: distinct nested documents used to get a fresh `max_input_bytes`
+/// each (a 5.3 KB file reached 666 MiB). Now they share one allowance per
+/// document, a quarter of its `max_input_bytes`: here 8 MiB, which fits the
+/// first 3 MiB document (a grant of half the allowance) but not the next
+/// (a grant of 2.5 MiB, then less).
+#[test]
+fn nested_svg_images_share_one_input_allowance() {
+    use svg_flat::ParseOptions;
+    let doc = SvgDocument::from_bytes_with_options(&nested_bomb(), &ParseOptions::default().max_input_bytes(32 << 20))
+        .unwrap();
+    let frames = common::timed(|| [0; 3].map(|_| fills(&doc.flatten(10, 10, Color::BLACK))));
+    // Later frames reuse the parsed document and the same images draw.
+    assert_eq!(frames, [1, 1, 1]);
+    // The default 16 MiB allowance holds four (grants of 8, 6.5, 5 and 3.5
+    // MiB), whatever the image budget left after them.
+    let doc = SvgDocument::from_bytes(&nested_bomb()).unwrap();
+    assert_eq!(common::timed(|| fills(&doc.flatten(10, 10, Color::BLACK))), 4);
+}
+
+/// N2: a nested document's parsed size counts against `max_image_bytes`,
+/// on every build that uses it, and its decoded text may take at most a
+/// quarter of the build's remaining image bytes (the parse briefly holds
+/// the text and its tree). Unfixed, every case drew all 10.
+#[test]
+fn nested_svg_images_count_against_max_image_bytes() {
+    use svg_flat::{RenderLimits, RenderOptions};
+    let doc = SvgDocument::from_bytes(&nested_bomb()).unwrap();
+    let at = |mib: usize| {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_image_bytes(mib << 20));
+        fills(&doc.flatten_with_options(10, 10, Color::BLACK, &opts))
+    };
+    common::timed(|| {
+        // 1 MiB: a 256 KiB grant cannot hold a 3 MiB document.
+        assert_eq!(at(1), 0);
+        // 20 MiB: grants of 5, 4.25 and 3.5 MiB parse three documents (3 MiB
+        // charged each); the fourth gets 2.75 MiB.
+        assert_eq!(at(20), 3);
+        // The rest of the 16 MiB allowance went to failed grants: only the
+        // three parsed documents draw, from the cache.
+        assert_eq!(at(256), 3);
+        // Cached documents are charged again by every build.
+        assert_eq!(at(1), 0);
+        assert_eq!(at(10), 3);
+        assert_eq!(at(7), 2);
+    });
+}

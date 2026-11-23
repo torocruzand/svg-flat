@@ -290,9 +290,18 @@ fn nested_svg_images_share_the_parent_budgets() {
         image_draws(&doc.flatten_with_options(64, 64, Color::BLACK, &RenderOptions::default().limits(limits)))
     };
     assert_eq!(draws(RenderLimits::default()), 2);
-    // Room for one decode (16 KiB of pixels plus 64 * 257 scanline bytes):
-    // the second nested document finds the budget spent.
-    assert_eq!(draws(RenderLimits::default().max_image_bytes(16384 + 64 * 257)), 1);
+    // The smallest budget that draws one nested image holds one decode
+    // (16 KiB of pixels plus 64 * 257 scanline bytes) and, since phase 19
+    // N2, the parsed nested document: the second one finds it spent.
+    let at = |bytes: usize| draws(RenderLimits::default().max_image_bytes(bytes));
+    let (mut lo, mut hi) = (0usize, 1usize << 20);
+    assert_eq!(at(hi), 2);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if at(mid) >= 1 { hi = mid } else { lo = mid }
+    }
+    assert!(hi > 16384 + 64 * 257, "{hi}");
+    assert_eq!(at(hi), 1);
     // A visit budget too small for the nested documents draws neither.
     let small = SvgDocument::parse_with_options(&outer, &ParseOptions::default().max_expanded_nodes(3)).unwrap();
     assert_eq!(image_draws(&small.flatten(64, 64, Color::BLACK)), 0);
