@@ -181,10 +181,12 @@ pub struct RenderLimits {
     /// from the header, before anything is decompressed.
     pub max_image_bytes: usize,
     /// Maximum pixel work per render, in units of roughly one pixel blended
-    /// once (a few nanoseconds). Every draw costs its scanned area, every
-    /// layer its area, every filter its area times a per-primitive weight
-    /// (a 15×15 convolution weighs ~110, `feFlood` 1), every clip shape its
-    /// area. Once spent, the rest of the scene is dropped, like past
+    /// once (a few nanoseconds). Every draw costs its scanned area plus its
+    /// edges (the pixel rows each spans, times 8 sub-scanlines and a sort
+    /// weight of 1 to 6 that grows with the edge count), every layer its
+    /// area, every filter its area times a per-primitive weight (a 15×15
+    /// convolution weighs ~110, `feFlood` 1), every clip shape its area
+    /// plus its edges. Once spent, the rest of the scene is dropped, like past
     /// [`max_scene_commands`](Self::max_scene_commands). The default
     /// (2³², about ten seconds on a laptop) is 64 full-canvas passes at
     /// the largest output size; it bounds render time for hosts that do
@@ -896,6 +898,112 @@ const BLEED_MIN_PIXELS: usize = 1 << 18;
 /// layer (8) plus the filter's f32 RGBA buffers (at least 64), with slack.
 const BLEED_BYTES_PER_PIXEL: usize = 128;
 
+/// Largest area in pixels a filtered layer whose region covers `on_canvas`
+/// pixels of the canvas may grow to: [`BLEED_AREA_FACTOR`] times that
+/// (at least [`BLEED_MIN_PIXELS`]), within `MAX_FILTER_PIXELS`.
+fn area_cap(on_canvas: usize) -> usize {
+    on_canvas
+        .saturating_mul(BLEED_AREA_FACTOR)
+        .clamp(BLEED_MIN_PIXELS, crate::filter::MAX_FILTER_PIXELS)
+}
+
+/// [`area_cap`] for edge bleed, which also keeps within `max_layer_bytes`
+/// at [`BLEED_BYTES_PER_PIXEL`].
+fn bleed_cap(on_canvas: usize, max_layer_bytes: usize) -> usize {
+    area_cap(on_canvas).min(max_layer_bytes / BLEED_BYTES_PER_PIXEL)
+}
+
+/// A filter-space buffer: its origin and size in buffer pixels, and the
+/// resolution divisor `k` (buffer pixel = `k` filter-space units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FilterBuf {
+    x0: f64,
+    y0: f64,
+    w: usize,
+    h: usize,
+    k: f64,
+}
+
+/// Pixels of `r` at `1/k` resolution, snapped outwards to whole pixels:
+/// `(x0, y0, w, h)` (non-finite or empty gives zero size).
+fn snap(r: Rect, k: f64) -> (f64, f64, f64, f64) {
+    let (x0, y0) = ((f64::from(r.x0) / k).floor(), (f64::from(r.y0) / k).floor());
+    let (x1, y1) = ((f64::from(r.x1) / k).ceil(), (f64::from(r.y1) / k).ceil());
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        (x0, y0, w, h)
+    } else {
+        (x0, y0, 0.0, 0.0)
+    }
+}
+
+/// Margin in buffer pixels a filter-space buffer keeps around the visible
+/// layer (where the layer's edge bleed reaches that far), even when that
+/// costs resolution: without it, blurs fade at the canvas edges.
+const MIN_FILTER_SPACE_MARGIN: f32 = 32.0;
+
+/// Sizes the filter-space buffer of a layer filtered in filter space.
+///
+/// `core` is the filter region over the visible layer and `reach` the same
+/// over the layer with edge bleed. Like [`filtered_rect`] in device space,
+/// `core` grows towards `reach` by the widest margin within `bleed_max`
+/// pixels, and by at least [`MIN_FILTER_SPACE_MARGIN`]. A buffer larger
+/// than `bleed_max` runs at full resolution if it fits `core_max` pixels,
+/// else at reduced resolution: the area of a rotated or skewed layer's
+/// bounding box in filter space grows with the distortion, which must not
+/// make memory unbounded at small output sizes. `None` if nothing fits (an
+/// empty or non-finite area).
+fn filter_space_buf(core: Rect, reach: Rect, bleed_max: usize, core_max: usize) -> Option<FilterBuf> {
+    let area = |r: Rect, k: f64| {
+        let (.., w, h) = snap(r, k);
+        w * h
+    };
+    let grow = |m: f32| core.outset(m).intersection(&reach).unwrap_or(core);
+    let core_area = area(core, 1.0);
+    // `snap` gives zero for an empty or non-finite area.
+    if core_area <= 0.0 {
+        return None;
+    }
+    let (bleed_max, core_max) = (bleed_max as f64, core_max.max(bleed_max) as f64);
+    let mut m = 0usize;
+    if core_area <= bleed_max {
+        let mut hi = MAX_FILTER_BLEED;
+        while m < hi {
+            let mid = m + (hi - m).div_ceil(2);
+            if area(grow(mid as f32), 1.0) <= bleed_max {
+                m = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+    let full = grow((m as f32).max(MIN_FILTER_SPACE_MARGIN));
+    let fit = |r: Rect, k: f64| {
+        let (x0, y0, w, h) = snap(r, k);
+        (w >= 1.0 && h >= 1.0 && w * h <= core_max).then_some(FilterBuf {
+            x0,
+            y0,
+            w: w as usize,
+            h: h as usize,
+            k,
+        })
+    };
+    if let Some(b) = fit(full, 1.0) {
+        return Some(b);
+    }
+    // Reduced resolution, keeping the minimum margin in buffer pixels.
+    // Snapping outwards adds up to a pixel per side, so the first `k` can
+    // land just over the cap: step it up until the buffer fits.
+    let mut k = (core_area / core_max).sqrt().max(1.0);
+    for _ in 0..128 {
+        if let Some(b) = fit(grow(MIN_FILTER_SPACE_MARGIN * k as f32), k) {
+            return Some(b);
+        }
+        k *= 1.03;
+    }
+    None
+}
+
 /// Rectangle of a filtered layer whose region (∩ clip) is `r`: the part of
 /// the region inside `parent`, grown past it (up to `world`) by the widest
 /// margin that keeps the layer within the bleed cap, `MAX_FILTER_PIXELS`
@@ -920,10 +1028,7 @@ fn filtered_rect(
         fallback: (rect != clipped).then_some(clipped),
     };
     let on_canvas = IRect::from_rect(&r, canvas).map_or(0, |c| c.area());
-    let max_area = on_canvas
-        .saturating_mul(BLEED_AREA_FACTOR)
-        .clamp(BLEED_MIN_PIXELS, crate::filter::MAX_FILTER_PIXELS)
-        .min(max_layer_bytes / BLEED_BYTES_PER_PIXEL);
+    let max_area = bleed_cap(on_canvas, max_layer_bytes);
     // `clipped` grown by `m` on every side, within `extended`.
     let grow = |m: usize| IRect {
         x0: clipped.x0.saturating_sub(m).max(extended.x0),
@@ -1365,10 +1470,7 @@ impl Renderer<'_> {
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let first = self.stack.is_empty();
         // The very first (base) canvas is always allowed; it is bounded by MAX_PIXELS.
-        if !first
-            && (self.nesting >= MAX_SUBRENDER_NESTING
-                || self.live_bytes.saturating_add(bytes) > self.limits.max_layer_bytes)
-        {
+        if !first && !self.can_isolate(rect) {
             return Ok(None);
         }
         let saved_stack = core::mem::take(&mut self.stack);
@@ -1393,6 +1495,16 @@ impl Renderer<'_> {
         self.stack = saved_stack;
         self.floor = saved_floor;
         result.map(|()| layer)
+    }
+
+    /// Whether the nesting and memory limits allow an isolated sub-render
+    /// over `rect` (see [`render_isolated`](Self::render_isolated)).
+    fn can_isolate(&self, rect: IRect) -> bool {
+        self.nesting < MAX_SUBRENDER_NESTING
+            && self
+                .live_bytes
+                .saturating_add(rect.area().saturating_mul(LAYER_BYTES_PER_PIXEL))
+                <= self.limits.max_layer_bytes
     }
 
     /// Executes a command list on top of the current stack.
@@ -1426,7 +1538,7 @@ impl Renderer<'_> {
                     // Layers count against `max_scene_commands` like draws;
                     // past it, a layer is skipped with its content.
                     match b {
-                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => {
+                        Some(b) if self.take_draw() && self.charge_work(b.rect.area() as u64) => {
                             if let Some(f) = l.filter.as_deref()
                                 && needs_filter_space(&f.transform)
                             {
@@ -1435,7 +1547,7 @@ impl Renderer<'_> {
                                 self.filtered_in_user_space(&commands[at..], l, f, b)?;
                                 skip_depth = 1;
                             } else {
-                                self.push_layer(l, b)?;
+                                self.push_layer(l, b, true)?;
                             }
                         }
                         _ => skip_depth = 1,
@@ -1460,9 +1572,10 @@ impl Renderer<'_> {
     /// with its clip, mask, opacity and blend mode as usual.
     ///
     /// `from` starts at the layer's `PushLayer`. The buffer is the filter
-    /// region within the layer's device rectangle mapped back, scaled down
-    /// to fit [`crate::filter::MAX_FILTER_PIXELS`]; the filter itself keeps
-    /// every budget and fallback of [`apply_filter`](Self::apply_filter).
+    /// region over the visible layer mapped back, with edge bleed and at a
+    /// resolution chosen by [`filter_space_buf`] within the device path's
+    /// area caps; the filter itself keeps every budget and fallback of
+    /// [`apply_filter`](Self::apply_filter).
     fn filtered_in_user_space(
         &mut self,
         from: &[SceneCommand],
@@ -1487,42 +1600,34 @@ impl Renderer<'_> {
             })
             .unwrap_or(from.len());
         let content = from.get(1..end).unwrap_or_default();
-        let plain = LayerCommand {
-            filter: None,
-            ..l.clone()
-        };
         let Some(inv) = inv.filter(|_| sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) else {
             // Degenerate transform: nothing to filter (an empty layer).
-            self.push_layer(&plain, bounds)?;
+            self.push_layer(l, LayerRect::new(bounds.fallback.unwrap_or(bounds.rect)), false)?;
             self.pop_layer();
             return Ok(());
         };
         // Filter space: device → user → scaled. The buffer covers the filter
-        // region where it can reach the layer's device rectangle.
+        // region where it can reach the visible layer, grown towards the
+        // layer's edge bleed within the device path's area cap, so memory
+        // follows the visible area (times the transform's distortion of a
+        // bounding box), never the bleed alone.
+        let clipped = bounds.fallback.unwrap_or(bounds.rect);
         let to_filter = Transform::scale(sx, sy) * inv;
-        let reach = bounds.rect.to_rect().transform(&to_filter);
         let region = f.region.transform(&Transform::scale(sx, sy));
-        let area = region
-            .intersection(&reach)
-            .filter(|r| r.width() >= 0.5 && r.height() >= 0.5);
-        let mut k = 1.0f64;
-        let mut px = None;
-        if let Some(a) = area {
-            let pixels = a.width() as f64 * a.height() as f64;
-            let max = crate::filter::MAX_FILTER_PIXELS as f64;
-            if pixels.is_finite() {
-                k = (pixels / max).sqrt().max(1.0);
-                let s = 1.0 / k as f32;
-                let (x0, y0) = ((a.x0 * s).floor(), (a.y0 * s).floor());
-                let (x1, y1) = ((a.x1 * s).ceil(), (a.y1 * s).ceil());
-                let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-                if w > 0 && h > 0 && w.saturating_mul(h) <= crate::filter::MAX_FILTER_PIXELS {
-                    px = Some((x0, y0, w, h));
-                }
-            }
-        }
-        self.push_layer(&plain, bounds)?;
-        if let Some((x0, y0, w, h)) = px {
+        let reach = |r: IRect| {
+            region
+                .intersection(&r.to_rect().transform(&to_filter))
+                .filter(|r| r.width() >= 0.5 && r.height() >= 0.5)
+        };
+        let (bleed_max, core_max) = (
+            bleed_cap(clipped.area(), self.limits.max_layer_bytes),
+            area_cap(clipped.area()),
+        );
+        let buf = reach(clipped)
+            .and_then(|core| filter_space_buf(core, reach(bounds.rect).unwrap_or(core), bleed_max, core_max));
+        // The filter runs in the buffer: the layer needs no bleed.
+        self.push_layer(l, LayerRect::new(clipped), false)?;
+        if let Some(FilterBuf { x0, y0, w, h, k }) = buf {
             // Device → buffer pixels, and the filter's user → buffer pixels.
             let to_buf = Transform::translate(-x0, -y0) * Transform::scale(1.0 / k, 1.0 / k) * to_filter;
             let rect = IRect {
@@ -1531,27 +1636,30 @@ impl Renderer<'_> {
                 x1: w,
                 y1: h,
             };
-            let moved = prefix_transform(content, &to_buf);
-            let filter = match prefix_transform(&[SceneCommand::PushLayer(l.clone())], &to_buf).pop() {
-                Some(SceneCommand::PushLayer(pl)) => pl.filter,
-                _ => None,
-            };
-            if let Some(filter) = filter
-                && self.charge_work(rect.area())
-                && let Some(mut layer) = self.render_isolated(&moved, rect, rect)?
+            // Copy the content only once the buffer is known to fit.
+            if self.charge_work(rect.area() as u64)
+                && self.can_isolate(rect)
+                && let Some(mut layer) = self.render_isolated(&prefix_transform(content, &to_buf), rect, rect)?
             {
+                // The buffer and its RGBA copy stay counted until drawn, so
+                // the filter's memory budget does not spend them twice.
+                let held = layer.data.len() * 2 + w * h * 4;
+                self.live_bytes += held;
+                let filter = Prefix::new(to_buf).filter(f, 0);
                 self.apply_filter(&mut layer, &filter);
                 let mut rgba = vec![0u8; w * h * 4];
                 to_rgba8(&mut rgba, &layer.data, false);
-                self.recycle(layer.data);
-                if let Some(image) = Pixmap::from_rgba(w as u32, h as u32, rgba) {
-                    let back = to_buf.invert().unwrap_or(Transform::IDENTITY);
-                    self.image(&ImageCommand {
+                drop(layer);
+                let drawn = match Pixmap::from_rgba(w as u32, h as u32, rgba) {
+                    Some(image) => self.image(&ImageCommand {
                         image: Arc::new(image),
-                        transform: back,
+                        transform: to_buf.invert().unwrap_or(Transform::IDENTITY),
                         smooth: true,
-                    })?;
-                }
+                    }),
+                    None => Ok(()),
+                };
+                self.live_bytes -= held;
+                drawn?;
             }
         }
         self.pop_layer();
@@ -1600,8 +1708,7 @@ impl Renderer<'_> {
     /// when they were emitted; they are bounded by their own data.
     /// Spends `units` of pixel work; `false` (and nothing left) when they
     /// do not fit `max_pixel_work`, which drops the rest of the scene.
-    fn charge_work(&mut self, units: usize) -> bool {
-        let units = units as u64;
+    fn charge_work(&mut self, units: u64) -> bool {
         if units > self.work_left {
             self.work_left = 0;
             return false;
@@ -1752,13 +1859,16 @@ impl Renderer<'_> {
         shader: &Shader,
         anti_alias: bool,
     ) -> Result<(), SvgError> {
-        if !self.build_edges(polys, rect) {
+        let Some(edge_work) = self.build_edges(polys, rect) else {
             return Ok(());
-        }
+        };
         let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
             return Ok(());
         };
-        if !self.charge_work(setup.rect.w().saturating_mul(setup.y_end - setup.y_start)) {
+        // The scanned area, plus the edges: a path of many tall edges costs
+        // far more than its bounding box.
+        let area = setup.rect.w().saturating_mul(setup.y_end - setup.y_start) as u64;
+        if !self.charge_work(area.saturating_add(edge_work)) {
             return Ok(());
         }
         let edges = core::mem::take(&mut self.edges);
@@ -1828,10 +1938,14 @@ impl Renderer<'_> {
             .max(1)
     }
 
-    /// Builds the edge list for polygons clipped to `rect`. Returns `false`
-    /// if there is nothing to draw or the edge budget is exceeded.
-    fn build_edges<'p>(&mut self, polys: impl Iterator<Item = &'p [Point]>, rect: IRect) -> bool {
+    /// Builds the edge list for polygons clipped to `rect` and returns its
+    /// work in [`max_pixel_work`](RenderLimits::max_pixel_work) units (see
+    /// [`edge_work`]). `None` if there is nothing to draw or the edge budget
+    /// is exceeded.
+    fn build_edges<'p>(&mut self, polys: impl Iterator<Item = &'p [Point]>, rect: IRect) -> Option<u64> {
         self.edges.clear();
+        // Pixel rows the edges span inside `rect`.
+        let mut rows = 0u64;
         let (left, right) = (rect.x0 as f32, rect.x1 as f32);
         let (top, bottom) = (rect.y0 as f32, rect.y1 as f32);
         for poly in polys {
@@ -1868,16 +1982,21 @@ impl Renderer<'_> {
                     dir,
                     dxdy,
                 });
+                // Both ends are finite, so is the span (`as` saturates).
+                rows = rows.saturating_add((q.y.min(bottom).ceil() - p.y.max(top).floor()) as u64);
                 if self.edges.len() > self.limits.max_path_edges {
                     self.edges.clear();
-                    return false;
+                    return None;
                 }
             }
         }
-        !self.edges.is_empty()
+        (!self.edges.is_empty()).then(|| edge_work(rows, self.edges.len()))
     }
 
-    fn push_layer(&mut self, l: &LayerCommand, bounds: LayerRect) -> Result<(), SvgError> {
+    /// Pushes a layer for `l`, with its filter when `filtered` (a layer
+    /// filtered in filter space pushes it without).
+    fn push_layer(&mut self, l: &LayerCommand, bounds: LayerRect, filtered: bool) -> Result<(), SvgError> {
+        let filter = l.filter.as_ref().filter(|_| filtered);
         let rect = bounds.rect;
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let needs_coverage = l.clip.is_some() || l.mask.is_some();
@@ -1895,7 +2014,7 @@ impl Renderer<'_> {
             let data = self.layer_buf(rect.area() * 4);
             let mut layer = Layer::new(rect, l.opacity, clip, data);
             layer.blend = l.blend;
-            layer.filter = l.filter.clone();
+            layer.filter = filter.cloned();
             layer.fallback = bounds.fallback;
             self.stack.push(Entry::Real(layer));
         } else {
@@ -1903,7 +2022,7 @@ impl Renderer<'_> {
             // each child draw. If even the coverage buffer does not fit, a
             // clipped/masked layer is hidden entirely rather than drawn
             // unclipped (never reveal content that was meant to be hidden).
-            let clip = if l.filter.is_some() {
+            let clip = if filter.is_some() {
                 // A filter needs its own buffer: hide rather than draw unfiltered.
                 Some((rect, Vec::new()))
             } else if !needs_coverage {
@@ -1929,36 +2048,66 @@ impl Renderer<'_> {
     /// averaged down by an integer factor, filtered with a scaled
     /// transform and upsampled), so a filtered element at a large output
     /// size is drawn softer instead of disappearing.
+    ///
+    /// Each attempt costs its filter area times
+    /// [`work_per_pixel`](crate::filter::work_per_pixel) of `max_pixel_work`.
+    /// Attempts get cheaper in order and are charged only what they cost
+    /// beyond the attempts before them; one the remaining budget cannot
+    /// pay for is skipped, so a filter over the budget at full resolution
+    /// degrades to a reduced one, like a filter over its memory limit. Only
+    /// a filter that fits at no resolution is hidden, and spends the rest
+    /// of the budget (which drops the rest of the scene).
     fn apply_filter(&mut self, layer: &mut Layer, filter: &crate::filter::Filter) {
-        let r = layer.rect;
-        if !self.charge_work(r.area().saturating_mul(crate::filter::work_per_pixel(filter))) {
-            // Over the work budget: hidden, like a filter over its limits.
-            layer.data.fill(0);
-            return;
-        }
+        let per = crate::filter::work_per_pixel(filter);
+        let cost =
+            |r: IRect, k: usize| (r.w().div_ceil(k).saturating_mul(r.h().div_ceil(k)).saturating_mul(per)) as u64;
+        let mut charged = 0u64;
         let stop = crate::filter::Stop(self.cancel);
-        if self.try_filter(layer, filter, 1) {
+        if self.afford(&mut charged, cost(layer.rect, 1)) && self.try_filter(layer, filter, 1) {
             return;
         }
         if let Some(clipped) = layer.fallback.take()
             && !stop.hit()
             && crop_layer(layer, clipped)
+            && self.afford(&mut charged, cost(clipped, 1))
             && self.try_filter(layer, filter, 1)
         {
             return;
         }
         let area = layer.rect.area() as f64;
         let mut k = ((area / crate::filter::MAX_FILTER_PIXELS as f64).sqrt().ceil() as usize).max(2);
-        for _ in 0..3 {
-            if stop.hit() {
+        let mut tries = 0;
+        // Up to three attempts, over at most four halvings of resolution.
+        for _ in 0..4 {
+            if stop.hit() || tries == 3 {
                 break;
             }
-            if self.try_filter(layer, filter, k) {
-                return;
+            if self.afford(&mut charged, cost(layer.rect, k)) {
+                tries += 1;
+                if self.try_filter(layer, filter, k) {
+                    return;
+                }
             }
             k *= 2;
         }
+        if charged == 0 {
+            // No resolution fits the budget: hidden, and the budget spent.
+            self.work_left = 0;
+        }
         layer.data.fill(0);
+    }
+
+    /// Raises what a filter has paid, `charged`, to `units`: `false` (and
+    /// nothing spent) if the remaining work budget cannot pay the
+    /// difference.
+    fn afford(&mut self, charged: &mut u64, units: u64) -> bool {
+        let extra = units.saturating_sub(*charged);
+        if extra > self.work_left {
+            return false;
+        }
+        self.work_left -= extra;
+        *charged = (*charged).max(units);
+        true
     }
 
     /// One filter attempt at `1/k` resolution; `false` if it could not run
@@ -2102,11 +2251,14 @@ impl Renderer<'_> {
         }
         match self.stack.pop() {
             Some(Entry::Real(mut layer)) => {
-                self.live_bytes -= layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
+                // Still counted while its filter runs (the filter's memory
+                // budget is what the other layers leave).
+                let held = layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
                 self.real_layers -= 1;
                 if let Some(filter) = layer.filter.take() {
                     self.apply_filter(&mut layer, &filter);
                 }
+                self.live_bytes -= held;
                 let r = layer.rect;
                 let bands = self.bands(r.h(), r.w(), 0);
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
@@ -2155,7 +2307,7 @@ impl Renderer<'_> {
             let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
                 continue;
             };
-            if !self.charge_work(sb.area()) {
+            if !self.charge_work(sb.area() as u64) {
                 break;
             }
             let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
@@ -2173,10 +2325,13 @@ impl Renderer<'_> {
             ) else {
                 continue;
             };
-            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
+            let Some(edge_work) = self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) else {
                 continue;
-            }
+            };
             drop(polys);
+            if !self.charge_work(edge_work) {
+                break;
+            }
             // A shape with its own clip contributes only inside it. Children
             // usually share one clip, so the last mask is reused when it
             // covers this shape.
@@ -2286,6 +2441,19 @@ fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
             *run = (a, b);
         }
     }
+}
+
+/// Work of scanning `n` edges spanning `rows` pixel rows in all, in
+/// [`max_pixel_work`](RenderLimits::max_pixel_work) units: every edge is a
+/// crossing on each sub-scanline it spans, kept in order by an insertion
+/// sort while edges stay parallel (about one unit each, measured) and by a
+/// full sort when they cross, whose cost per crossing grows with
+/// `log2(n)`: about 4 units at 50 000 crossing edges. The weight follows
+/// the crossing case, so a path of many tall edges can never cost more
+/// time than it is charged.
+fn edge_work(rows: u64, n: usize) -> u64 {
+    let weight = u64::from(n.max(1).ilog2().div_ceil(4)).max(1);
+    rows.saturating_mul(SUBSAMPLES as u64).saturating_mul(weight)
 }
 
 /// Scan-converts `edges` within `rect`, calling `emit(y, x0, coverage_row)`
@@ -3047,75 +3215,156 @@ const MAX_CACHED_TILES: usize = 64;
 
 /// Returns `commands` with `extra` prepended to every user→device transform
 /// (draws, clip shapes, mask regions and mask content, recursively).
+///
+/// The copy is depth-bounded, so a hand-built scene nested arbitrarily deep
+/// cannot overflow the stack: content the rasterizer would never render
+/// (masks and `feImage` content past [`MAX_SUBRENDER_NESTING`] sub-renders,
+/// nested masks past the same depth, clips past [`MAX_CLIP_NESTING`]) is
+/// replaced by an empty mask, image or clip, which renders exactly as the
+/// dropped content did: fully masked, transparent or fully clipped. Clips
+/// shared through an [`Arc`] stay shared in the copy.
 pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
-    fn clip(c: &ClipPath, e: &Transform) -> ClipPath {
-        ClipPath {
-            shapes: c
-                .shapes
-                .iter()
-                .map(|s| ClipShape {
-                    transform: *e * s.transform,
-                    clip: s.clip.as_ref().map(|n| Arc::new(clip(n, e))),
-                    ..s.clone()
-                })
-                .collect(),
-            clip: c.clip.as_ref().map(|n| Box::new(clip(n, e))),
+    Prefix::new(*extra).commands(commands, 0)
+}
+
+/// State of one [`prefix_transform`] copy.
+struct Prefix {
+    extra: Transform,
+    /// Copies of shared clips, by source address and clip depth (the
+    /// sources outlive the copy, so an address cannot be reused).
+    shared: HashMap<(usize, usize), Arc<ClipPath>>,
+}
+
+impl Prefix {
+    fn new(extra: Transform) -> Prefix {
+        Prefix {
+            extra,
+            shared: HashMap::new(),
         }
     }
-    fn mask(m: &Mask, e: &Transform) -> Mask {
+
+    /// Copies `commands`, run `sub` sub-renders below the copy's root.
+    fn commands(&mut self, commands: &[SceneCommand], sub: usize) -> Vec<SceneCommand> {
+        let e = self.extra;
+        commands
+            .iter()
+            .map(|c| match c {
+                SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
+                    transform: e * f.transform,
+                    ..f.clone()
+                }),
+                SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
+                    transform: e * s.transform,
+                    ..s.clone()
+                }),
+                SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
+                    transform: e * i.transform,
+                    ..i.clone()
+                }),
+                SceneCommand::PushLayer(l) => SceneCommand::PushLayer(self.layer(l, sub)),
+                other => other.clone(),
+            })
+            .collect()
+    }
+
+    /// Copies a layer, field by field: cloning it whole would copy its
+    /// mask (however deep) only to replace it.
+    fn layer(&mut self, l: &LayerCommand, sub: usize) -> LayerCommand {
+        LayerCommand {
+            opacity: l.opacity,
+            clip: l.clip.as_ref().map(|c| self.clip(c, 0)),
+            mask: l.mask.as_ref().map(|m| Box::new(self.mask(m, sub, 0))),
+            blend: l.blend,
+            filter: l.filter.as_ref().map(|f| Box::new(self.filter(f, sub))),
+        }
+    }
+
+    /// Copies a filter whose layer runs `sub` sub-renders deep.
+    fn filter(&mut self, f: &crate::filter::Filter, sub: usize) -> crate::filter::Filter {
+        use crate::filter::{FilterKind, FilterPrimitive};
+        crate::filter::Filter {
+            region: f.region,
+            transform: self.extra * f.transform,
+            primitives: f
+                .primitives
+                .iter()
+                .map(|p| FilterPrimitive {
+                    kind: match &p.kind {
+                        FilterKind::Image { commands } => FilterKind::Image {
+                            commands: if sub < MAX_SUBRENDER_NESTING {
+                                self.commands(commands, sub + 1)
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                        other => other.clone(),
+                    },
+                    subregion: p.subregion,
+                    linear_rgb: p.linear_rgb,
+                })
+                .collect(),
+        }
+    }
+
+    /// Copies a clip at clip nesting `depth` (see [`Renderer::clip_mask`]).
+    fn clip(&mut self, c: &ClipPath, depth: usize) -> ClipPath {
+        ClipPath {
+            shapes: c.shapes.iter().map(|s| self.shape(s, depth)).collect(),
+            clip: c.clip.as_ref().map(|n| {
+                Box::new(if depth < MAX_CLIP_NESTING {
+                    self.clip(n, depth + 1)
+                } else {
+                    // Past the limit a nested clip hides everything.
+                    ClipPath::default()
+                })
+            }),
+        }
+    }
+
+    /// Copies a clip shape whose clip has nesting `depth`.
+    fn shape(&mut self, s: &ClipShape, depth: usize) -> ClipShape {
+        let clip = s.clip.as_ref().map(|n| {
+            if depth >= MAX_CLIP_NESTING {
+                // Past the limit the shape is skipped: an empty own clip
+                // keeps it contributing nothing.
+                return Arc::new(ClipPath::default());
+            }
+            let key = (Arc::as_ptr(n) as usize, depth);
+            if let Some(done) = self.shared.get(&key) {
+                return Arc::clone(done);
+            }
+            let copy = Arc::new(self.clip(n, depth + 1));
+            self.shared.insert(key, Arc::clone(&copy));
+            copy
+        });
+        ClipShape {
+            transform: self.extra * s.transform,
+            clip,
+            ..s.clone()
+        }
+    }
+
+    /// Copies a mask whose content runs `sub` sub-renders deep, `chain`
+    /// links down a chain of nested masks (see [`Renderer::mask_values`]).
+    fn mask(&mut self, m: &Mask, sub: usize, chain: usize) -> Mask {
+        if sub >= MAX_SUBRENDER_NESTING || chain >= MAX_SUBRENDER_NESTING {
+            // Never rendered: fully masked, like the empty mask.
+            return Mask {
+                kind: m.kind,
+                region: None,
+                commands: Vec::new(),
+                mask: None,
+                linear_rgb: m.linear_rgb,
+            };
+        }
         Mask {
             kind: m.kind,
-            region: m.region.as_ref().map(|r| ClipShape {
-                transform: *e * r.transform,
-                ..r.clone()
-            }),
-            commands: prefix_transform(&m.commands, e),
-            mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+            region: m.region.as_ref().map(|r| self.shape(r, 0)),
+            commands: self.commands(&m.commands, sub + 1),
+            mask: m.mask.as_ref().map(|n| Box::new(self.mask(n, sub, chain + 1))),
             linear_rgb: m.linear_rgb,
         }
     }
-    commands
-        .iter()
-        .map(|c| match c {
-            SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
-                transform: *extra * f.transform,
-                ..f.clone()
-            }),
-            SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
-                transform: *extra * s.transform,
-                ..s.clone()
-            }),
-            SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
-                transform: *extra * i.transform,
-                ..i.clone()
-            }),
-            SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
-                filter: l.filter.as_ref().map(|f| {
-                    Box::new(crate::filter::Filter {
-                        transform: *extra * f.transform,
-                        primitives: f
-                            .primitives
-                            .iter()
-                            .map(|p| match &p.kind {
-                                crate::filter::FilterKind::Image { commands } => crate::filter::FilterPrimitive {
-                                    kind: crate::filter::FilterKind::Image {
-                                        commands: prefix_transform(commands, extra),
-                                    },
-                                    ..p.clone()
-                                },
-                                _ => p.clone(),
-                            })
-                            .collect(),
-                        ..(**f).clone()
-                    })
-                }),
-                clip: l.clip.as_ref().map(|c| clip(c, extra)),
-                mask: l.mask.as_ref().map(|m| Box::new(mask(m, extra))),
-                ..l.clone()
-            }),
-            other => other.clone(),
-        })
-        .collect()
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
@@ -3453,7 +3702,7 @@ mod tests {
             y1: h,
         };
         let mut out = vec![0f32; w * h];
-        if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
+        if r.build_edges(polys.iter().map(Vec::as_slice), rect).is_some() {
             let mut edges = r.edges.clone();
             scan(
                 &mut edges,
@@ -3556,6 +3805,222 @@ mod tests {
 
 /// Kani model-checking proofs (`cargo kani`): exhaustive over all inputs
 /// within the stated bounds. See `docs/verification.md`.
+/// Phase 19 audit fixes (see also `tests/phase19_raster.rs`).
+#[cfg(test)]
+mod phase19 {
+    use super::*;
+
+    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Arc<Path> {
+        Arc::new(Path::rect(x0, y0, x1 - x0, y1 - y0, 0.0, 0.0))
+    }
+
+    fn fill(path: &Arc<Path>, c: Color) -> SceneCommand {
+        SceneCommand::Fill(FillCommand::new(
+            Arc::clone(path),
+            Transform::IDENTITY,
+            Paint::Solid(c),
+            FillRule::NonZero,
+        ))
+    }
+
+    /// A layer masked `depth` masks deep (through mask content), each
+    /// mask also chained to a nested mask `depth` long.
+    fn masked(depth: usize, path: &Arc<Path>) -> LayerCommand {
+        let leaf = || Mask::new(MaskKind::Alpha, vec![fill(path, Color::WHITE)]);
+        let chain = |n: usize| {
+            let mut m = leaf();
+            for _ in 0..n {
+                let mut outer = leaf();
+                outer.mask = Some(Box::new(m));
+                m = outer;
+            }
+            m
+        };
+        let mut m = chain(depth.min(12));
+        for _ in 0..depth {
+            let mut l = LayerCommand::new(1.0);
+            l.mask = Some(Box::new(m));
+            m = Mask::new(
+                MaskKind::Alpha,
+                vec![
+                    SceneCommand::PushLayer(l),
+                    fill(path, Color::WHITE),
+                    SceneCommand::PopLayer,
+                ],
+            );
+            m.mask = Some(Box::new(chain(depth.min(12))));
+        }
+        let mut l = LayerCommand::new(1.0);
+        l.mask = Some(Box::new(m));
+        l
+    }
+
+    /// A layer clipped by a clip chain and a shape-clip chain `depth` deep.
+    fn clipped(depth: usize, path: &Arc<Path>) -> LayerCommand {
+        let shape = || ClipShape::new(Arc::clone(path), Transform::IDENTITY, FillRule::NonZero);
+        let mut c = ClipPath::new(vec![shape()]);
+        for _ in 0..depth {
+            let mut s = shape();
+            s.clip = Some(Arc::new(c.clone()));
+            c = ClipPath::new(vec![s, shape()]);
+            c.clip = Some(Box::new(ClipPath::new(vec![shape()])));
+        }
+        let mut l = LayerCommand::new(1.0);
+        l.clip = Some(c);
+        l
+    }
+
+    /// The depth of the deepest mask reached through layers in mask content.
+    fn mask_depth(commands: &[SceneCommand]) -> usize {
+        let mut depth = 0;
+        let mut next = commands.iter().find_map(|c| match c {
+            SceneCommand::PushLayer(l) => l.mask.as_deref(),
+            _ => None,
+        });
+        while let Some(m) = next {
+            depth += 1;
+            next = m.commands.iter().find_map(|c| match c {
+                SceneCommand::PushLayer(l) => l.mask.as_deref(),
+                _ => None,
+            });
+        }
+        depth
+    }
+
+    /// N6: the filter-space buffer always fits its cap (the rounded
+    /// reduced-resolution buffer used to land just over it, and the element
+    /// vanished), covers the visible area, and keeps full resolution when
+    /// the visible area fits.
+    #[test]
+    fn filter_space_buf_fits_and_covers() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| Rect { x0, y0, x1, y1 };
+        let check = |core: Rect, reach: Rect, bleed: usize, cap: usize| {
+            let b = filter_space_buf(core, reach, bleed, cap).expect("a buffer");
+            assert!(b.w * b.h <= cap.max(bleed), "{b:?} over {cap}");
+            assert!(b.x0 * b.k <= f64::from(core.x0) + 1e-3 && b.y0 * b.k <= f64::from(core.y0) + 1e-3);
+            assert!((b.x0 + b.w as f64) * b.k >= f64::from(core.x1) - 1e-3);
+            assert!((b.y0 + b.h as f64) * b.k >= f64::from(core.y1) - 1e-3);
+            b
+        };
+        // `rot10.svg` at 4096²: a full canvas rotated by 10° (a 4744² box in
+        // filter space), larger than `MAX_FILTER_PIXELS`.
+        let core = rect(-324.0, -324.0, 4420.0, 4420.0);
+        let reach = core.outset(4096.0);
+        let max = crate::filter::MAX_FILTER_PIXELS;
+        let b = check(core, reach, max / 2, max);
+        assert!(b.k > 1.0 && b.k < 1.25, "{b:?}");
+        // A visible area that fits keeps full resolution and the margin.
+        let b = check(
+            rect(0.0, 0.0, 300.0, 200.0),
+            rect(-1e4, -1e4, 1e4, 1e4),
+            1 << 18,
+            1 << 20,
+        );
+        assert_eq!(b.k, 1.0);
+        assert!(b.x0 <= -MIN_FILTER_SPACE_MARGIN as f64);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as f32
+        };
+        for _ in 0..if cfg!(miri) { 20 } else { 2000 } {
+            let (x, y) = (next(20_000) - 10_000.0, next(20_000) - 10_000.0);
+            let core = rect(x, y, x + 0.5 + next(30_000), y + 0.5 + next(30_000));
+            let reach = core.outset(next(5000));
+            let cap = (1usize << 10) + next(1 << 24) as usize;
+            check(core, reach, cap / (1 + next(8) as usize), cap);
+        }
+    }
+
+    /// N11: a filter over the remaining work budget at full resolution runs
+    /// at reduced resolution instead of vanishing.
+    #[test]
+    fn filter_over_the_work_budget_degrades() {
+        let kernel = vec!["1"; 225].join(" ");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f" x="0" y="0" width="1" height="1"><feConvolveMatrix order="15" kernelMatrix="{kernel}"/></filter><rect width="100" height="100" fill="red" filter="url(#f)"/></svg>"#
+        );
+        let size = if cfg!(miri) { 24 } else { 128 };
+        let scene = crate::SvgDocument::parse(&svg)
+            .unwrap()
+            .flatten(size, size, Color::TRANSPARENT);
+        let per = scene
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                SceneCommand::PushLayer(l) => l.filter.as_deref().map(crate::filter::work_per_pixel),
+                _ => None,
+            })
+            .unwrap() as u64;
+        assert!(per >= 64, "a 15×15 convolution weighs {per}");
+        let area = u64::from(size * size);
+        let render = |work: u64| {
+            let opts = RasterOptions::default().limits(RenderLimits::default().max_pixel_work(work));
+            render_scene_with_options(&scene, &opts).unwrap()
+        };
+        let centre = |p: &Pixmap| p.pixel(size / 2, size / 2).unwrap();
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(centre(&render(u64::MAX)), red);
+        // The layer and the fill cost a few times the area; the filter at
+        // full resolution `per` times it, at half resolution a quarter.
+        let p = render(area * (per / 2 + 8));
+        assert_eq!(centre(&p), red, "half the full filter cost");
+    }
+
+    /// N3: edge work follows the measured scan cost. 100 000 full-height
+    /// edges at 1024 rows take ~2 s and fit the default budget (2³², ~10 s);
+    /// 400 000 (9 s) and the 4M-edge projection (~6 min) do not.
+    #[test]
+    fn edge_work_tracks_scan_cost() {
+        let default = RenderLimits::default().max_pixel_work;
+        assert!(edge_work(100_000 * 1024, 100_000) < default);
+        assert!(edge_work(400_000 * 1024, 400_000) > default);
+        assert!(edge_work(4_000_000 * 4096, 4_000_000) > default * 16);
+        assert_eq!(edge_work(64, 4), 64 * SUBSAMPLES as u64);
+        assert_eq!(edge_work(0, 0), 0);
+        assert_eq!(edge_work(u64::MAX, usize::MAX), u64::MAX);
+    }
+
+    /// N8: the depth-bounded copy renders exactly like the original, which
+    /// shows the dropped content was never drawn (or drawn as "hidden").
+    #[test]
+    fn bounded_prefix_copy_renders_the_same() {
+        let path = square(4.0, 4.0, 28.0, 28.0);
+        let depths: &[usize] = if cfg!(miri) {
+            &[2, 9]
+        } else {
+            &[0, 2, 6, 7, 8, 9, 12, 40]
+        };
+        for &depth in depths {
+            for layer in [masked(depth, &path), clipped(depth, &path)] {
+                let commands = vec![
+                    SceneCommand::PushLayer(layer),
+                    fill(&path, Color::rgb(200, 10, 10)),
+                    SceneCommand::PopLayer,
+                ];
+                let copy = prefix_transform(&commands, &Transform::IDENTITY);
+                let a = render_scene(&VectorScene::new(32, 32, commands), 0.25);
+                let b = render_scene(&VectorScene::new(32, 32, copy), 0.25);
+                assert!(a.data() == b.data(), "depth {depth}");
+            }
+        }
+    }
+
+    /// N8: a mask nested far past the sub-render limit is copied only as
+    /// deep as the rasterizer renders (the original overflowed the stack).
+    #[test]
+    fn deep_mask_copy_is_bounded() {
+        let path = square(2.0, 2.0, 20.0, 20.0);
+        let depth = if cfg!(miri) { 200 } else { 1000 };
+        let commands = vec![SceneCommand::PushLayer(masked(depth, &path)), SceneCommand::PopLayer];
+        assert_eq!(mask_depth(&commands), depth + 1);
+        let copy = prefix_transform(&commands, &Transform::scale(2.0, 2.0));
+        assert!(mask_depth(&copy) <= MAX_SUBRENDER_NESTING + 1, "{}", mask_depth(&copy));
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
