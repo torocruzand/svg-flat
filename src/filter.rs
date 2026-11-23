@@ -543,31 +543,175 @@ impl PxRect {
     }
 }
 
-/// Estimated work per filter-area pixel, in `RenderLimits::max_pixel_work`
-/// units (one unit ≈ one pixel blended once): buffer conversions plus a
-/// weight per primitive the output depends on, from measured kernel costs.
-pub(crate) fn work_per_pixel(filter: &Filter) -> usize {
-    let weight = |k: &FilterKind| -> usize {
-        match k {
-            FilterKind::ConvolveMatrix { order_x, order_y, .. } => {
-                (order_x.min(&MAX_KERNEL) * order_y.min(&MAX_KERNEL)).div_ceil(2).max(1)
-            }
-            FilterKind::Turbulence { octaves, .. } => 4 + 8 * (*octaves).min(MAX_OCTAVES) as usize,
-            FilterKind::DiffuseLighting { .. } | FilterKind::SpecularLighting { .. } => 12,
-            FilterKind::GaussianBlur { .. } | FilterKind::DropShadow { .. } | FilterKind::Morphology { .. } => 6,
-            FilterKind::DisplacementMap { .. } | FilterKind::Composite { .. } | FilterKind::Blend { .. } => 2,
-            FilterKind::Merge { inputs } => inputs.len().clamp(1, MAX_PRIMITIVES),
-            _ => 1,
+/// Work units of one colour-space conversion of a buffer (three `powf` per
+/// pixel, ~9.5 ns): charged per input read in another space.
+const CONVERSION_WORK: usize = 4;
+
+/// The user → device axis scales of a filter transform, if usable.
+fn axis_scales(t: &Transform) -> Option<(f32, f32)> {
+    let sx = (t.a * t.a + t.b * t.b).sqrt() as f32;
+    let sy = (t.c * t.c + t.d * t.d).sqrt() as f32;
+    (sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0).then_some((sx, sy))
+}
+
+/// Work per pixel of one blur pass along an axis with device standard
+/// deviation `sd`, matching [`blur`]: none when the pass is skipped, the
+/// exact kernel's taps below 2, and three running-sum boxes (constant in
+/// the radius) above.
+fn blur_axis_work(sd: f32) -> usize {
+    if !sd.is_finite() || sd <= 0.0 {
+        0
+    } else if sd < 2.0 {
+        let taps = 2 * (sd * 3.0).ceil() as usize + 1;
+        1 + taps.div_ceil(4)
+    } else {
+        4
+    }
+}
+
+/// Work per pixel of a whole blur (the input copy plus both passes).
+fn blur_work(sdx: f32, sdy: f32, (sx, sy): (f32, f32)) -> usize {
+    1 + blur_axis_work(sdx * sx) + blur_axis_work(sdy * sy)
+}
+
+/// Work per pixel of one primitive's own kernel, in
+/// `RenderLimits::max_pixel_work` units (one unit ≈ 2.3 ns, so that the
+/// default 2³² is about ten seconds). Measured per primitive in a chain by
+/// `calibrate::table` (release, Apple Silicon); see its table for the ns
+/// figures behind each weight.
+fn primitive_work(kind: &FilterKind, scales: (f32, f32)) -> usize {
+    match kind {
+        // Order² taps at ~1.05 ns each, plus the output pass.
+        FilterKind::ConvolveMatrix { order_x, order_y, .. } => {
+            (order_x.min(&MAX_KERNEL) * order_y.min(&MAX_KERNEL)).div_ceil(2) + 2
         }
+        // ~8 units per octave and channel set, ~3 for the setup.
+        FilterKind::Turbulence { octaves, .. } => 4 + 8 * (*octaves).min(MAX_OCTAVES) as usize,
+        // A normal and a dot per pixel; specular adds a `powf`, a spot
+        // light another one.
+        FilterKind::DiffuseLighting { light, .. } | FilterKind::SpecularLighting { light, .. } => {
+            let base = if matches!(kind, FilterKind::SpecularLighting { .. }) {
+                10
+            } else {
+                6
+            };
+            base + if matches!(light, LightSource::Spot { .. }) {
+                3
+            } else {
+                0
+            }
+        }
+        FilterKind::GaussianBlur {
+            std_dev_x, std_dev_y, ..
+        } => blur_work(*std_dev_x, *std_dev_y, scales),
+        // The blur plus the tint, offset and composite passes.
+        FilterKind::DropShadow {
+            std_dev_x, std_dev_y, ..
+        } => blur_work(*std_dev_x, *std_dev_y, scales) + 3,
+        // A monotone deque per channel and axis: constant in the radius
+        // (`morph_line`), ~29 ns at 1024². Disabled radii copy the input.
+        FilterKind::Morphology { rx, ry, .. } => {
+            let (rx, ry) = ((rx * scales.0).round(), (ry * scales.1).round());
+            if rx < 0.0 || ry < 0.0 || (rx == 0.0 && ry == 0.0) || !rx.is_finite() || !ry.is_finite() {
+                1
+            } else {
+                13
+            }
+        }
+        // Unpremultiply, four channel functions and repremultiply: ~7 ns
+        // with linear or identity functions, ~1 unit more per gamma
+        // channel (`powf`, plus one for the first) and per two table
+        // lookups.
+        FilterKind::ComponentTransfer { funcs, .. } => {
+            let gamma = funcs.iter().filter(|f| matches!(f, TransferFn::Gamma { .. })).count();
+            let table = funcs
+                .iter()
+                .filter(|f| matches!(f, TransferFn::Table(_) | TransferFn::Discrete(_)))
+                .count();
+            3 + gamma + usize::from(gamma > 0) + table.div_ceil(2)
+        }
+        FilterKind::Composite { op, .. } => {
+            if matches!(op, CompositeOp::Arithmetic { .. }) {
+                3
+            } else {
+                2
+            }
+        }
+        // Non-separable modes go through luminosity and saturation.
+        FilterKind::Blend { mode, .. } => {
+            if matches!(
+                mode,
+                BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
+            ) {
+                4
+            } else {
+                3
+            }
+        }
+        // One composite pass per input (the parser keeps 256; a built
+        // scene may hold more, and each is still a pass).
+        FilterKind::Merge { inputs } => inputs.len().max(1).saturating_mul(2),
+        // A gather from anywhere in the source.
+        FilterKind::DisplacementMap { .. } => 2,
+        // One copy or fill pass.
+        FilterKind::ColorMatrix { .. }
+        | FilterKind::Offset { .. }
+        | FilterKind::Flood { .. }
+        | FilterKind::Tile { .. }
+        | FilterKind::Image { .. }
+        | FilterKind::Unsupported => 1,
+    }
+}
+
+/// Colour-space conversions primitive `i` performs: one per input whose
+/// colour space differs from the primitive's (an input read twice is
+/// converted twice), plus the displacement map converted back to sRGB and
+/// an `feImage` converted from sRGB.
+fn conversions(filter: &Filter, i: usize) -> usize {
+    let Some(prim) = filter.primitives.get(i) else {
+        return 0;
     };
+    let lin = prim.linear_rgb;
+    let mut n = prim
+        .kind
+        .inputs()
+        .iter()
+        .filter(|input| match input {
+            FilterInput::SourceGraphic => lin,
+            // No colour: the same in either space.
+            FilterInput::SourceAlpha => false,
+            // A missing result is a fresh transparent buffer.
+            FilterInput::Result(j) => *j < i && filter.primitives.get(*j).is_some_and(|p| p.linear_rgb != lin),
+        })
+        .count();
+    if lin && matches!(prim.kind, FilterKind::DisplacementMap { .. } | FilterKind::Image { .. }) {
+        n += 1;
+    }
+    n
+}
+
+/// Estimated work per filter-area pixel, in `RenderLimits::max_pixel_work`
+/// units (one unit ≈ 2.3 ns, one pixel blended once): a base for the
+/// buffer setup and copies, each primitive the output depends on weighted
+/// by its kernel ([`primitive_work`]), and every colour-space conversion
+/// between primitives and of the output.
+pub(crate) fn work_per_pixel(filter: &Filter) -> usize {
+    let scales = axis_scales(&filter.transform).unwrap_or((1.0, 1.0));
     let needed = needed_primitives(filter);
-    4 + filter
+    let output = filter.primitives.last().is_some_and(|p| p.linear_rgb);
+    let mut work = 4 + if output { CONVERSION_WORK } else { 0 };
+    for (i, (p, _)) in filter
         .primitives
         .iter()
         .zip(needed)
-        .filter(|(_, n)| *n)
-        .map(|(p, _)| weight(&p.kind))
-        .sum::<usize>()
+        .enumerate()
+        .filter(|(_, (_, n))| *n)
+    {
+        work = work
+            .saturating_add(primitive_work(&p.kind, scales))
+            .saturating_add(CONVERSION_WORK * conversions(filter, i));
+    }
+    work
 }
 
 /// Which primitives the output depends on: the last one and, walking back,
@@ -611,11 +755,7 @@ pub(crate) fn apply(
         return None;
     }
     let t = filter.transform;
-    let sx = (t.a * t.a + t.b * t.b).sqrt() as f32;
-    let sy = (t.c * t.c + t.d * t.d).sqrt() as f32;
-    if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
-        return None;
-    }
+    let (sx, sy) = axis_scales(&t)?;
     let to_px = |r: &Rect| -> PxRect {
         let d = r.transform(&t);
         let c = |v: f32, hi: usize| -> usize { (v.clamp_safe(0.0, hi as f32)) as usize };
@@ -1863,9 +2003,434 @@ mod tests {
     }
 
     #[test]
+    fn work_counts_kernels_and_conversions() {
+        let r = Rect::from_xywh(0.0, 0.0, 10.0, 10.0);
+        let p = |kind: FilterKind, lin: bool| FilterPrimitive {
+            kind,
+            subregion: r,
+            linear_rgb: lin,
+        };
+        let f = |prims: Vec<FilterPrimitive>| Filter::new(r, Transform::IDENTITY, prims);
+        let sg = FilterInput::SourceGraphic;
+        let offset = |input| FilterKind::Offset {
+            input,
+            dx: 0.0,
+            dy: 0.0,
+        };
+        // Base 4 plus a copy; reading the sRGB source in linearRGB and
+        // converting the output back cost one conversion each.
+        assert_eq!(work_per_pixel(&f(vec![p(offset(sg), false)])), 5);
+        assert_eq!(work_per_pixel(&f(vec![p(offset(sg), true)])), 5 + 2 * CONVERSION_WORK);
+        // SourceAlpha has no colour to convert.
+        assert_eq!(
+            work_per_pixel(&f(vec![p(offset(FilterInput::SourceAlpha), true)])),
+            5 + CONVERSION_WORK
+        );
+        // Alternating spaces convert at every step.
+        let chain = |alt: bool| {
+            f((0..4)
+                .map(|i| {
+                    let input = if i == 0 { sg } else { FilterInput::Result(i - 1) };
+                    p(offset(input), alt && i % 2 == 1)
+                })
+                .collect())
+        };
+        assert_eq!(work_per_pixel(&chain(false)), 8);
+        assert_eq!(work_per_pixel(&chain(true)), 8 + 3 * CONVERSION_WORK + CONVERSION_WORK);
+        // Each merge input is a pass, beyond the parser's 256 too.
+        let merge = |n: usize| work_per_pixel(&f(vec![p(FilterKind::Merge { inputs: vec![sg; n] }, false)]));
+        assert_eq!(merge(1000), 4 + 2000);
+        // Gamma channels cost more than identity ones.
+        let id = TransferFn::Identity;
+        let g = TransferFn::Gamma {
+            amplitude: 1.0,
+            exponent: 0.5,
+            offset: 0.0,
+        };
+        let ct = |funcs| work_per_pixel(&f(vec![p(FilterKind::ComponentTransfer { input: sg, funcs }, false)]));
+        assert_eq!(ct([id.clone(), id.clone(), id.clone(), id]), 4 + 3);
+        assert_eq!(ct([g.clone(), g.clone(), g.clone(), g]), 4 + 3 + 4 + 1);
+    }
+
+    #[test]
+    fn blur_work_follows_the_device_kernel() {
+        // Skipped passes cost nothing; the exact kernel grows with its taps
+        // up to the box blur's constant cost.
+        assert_eq!(blur_axis_work(0.0), 0);
+        assert_eq!(blur_axis_work(f32::NAN), 0);
+        assert_eq!(blur_axis_work(-1.0), 0);
+        assert_eq!(blur_axis_work(0.3), 2);
+        assert_eq!(blur_axis_work(1.9), 5);
+        assert_eq!(blur_axis_work(2.0), 4);
+        assert_eq!(blur_axis_work(f32::INFINITY), 0);
+        // A deviation of 1 user unit is 4 device pixels at scale 4.
+        assert_eq!(blur_work(1.0, 1.0, (4.0, 4.0)), 1 + 4 + 4);
+        assert_eq!(blur_work(1.0, 0.0, (0.25, 1.0)), 1 + 2);
+    }
+
+    #[test]
     fn color_space_roundtrip() {
         for v in [0.0, 0.01, 0.2, 0.5, 0.9, 1.0] {
             assert!((linear_to_srgb(srgb_to_linear(v)) - v).abs() < 1e-4);
+        }
+    }
+}
+
+/// Calibration of [`primitive_work`] and [`CONVERSION_WORK`]: times each
+/// primitive kind in a chain of 9 against a chain of 1 (so the fixed costs
+/// cancel), in one colour space and alternating, and prints measured units
+/// over charged units. Run it in release after changing a kernel:
+///
+/// ```sh
+/// cargo test --release --lib filter::calibrate -- --ignored --nocapture
+/// CALIBRATE_SIZE=1024 cargo test --release --lib filter::calibrate -- --ignored --nocapture
+/// ```
+///
+/// At the weights' introduction (Apple Silicon, 384² and 1024²) every
+/// ratio was between 0.4 and 1.1: no primitive is charged below its cost,
+/// the cheap copies (offset, tile, displacement) are charged up to 2×.
+#[cfg(test)]
+mod calibrate {
+    use super::*;
+
+    type Make = Box<dyn Fn(FilterInput) -> FilterKind>;
+
+    fn time(f: &Filter, src: &Buf) -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            assert!(apply(f, src, &[], (0.0, 0.0), usize::MAX, Stop::default()).is_some());
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best * 1e9 / (src.w * src.h) as f64
+    }
+
+    #[test]
+    #[ignore = "timing table: cargo test --release --lib filter::calibrate -- --ignored --nocapture"]
+    fn table() {
+        let n: usize = std::env::var("CALIBRATE_SIZE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(384);
+        let s = n as f32;
+        let region = Rect::from_xywh(0.0, 0.0, s, s);
+        let mut src = Buf::new(n, n, false);
+        for (i, p) in src.px.iter_mut().enumerate() {
+            let (x, y) = ((i % n) as f32 / s, (i / n) as f32 / s);
+            let a = 0.3 + 0.7 * ((x * 7.0 + y * 3.0).sin() * 0.5 + 0.5);
+            *p = [x * a, y * a, (1.0 - x) * a, a];
+        }
+        let gamma = TransferFn::Gamma {
+            amplitude: 1.0,
+            exponent: 0.7,
+            offset: 0.0,
+        };
+        let lin = TransferFn::Linear {
+            slope: 0.9,
+            intercept: 0.05,
+        };
+        let table = TransferFn::Table(vec![0.0, 0.3, 0.8, 1.0]);
+        let id = TransferFn::Identity;
+        let ct = |f: [TransferFn; 4]| -> Make {
+            Box::new(move |input| FilterKind::ComponentTransfer {
+                input,
+                funcs: f.clone(),
+            })
+        };
+        let conv = |o: usize| -> Make {
+            Box::new(move |input| FilterKind::ConvolveMatrix {
+                input,
+                order_x: o,
+                order_y: o,
+                kernel: vec![1.0; o * o],
+                divisor: 0.0,
+                bias: 0.0,
+                target_x: o / 2,
+                target_y: o / 2,
+                edge: EdgeMode::Duplicate,
+                preserve_alpha: false,
+            })
+        };
+        let blur = |sd: f32| -> Make {
+            Box::new(move |input| FilterKind::GaussianBlur {
+                input,
+                std_dev_x: sd,
+                std_dev_y: sd,
+            })
+        };
+        let shadow = |sd: f32| -> Make {
+            Box::new(move |input| FilterKind::DropShadow {
+                input,
+                dx: 3.0,
+                dy: 3.0,
+                std_dev_x: sd,
+                std_dev_y: sd,
+                color: Color::BLACK,
+            })
+        };
+        let morph = |r: f32| -> Make {
+            Box::new(move |input| FilterKind::Morphology {
+                input,
+                dilate: true,
+                rx: r,
+                ry: r,
+            })
+        };
+        let turb = |o: u32| -> Make {
+            Box::new(move |_| FilterKind::Turbulence {
+                base_freq_x: 0.05,
+                base_freq_y: 0.05,
+                octaves: o,
+                seed: 1.0,
+                stitch: false,
+                fractal_noise: false,
+            })
+        };
+        let white = Color::rgb(255, 255, 255);
+        let distant = LightSource::Distant {
+            azimuth: 30.0,
+            elevation: 40.0,
+        };
+        let spot = LightSource::Spot {
+            x: 100.0,
+            y: 100.0,
+            z: 50.0,
+            points_at_x: 200.0,
+            points_at_y: 200.0,
+            points_at_z: 0.0,
+            specular_exponent: 3.0,
+            limiting_cone_angle: Some(40.0),
+        };
+        let light = |specular: bool, light: LightSource| -> Make {
+            Box::new(move |input| {
+                if specular {
+                    FilterKind::SpecularLighting {
+                        input,
+                        surface_scale: 3.0,
+                        specular_constant: 1.0,
+                        specular_exponent: 20.0,
+                        light,
+                        color: white,
+                    }
+                } else {
+                    FilterKind::DiffuseLighting {
+                        input,
+                        surface_scale: 3.0,
+                        diffuse_constant: 1.0,
+                        light,
+                        color: white,
+                    }
+                }
+            })
+        };
+        let mut hue = [0.0f32; 20];
+        for (i, v) in hue.iter_mut().enumerate() {
+            *v = 0.1 + i as f32 * 0.03;
+        }
+        let cases: Vec<(&str, Make)> = vec![
+            (
+                "offset",
+                Box::new(|input| FilterKind::Offset {
+                    input,
+                    dx: 1.0,
+                    dy: 1.0,
+                }),
+            ),
+            ("flood", Box::new(move |_| FilterKind::Flood { color: white })),
+            (
+                "matrix",
+                Box::new(move |input| FilterKind::ColorMatrix { input, matrix: hue }),
+            ),
+            ("ct identity", ct([id.clone(), id.clone(), id.clone(), id])),
+            ("ct linear", ct([lin.clone(), lin.clone(), lin.clone(), lin])),
+            ("ct table", ct([table.clone(), table.clone(), table.clone(), table])),
+            (
+                "ct gamma1",
+                ct([
+                    gamma.clone(),
+                    TransferFn::Identity,
+                    TransferFn::Identity,
+                    TransferFn::Identity,
+                ]),
+            ),
+            ("ct gamma4", ct([gamma.clone(), gamma.clone(), gamma.clone(), gamma])),
+            (
+                "composite over",
+                Box::new(|input| FilterKind::Composite {
+                    input,
+                    input2: FilterInput::SourceGraphic,
+                    op: CompositeOp::Over,
+                }),
+            ),
+            (
+                "composite arith",
+                Box::new(|input| FilterKind::Composite {
+                    input,
+                    input2: FilterInput::SourceGraphic,
+                    op: CompositeOp::Arithmetic {
+                        k1: 0.1,
+                        k2: 0.5,
+                        k3: 0.5,
+                        k4: 0.0,
+                    },
+                }),
+            ),
+            (
+                "merge 4",
+                Box::new(|input| FilterKind::Merge {
+                    inputs: vec![input, input, input, input],
+                }),
+            ),
+            (
+                "blend multiply",
+                Box::new(|input| FilterKind::Blend {
+                    input,
+                    input2: FilterInput::SourceGraphic,
+                    mode: BlendMode::Multiply,
+                }),
+            ),
+            (
+                "blend hue",
+                Box::new(|input| FilterKind::Blend {
+                    input,
+                    input2: FilterInput::SourceGraphic,
+                    mode: BlendMode::Hue,
+                }),
+            ),
+            (
+                "tile",
+                Box::new(|input| FilterKind::Tile {
+                    input,
+                    tile: Rect::from_xywh(10.0, 10.0, 40.0, 40.0),
+                }),
+            ),
+            (
+                "displace",
+                Box::new(|input| FilterKind::DisplacementMap {
+                    input,
+                    input2: FilterInput::SourceGraphic,
+                    scale: 20.0,
+                    x_channel: 0,
+                    y_channel: 1,
+                }),
+            ),
+            ("blur 0.3", blur(0.3)),
+            ("blur 1", blur(1.0)),
+            ("blur 1.9", blur(1.9)),
+            ("blur 2", blur(2.0)),
+            ("blur 50", blur(50.0)),
+            ("shadow 1.9", shadow(1.9)),
+            ("shadow 5", shadow(5.0)),
+            ("morph 1", morph(1.0)),
+            ("morph 50", morph(50.0)),
+            ("convolve 3", conv(3)),
+            ("convolve 7", conv(7)),
+            ("convolve 15", conv(15)),
+            ("turbulence 1", turb(1)),
+            ("turbulence 4", turb(4)),
+            ("turbulence 10", turb(10)),
+            (
+                "diffuse distant",
+                Box::new(move |input| FilterKind::DiffuseLighting {
+                    input,
+                    surface_scale: 3.0,
+                    diffuse_constant: 1.0,
+                    light: LightSource::Distant {
+                        azimuth: 30.0,
+                        elevation: 40.0,
+                    },
+                    color: white,
+                }),
+            ),
+            (
+                "specular spot",
+                Box::new(move |input| FilterKind::SpecularLighting {
+                    input,
+                    surface_scale: 3.0,
+                    specular_constant: 1.0,
+                    specular_exponent: 20.0,
+                    light: LightSource::Spot {
+                        x: 100.0,
+                        y: 100.0,
+                        z: 50.0,
+                        points_at_x: 200.0,
+                        points_at_y: 200.0,
+                        points_at_z: 0.0,
+                        specular_exponent: 3.0,
+                        limiting_cone_angle: Some(40.0),
+                    },
+                    color: white,
+                }),
+            ),
+            (
+                "diffuse point",
+                light(
+                    false,
+                    LightSource::Point {
+                        x: 100.0,
+                        y: 100.0,
+                        z: 50.0,
+                    },
+                ),
+            ),
+            ("diffuse spot", light(false, spot)),
+            ("specular distant", light(true, distant)),
+            (
+                "specular point",
+                light(
+                    true,
+                    LightSource::Point {
+                        x: 100.0,
+                        y: 100.0,
+                        z: 50.0,
+                    },
+                ),
+            ),
+        ];
+        let chain = |make: &Make, len: usize, alternate: bool| -> Filter {
+            let prims = (0..len)
+                .map(|i| FilterPrimitive {
+                    kind: make(if i == 0 {
+                        FilterInput::SourceGraphic
+                    } else {
+                        FilterInput::Result(i - 1)
+                    }),
+                    subregion: region,
+                    linear_rgb: alternate && i % 2 == 1,
+                })
+                .collect();
+            Filter::new(region, Transform::IDENTITY, prims)
+        };
+        // One `max_pixel_work` unit ≈ 2.3 ns (2^32 units ≈ 10 s).
+        const UNIT_NS: f64 = 2.3;
+        let base = time(&chain(&cases[0].1, 1, false), &src);
+        println!("base (1 offset, sRGB): {base:.1} ns/px = {:.1} units", base / UNIT_NS);
+        println!(
+            "{:<16} {:>7} {:>7} {:>7} {:>7} {:>9}",
+            "case", "ns", "units", "weight", "ratio", "alt ratio"
+        );
+        let len = 9;
+        for (name, make) in &cases {
+            let w = |f: &Filter| work_per_pixel(f) as f64;
+            let one = chain(make, 1, false);
+            let t1 = time(&one, &src);
+            let (ns, weight, alt_ratio) = if make(FilterInput::SourceGraphic).inputs().is_empty() {
+                // A generator reads nothing, so a chain computes only the
+                // last one: time it alone, over the base.
+                (t1 - base, w(&one) - w(&chain(&cases[0].1, 1, false)) + 1.0, f64::NAN)
+            } else {
+                let (many, alt) = (chain(make, len, false), chain(make, len, true));
+                let steps = (len - 1) as f64;
+                let ns = (time(&many, &src) - t1) / steps;
+                let alt_ns = (time(&alt, &src) - t1) / steps;
+                let alt_w = (w(&alt) - w(&one)) / steps;
+                (ns, (w(&many) - w(&one)) / steps, alt_ns / UNIT_NS / alt_w)
+            };
+            let units = ns / UNIT_NS;
+            println!(
+                "{name:<16} {ns:>7.1} {units:>7.1} {weight:>7.1} {:>7.2} {alt_ratio:>9.2}",
+                units / weight
+            );
         }
     }
 }
