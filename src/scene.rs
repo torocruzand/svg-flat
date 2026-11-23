@@ -1836,9 +1836,14 @@ struct Builder<'d, 'o> {
     image_depth: usize,
     /// Nesting of `feImage` content (capped at `MAX_FE_IMAGE_NESTING`).
     fe_image_depth: usize,
-    /// Decoded images keyed by their `href` text: identical `data:` URIs
-    /// are decoded (and charged to `image_bytes_left`) once.
-    image_cache: HashMap<&'d str, Option<ImageSource>>,
+    /// Images resolved per `<image>` / `feImage` node in this build, so
+    /// every `<use>` instance of a node costs O(1) whatever its `href` length.
+    image_nodes: HashMap<NodeId, Option<ImageSource>>,
+    /// Images resolved in this build keyed by their URI's length and hash
+    /// (computed once per node), so identical `data:` URIs on different
+    /// nodes are decoded (and charged to `image_bytes_left`) once. The
+    /// node names the `href`, compared on a hit to rule out collisions.
+    image_uris: HashMap<(usize, u64), (NodeId, Option<ImageSource>)>,
     /// Remaining decoded-image budget (`RenderLimits::max_image_bytes`).
     image_bytes_left: usize,
     doc: &'d SvgDocument,
@@ -1912,6 +1917,7 @@ fn image_source_bytes(source: &ImageSource, uri_len: usize) -> usize {
     }
 }
 
+/// The cache key of a `data:` URI: its length and a hash of its text.
 fn uri_key(href: &str) -> (usize, u64) {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     (
@@ -1953,19 +1959,19 @@ impl DocCache {
         }
     }
 
-    /// A previously decoded image with this exact `href` text.
-    fn image(&self, doc: &SvgDocument, href: &str) -> Option<ImageSource> {
+    /// A previously decoded image with this exact `href` text, whose
+    /// [`uri_key`] is `key`.
+    fn image(&self, doc: &SvgDocument, key: (usize, u64), href: &str) -> Option<ImageSource> {
         let cache = self.images.lock().unwrap_or_else(PoisonError::into_inner);
-        let (node, source) = cache.map.get(&uri_key(href))?;
+        let (node, source) = cache.map.get(&key)?;
         (doc.href(*node) == Some(href)).then(|| source.clone())
     }
 
     /// Keeps a decoded image for later builds while the cache stays within
     /// `max_bytes` (the build's image budget).
-    fn insert_image(&self, node: NodeId, href: &str, source: &ImageSource, max_bytes: usize) {
+    fn insert_image(&self, node: NodeId, key: (usize, u64), href: &str, source: &ImageSource, max_bytes: usize) {
         let bytes = image_source_bytes(source, href.len());
         let mut cache = self.images.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = uri_key(href);
         if cache.map.contains_key(&key) || cache.bytes.saturating_add(bytes) > max_bytes {
             return;
         }
@@ -2041,7 +2047,8 @@ fn build_commands(
         options: *options,
         image_depth,
         fe_image_depth: 0,
-        image_cache: HashMap::new(),
+        image_nodes: HashMap::new(),
+        image_uris: HashMap::new(),
         image_bytes_left: options.limits.max_image_bytes,
         doc,
         outliner: options.glyph_outliner,
@@ -3685,17 +3692,32 @@ impl<'d> Builder<'d, '_> {
     }
 
     /// Decodes the `data:` URI of an `<image>` (once per distinct URI),
-    /// within the decoded-image budget.
+    /// within the decoded-image budget. A node is resolved once per build,
+    /// and its `href` hashed and compared at most once per build.
     fn image_source(&mut self, id: NodeId) -> Option<ImageSource> {
+        if let Some(hit) = self.image_nodes.get(&id) {
+            return hit.clone();
+        }
         let doc = self.doc;
-        let href = doc.href(id)?;
-        if let Some(hit) = self.image_cache.get(href) {
+        let resolved = doc.href(id).and_then(|href| self.image_source_uncached(id, href));
+        self.image_nodes.insert(id, resolved.clone());
+        resolved
+    }
+
+    /// Resolves `href` (the `href` of node `id`) for the first time in this
+    /// build: from this build's other nodes, an earlier build, or decoding.
+    fn image_source_uncached(&mut self, id: NodeId, href: &str) -> Option<ImageSource> {
+        let doc = self.doc;
+        let key = uri_key(href);
+        if let Some((node, hit)) = self.image_uris.get(&key)
+            && doc.href(*node) == Some(href)
+        {
             return hit.clone();
         }
         // Decoded by an earlier build of this document: charge its pixels to
         // this build (the scene holds them) without decoding again. Nested
         // documents are charged for their own images when built, as below.
-        let decoded = match doc.cache().image(doc, href) {
+        let decoded = match doc.cache().image(doc, key, href) {
             Some(source) => {
                 let pixels = match &source {
                     ImageSource::Raster(_) => image_source_bytes(&source, 0),
@@ -3707,12 +3729,13 @@ impl<'d> Builder<'d, '_> {
                 let decoded = self.decode_image(href);
                 if let Some(source) = &decoded {
                     doc.cache()
-                        .insert_image(id, href, source, self.options.limits.max_image_bytes);
+                        .insert_image(id, key, href, source, self.options.limits.max_image_bytes);
                 }
                 decoded
             }
         };
-        self.image_cache.insert(href, decoded.clone());
+        // A colliding key keeps its first entry (the other URI just isn't shared).
+        self.image_uris.entry(key).or_insert_with(|| (id, decoded.clone()));
         decoded
     }
 
