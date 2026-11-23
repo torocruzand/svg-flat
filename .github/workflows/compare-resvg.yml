@@ -3,6 +3,8 @@ name: compare-resvg (manual)
 # Renders the resvg test suite with svg-flat and with resvg 0.50.0
 # (tools/compare-resvg) and uploads the comparison report and images.
 # Fails only if svg-flat panics, crashes, hangs or runs out of memory.
+# Runs on demand, and on pull requests that change the tool or this file,
+# which also build, lint and test the tool.
 
 on:
   workflow_dispatch:
@@ -13,9 +15,8 @@ on:
       args:
         description: Extra compare-resvg options (e.g. --scale 2 --threshold 8)
         default: ""
-  # Changes to this workflow are validated on their PR.
   pull_request:
-    paths: [.github/workflows/compare-resvg.yml]
+    paths: [tools/compare-resvg/**, .github/workflows/compare-resvg.yml]
 
 permissions:
   contents: read
@@ -24,6 +25,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tool:
+    name: compare-resvg (tool)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    # A standalone crate with its own lock file: resvg and its dependencies
+    # are built here only, never in the library jobs.
+    defaults:
+      run:
+        working-directory: tools/compare-resvg
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Smoke run on tests/data (fails if svg-flat panics, crashes or hangs)
+        run: |
+          cargo run --locked --release -- --out "$RUNNER_TEMP/compare" \
+            ../../tests/data/settings.svg ../../tests/data/settings.svgz ../../tests/data/regressions
+          test -s "$RUNNER_TEMP/compare/comparison-report.md"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-resvg-smoke
+          path: ${{ runner.temp }}/compare
+          if-no-files-found: ignore
+
   compare:
     name: svg-flat vs resvg
     runs-on: ubuntu-latest
