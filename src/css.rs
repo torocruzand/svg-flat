@@ -14,7 +14,8 @@
 //! compound test, including those nested in `:not()` / `:is()` / `:where()`
 //! and those repeated by combinator backtracking, is charged to a
 //! caller-provided work counter so hostile selectors cannot cause unbounded
-//! work.
+//! work. Attribute lookups are charged by the names they compare
+//! ([`Element::attr_lookup_cost`]); `id` and `class` reads must be O(1).
 
 use crate::lexer::Progress;
 use crate::style::{Decl, filter_declarations, parse_declarations, strip_css_comments};
@@ -199,6 +200,13 @@ pub(crate) trait Element: Copy {
     /// `None` makes matching walk the siblings instead.
     fn sibling_position(&self, _from_end: bool, _of_type: bool) -> Option<usize> {
         None
+    }
+    /// Work units one [`attr`](Self::attr) lookup costs beyond the first,
+    /// from the attribute names it compares (a scan or a binary search).
+    /// Every lookup is charged this, hit or miss, so elements with many
+    /// attributes cannot make a charged unit arbitrarily slow.
+    fn attr_lookup_cost(&self) -> usize {
+        0
     }
 }
 
@@ -568,7 +576,15 @@ fn compound_matches<E: Element>(c: &Compound, el: E, work: &mut usize, budget: u
             return false;
         }
     }
+    let lookup = el.attr_lookup_cost();
     for a in &c.attrs {
+        // Each probe of the lookup compares up to the selector's name; the
+        // compound's unit pays for the first.
+        let probe = 1 + a.name.len() / 64;
+        *work = work.saturating_add(lookup.saturating_add(1).saturating_mul(probe).saturating_sub(1));
+        if *work > budget {
+            return false;
+        }
         let Some(v) = el.attr(&a.name) else { return false };
         *work = work.saturating_add(1 + v.len() / 64);
         let ok = match a.op {
@@ -863,6 +879,10 @@ mod tests {
         fn has_children(&self) -> bool {
             self.nodes.iter().any(|n| n.parent == Some(self.i))
         }
+        /// A linear scan: one unit per attribute.
+        fn attr_lookup_cost(&self) -> usize {
+            self.nodes[self.i].attrs.len()
+        }
     }
 
     fn tree() -> Vec<N<'static>> {
@@ -1101,6 +1121,23 @@ mod tests {
         assert!(!hit && w <= 101, "{w}");
         let (hit, w) = work(&format!(":not({})", not16.repeat(16)), 2, 100);
         assert!(!hit && w <= 101, "{w}");
+    }
+
+    #[test]
+    fn attribute_lookups_are_charged_by_their_cost() {
+        // The rect has 2 attributes, so every lookup costs 1 + 2 units, hit
+        // or miss, on top of the compound's unit; a hit adds 1 for its value.
+        assert_eq!(work("[zz]", 2, 1000), (false, 3));
+        assert_eq!(work("[fill]", 2, 1000), (true, 4));
+        let not16 = format!(":not({})", ["[zz]"; 16].join(","));
+        assert_eq!(work(&not16, 2, 1000), (true, 1 + 16 * 3));
+        // Every probe compares up to the selector's name: a 128-byte name
+        // costs 3 units per probe.
+        let long = "z".repeat(128);
+        assert_eq!(work(&format!("[{long}]"), 2, 1000), (false, 1 + 3 * 3 - 1));
+        // Over budget the lookups stop.
+        let (hit, w) = work(&not16.repeat(16), 2, 100);
+        assert!(!hit && w <= 103, "{w}");
     }
 
     #[test]
