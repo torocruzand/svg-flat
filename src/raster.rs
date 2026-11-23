@@ -1365,10 +1365,7 @@ impl Renderer<'_> {
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let first = self.stack.is_empty();
         // The very first (base) canvas is always allowed; it is bounded by MAX_PIXELS.
-        if !first
-            && (self.nesting >= MAX_SUBRENDER_NESTING
-                || self.live_bytes.saturating_add(bytes) > self.limits.max_layer_bytes)
-        {
+        if !first && !self.can_isolate(rect) {
             return Ok(None);
         }
         let saved_stack = core::mem::take(&mut self.stack);
@@ -1393,6 +1390,16 @@ impl Renderer<'_> {
         self.stack = saved_stack;
         self.floor = saved_floor;
         result.map(|()| layer)
+    }
+
+    /// Whether the nesting and memory limits allow an isolated sub-render
+    /// over `rect` (see [`render_isolated`](Self::render_isolated)).
+    fn can_isolate(&self, rect: IRect) -> bool {
+        self.nesting < MAX_SUBRENDER_NESTING
+            && self
+                .live_bytes
+                .saturating_add(rect.area().saturating_mul(LAYER_BYTES_PER_PIXEL))
+                <= self.limits.max_layer_bytes
     }
 
     /// Executes a command list on top of the current stack.
@@ -1435,7 +1442,7 @@ impl Renderer<'_> {
                                 self.filtered_in_user_space(&commands[at..], l, f, b)?;
                                 skip_depth = 1;
                             } else {
-                                self.push_layer(l, b)?;
+                                self.push_layer(l, b, true)?;
                             }
                         }
                         _ => skip_depth = 1,
@@ -1487,13 +1494,9 @@ impl Renderer<'_> {
             })
             .unwrap_or(from.len());
         let content = from.get(1..end).unwrap_or_default();
-        let plain = LayerCommand {
-            filter: None,
-            ..l.clone()
-        };
         let Some(inv) = inv.filter(|_| sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) else {
             // Degenerate transform: nothing to filter (an empty layer).
-            self.push_layer(&plain, bounds)?;
+            self.push_layer(l, bounds, false)?;
             self.pop_layer();
             return Ok(());
         };
@@ -1521,7 +1524,7 @@ impl Renderer<'_> {
                 }
             }
         }
-        self.push_layer(&plain, bounds)?;
+        self.push_layer(l, bounds, false)?;
         if let Some((x0, y0, w, h)) = px {
             // Device → buffer pixels, and the filter's user → buffer pixels.
             let to_buf = Transform::translate(-x0, -y0) * Transform::scale(1.0 / k, 1.0 / k) * to_filter;
@@ -1531,15 +1534,12 @@ impl Renderer<'_> {
                 x1: w,
                 y1: h,
             };
-            let moved = prefix_transform(content, &to_buf);
-            let filter = match prefix_transform(&[SceneCommand::PushLayer(l.clone())], &to_buf).pop() {
-                Some(SceneCommand::PushLayer(pl)) => pl.filter,
-                _ => None,
-            };
-            if let Some(filter) = filter
-                && self.charge_work(rect.area())
-                && let Some(mut layer) = self.render_isolated(&moved, rect, rect)?
+            // Copy the content only once the buffer is known to fit.
+            if self.charge_work(rect.area())
+                && self.can_isolate(rect)
+                && let Some(mut layer) = self.render_isolated(&prefix_transform(content, &to_buf), rect, rect)?
             {
+                let filter = Prefix::new(to_buf).filter(f, 0);
                 self.apply_filter(&mut layer, &filter);
                 let mut rgba = vec![0u8; w * h * 4];
                 to_rgba8(&mut rgba, &layer.data, false);
@@ -1877,7 +1877,10 @@ impl Renderer<'_> {
         !self.edges.is_empty()
     }
 
-    fn push_layer(&mut self, l: &LayerCommand, bounds: LayerRect) -> Result<(), SvgError> {
+    /// Pushes a layer for `l`, with its filter when `filtered` (a layer
+    /// filtered in filter space pushes it without).
+    fn push_layer(&mut self, l: &LayerCommand, bounds: LayerRect, filtered: bool) -> Result<(), SvgError> {
+        let filter = l.filter.as_ref().filter(|_| filtered);
         let rect = bounds.rect;
         let bytes = rect.area() * LAYER_BYTES_PER_PIXEL;
         let needs_coverage = l.clip.is_some() || l.mask.is_some();
@@ -1895,7 +1898,7 @@ impl Renderer<'_> {
             let data = self.layer_buf(rect.area() * 4);
             let mut layer = Layer::new(rect, l.opacity, clip, data);
             layer.blend = l.blend;
-            layer.filter = l.filter.clone();
+            layer.filter = filter.cloned();
             layer.fallback = bounds.fallback;
             self.stack.push(Entry::Real(layer));
         } else {
@@ -1903,7 +1906,7 @@ impl Renderer<'_> {
             // each child draw. If even the coverage buffer does not fit, a
             // clipped/masked layer is hidden entirely rather than drawn
             // unclipped (never reveal content that was meant to be hidden).
-            let clip = if l.filter.is_some() {
+            let clip = if filter.is_some() {
                 // A filter needs its own buffer: hide rather than draw unfiltered.
                 Some((rect, Vec::new()))
             } else if !needs_coverage {
@@ -3047,75 +3050,156 @@ const MAX_CACHED_TILES: usize = 64;
 
 /// Returns `commands` with `extra` prepended to every user→device transform
 /// (draws, clip shapes, mask regions and mask content, recursively).
+///
+/// The copy is depth-bounded, so a hand-built scene nested arbitrarily deep
+/// cannot overflow the stack: content the rasterizer would never render
+/// (masks and `feImage` content past [`MAX_SUBRENDER_NESTING`] sub-renders,
+/// nested masks past the same depth, clips past [`MAX_CLIP_NESTING`]) is
+/// replaced by an empty mask, image or clip, which renders exactly as the
+/// dropped content did: fully masked, transparent or fully clipped. Clips
+/// shared through an [`Arc`] stay shared in the copy.
 pub(crate) fn prefix_transform(commands: &[SceneCommand], extra: &Transform) -> Vec<SceneCommand> {
-    fn clip(c: &ClipPath, e: &Transform) -> ClipPath {
-        ClipPath {
-            shapes: c
-                .shapes
-                .iter()
-                .map(|s| ClipShape {
-                    transform: *e * s.transform,
-                    clip: s.clip.as_ref().map(|n| Arc::new(clip(n, e))),
-                    ..s.clone()
-                })
-                .collect(),
-            clip: c.clip.as_ref().map(|n| Box::new(clip(n, e))),
+    Prefix::new(*extra).commands(commands, 0)
+}
+
+/// State of one [`prefix_transform`] copy.
+struct Prefix {
+    extra: Transform,
+    /// Copies of shared clips, by source address and clip depth (the
+    /// sources outlive the copy, so an address cannot be reused).
+    shared: HashMap<(usize, usize), Arc<ClipPath>>,
+}
+
+impl Prefix {
+    fn new(extra: Transform) -> Prefix {
+        Prefix {
+            extra,
+            shared: HashMap::new(),
         }
     }
-    fn mask(m: &Mask, e: &Transform) -> Mask {
+
+    /// Copies `commands`, run `sub` sub-renders below the copy's root.
+    fn commands(&mut self, commands: &[SceneCommand], sub: usize) -> Vec<SceneCommand> {
+        let e = self.extra;
+        commands
+            .iter()
+            .map(|c| match c {
+                SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
+                    transform: e * f.transform,
+                    ..f.clone()
+                }),
+                SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
+                    transform: e * s.transform,
+                    ..s.clone()
+                }),
+                SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
+                    transform: e * i.transform,
+                    ..i.clone()
+                }),
+                SceneCommand::PushLayer(l) => SceneCommand::PushLayer(self.layer(l, sub)),
+                other => other.clone(),
+            })
+            .collect()
+    }
+
+    /// Copies a layer, field by field: cloning it whole would copy its
+    /// mask (however deep) only to replace it.
+    fn layer(&mut self, l: &LayerCommand, sub: usize) -> LayerCommand {
+        LayerCommand {
+            opacity: l.opacity,
+            clip: l.clip.as_ref().map(|c| self.clip(c, 0)),
+            mask: l.mask.as_ref().map(|m| Box::new(self.mask(m, sub, 0))),
+            blend: l.blend,
+            filter: l.filter.as_ref().map(|f| Box::new(self.filter(f, sub))),
+        }
+    }
+
+    /// Copies a filter whose layer runs `sub` sub-renders deep.
+    fn filter(&mut self, f: &crate::filter::Filter, sub: usize) -> crate::filter::Filter {
+        use crate::filter::{FilterKind, FilterPrimitive};
+        crate::filter::Filter {
+            region: f.region,
+            transform: self.extra * f.transform,
+            primitives: f
+                .primitives
+                .iter()
+                .map(|p| FilterPrimitive {
+                    kind: match &p.kind {
+                        FilterKind::Image { commands } => FilterKind::Image {
+                            commands: if sub < MAX_SUBRENDER_NESTING {
+                                self.commands(commands, sub + 1)
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                        other => other.clone(),
+                    },
+                    subregion: p.subregion,
+                    linear_rgb: p.linear_rgb,
+                })
+                .collect(),
+        }
+    }
+
+    /// Copies a clip at clip nesting `depth` (see [`Renderer::clip_mask`]).
+    fn clip(&mut self, c: &ClipPath, depth: usize) -> ClipPath {
+        ClipPath {
+            shapes: c.shapes.iter().map(|s| self.shape(s, depth)).collect(),
+            clip: c.clip.as_ref().map(|n| {
+                Box::new(if depth < MAX_CLIP_NESTING {
+                    self.clip(n, depth + 1)
+                } else {
+                    // Past the limit a nested clip hides everything.
+                    ClipPath::default()
+                })
+            }),
+        }
+    }
+
+    /// Copies a clip shape whose clip has nesting `depth`.
+    fn shape(&mut self, s: &ClipShape, depth: usize) -> ClipShape {
+        let clip = s.clip.as_ref().map(|n| {
+            if depth >= MAX_CLIP_NESTING {
+                // Past the limit the shape is skipped: an empty own clip
+                // keeps it contributing nothing.
+                return Arc::new(ClipPath::default());
+            }
+            let key = (Arc::as_ptr(n) as usize, depth);
+            if let Some(done) = self.shared.get(&key) {
+                return Arc::clone(done);
+            }
+            let copy = Arc::new(self.clip(n, depth + 1));
+            self.shared.insert(key, Arc::clone(&copy));
+            copy
+        });
+        ClipShape {
+            transform: self.extra * s.transform,
+            clip,
+            ..s.clone()
+        }
+    }
+
+    /// Copies a mask whose content runs `sub` sub-renders deep, `chain`
+    /// links down a chain of nested masks (see [`Renderer::mask_values`]).
+    fn mask(&mut self, m: &Mask, sub: usize, chain: usize) -> Mask {
+        if sub >= MAX_SUBRENDER_NESTING || chain >= MAX_SUBRENDER_NESTING {
+            // Never rendered: fully masked, like the empty mask.
+            return Mask {
+                kind: m.kind,
+                region: None,
+                commands: Vec::new(),
+                mask: None,
+                linear_rgb: m.linear_rgb,
+            };
+        }
         Mask {
             kind: m.kind,
-            region: m.region.as_ref().map(|r| ClipShape {
-                transform: *e * r.transform,
-                ..r.clone()
-            }),
-            commands: prefix_transform(&m.commands, e),
-            mask: m.mask.as_ref().map(|n| Box::new(mask(n, e))),
+            region: m.region.as_ref().map(|r| self.shape(r, 0)),
+            commands: self.commands(&m.commands, sub + 1),
+            mask: m.mask.as_ref().map(|n| Box::new(self.mask(n, sub, chain + 1))),
             linear_rgb: m.linear_rgb,
         }
     }
-    commands
-        .iter()
-        .map(|c| match c {
-            SceneCommand::Fill(f) => SceneCommand::Fill(FillCommand {
-                transform: *extra * f.transform,
-                ..f.clone()
-            }),
-            SceneCommand::Stroke(s) => SceneCommand::Stroke(StrokeCommand {
-                transform: *extra * s.transform,
-                ..s.clone()
-            }),
-            SceneCommand::Image(i) => SceneCommand::Image(ImageCommand {
-                transform: *extra * i.transform,
-                ..i.clone()
-            }),
-            SceneCommand::PushLayer(l) => SceneCommand::PushLayer(LayerCommand {
-                filter: l.filter.as_ref().map(|f| {
-                    Box::new(crate::filter::Filter {
-                        transform: *extra * f.transform,
-                        primitives: f
-                            .primitives
-                            .iter()
-                            .map(|p| match &p.kind {
-                                crate::filter::FilterKind::Image { commands } => crate::filter::FilterPrimitive {
-                                    kind: crate::filter::FilterKind::Image {
-                                        commands: prefix_transform(commands, extra),
-                                    },
-                                    ..p.clone()
-                                },
-                                _ => p.clone(),
-                            })
-                            .collect(),
-                        ..(**f).clone()
-                    })
-                }),
-                clip: l.clip.as_ref().map(|c| clip(c, extra)),
-                mask: l.mask.as_ref().map(|m| Box::new(mask(m, extra))),
-                ..l.clone()
-            }),
-            other => other.clone(),
-        })
-        .collect()
 }
 
 /// Builds the gradient lookup table in a single merge walk over the stops
@@ -3556,6 +3640,126 @@ mod tests {
 
 /// Kani model-checking proofs (`cargo kani`): exhaustive over all inputs
 /// within the stated bounds. See `docs/verification.md`.
+/// Phase 19 audit fixes (see also `tests/phase19_raster.rs`).
+#[cfg(test)]
+mod phase19 {
+    use super::*;
+
+    fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Arc<Path> {
+        Arc::new(Path::rect(x0, y0, x1 - x0, y1 - y0, 0.0, 0.0))
+    }
+
+    fn fill(path: &Arc<Path>, c: Color) -> SceneCommand {
+        SceneCommand::Fill(FillCommand::new(
+            Arc::clone(path),
+            Transform::IDENTITY,
+            Paint::Solid(c),
+            FillRule::NonZero,
+        ))
+    }
+
+    /// A layer masked `depth` masks deep (through mask content), each
+    /// mask also chained to a nested mask `depth` long.
+    fn masked(depth: usize, path: &Arc<Path>) -> LayerCommand {
+        let leaf = || Mask::new(MaskKind::Alpha, vec![fill(path, Color::WHITE)]);
+        let chain = |n: usize| {
+            let mut m = leaf();
+            for _ in 0..n {
+                let mut outer = leaf();
+                outer.mask = Some(Box::new(m));
+                m = outer;
+            }
+            m
+        };
+        let mut m = chain(depth.min(12));
+        for _ in 0..depth {
+            let mut l = LayerCommand::new(1.0);
+            l.mask = Some(Box::new(m));
+            m = Mask::new(
+                MaskKind::Alpha,
+                vec![
+                    SceneCommand::PushLayer(l),
+                    fill(path, Color::WHITE),
+                    SceneCommand::PopLayer,
+                ],
+            );
+            m.mask = Some(Box::new(chain(depth.min(12))));
+        }
+        let mut l = LayerCommand::new(1.0);
+        l.mask = Some(Box::new(m));
+        l
+    }
+
+    /// A layer clipped by a clip chain and a shape-clip chain `depth` deep.
+    fn clipped(depth: usize, path: &Arc<Path>) -> LayerCommand {
+        let shape = || ClipShape::new(Arc::clone(path), Transform::IDENTITY, FillRule::NonZero);
+        let mut c = ClipPath::new(vec![shape()]);
+        for _ in 0..depth {
+            let mut s = shape();
+            s.clip = Some(Arc::new(c.clone()));
+            c = ClipPath::new(vec![s, shape()]);
+            c.clip = Some(Box::new(ClipPath::new(vec![shape()])));
+        }
+        let mut l = LayerCommand::new(1.0);
+        l.clip = Some(c);
+        l
+    }
+
+    /// The depth of the deepest mask reached through layers in mask content.
+    fn mask_depth(commands: &[SceneCommand]) -> usize {
+        let mut depth = 0;
+        let mut next = commands.iter().find_map(|c| match c {
+            SceneCommand::PushLayer(l) => l.mask.as_deref(),
+            _ => None,
+        });
+        while let Some(m) = next {
+            depth += 1;
+            next = m.commands.iter().find_map(|c| match c {
+                SceneCommand::PushLayer(l) => l.mask.as_deref(),
+                _ => None,
+            });
+        }
+        depth
+    }
+
+    /// N8: the depth-bounded copy renders exactly like the original, which
+    /// shows the dropped content was never drawn (or drawn as "hidden").
+    #[test]
+    fn bounded_prefix_copy_renders_the_same() {
+        let path = square(4.0, 4.0, 28.0, 28.0);
+        let depths: &[usize] = if cfg!(miri) {
+            &[2, 9]
+        } else {
+            &[0, 2, 6, 7, 8, 9, 12, 40]
+        };
+        for &depth in depths {
+            for layer in [masked(depth, &path), clipped(depth, &path)] {
+                let commands = vec![
+                    SceneCommand::PushLayer(layer),
+                    fill(&path, Color::rgb(200, 10, 10)),
+                    SceneCommand::PopLayer,
+                ];
+                let copy = prefix_transform(&commands, &Transform::IDENTITY);
+                let a = render_scene(&VectorScene::new(32, 32, commands), 0.25);
+                let b = render_scene(&VectorScene::new(32, 32, copy), 0.25);
+                assert!(a.data() == b.data(), "depth {depth}");
+            }
+        }
+    }
+
+    /// N8: a mask nested far past the sub-render limit is copied only as
+    /// deep as the rasterizer renders (the original overflowed the stack).
+    #[test]
+    fn deep_mask_copy_is_bounded() {
+        let path = square(2.0, 2.0, 20.0, 20.0);
+        let depth = if cfg!(miri) { 200 } else { 1000 };
+        let commands = vec![SceneCommand::PushLayer(masked(depth, &path)), SceneCommand::PopLayer];
+        assert_eq!(mask_depth(&commands), depth + 1);
+        let copy = prefix_transform(&commands, &Transform::scale(2.0, 2.0));
+        assert!(mask_depth(&copy) <= MAX_SUBRENDER_NESTING + 1, "{}", mask_depth(&copy));
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
