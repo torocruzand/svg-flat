@@ -8,9 +8,16 @@
 //! Namespace prefixes are resolved against the `xmlns` / `xmlns:*`
 //! declarations in scope: elements in the SVG namespace keep their local
 //! name, elements bound to another namespace get a name no SVG element
-//! has (`{uri}local`), and attribute prefixes bound to XLink become
+//! has (`{#k}local`, where `k` indexes the parse's table of distinct
+//! namespace URIs), and attribute prefixes bound to XLink become
 //! `xlink:`. Names without a declaration are taken as SVG (and `xlink:` as
 //! XLink), as browsers do for documents that omit `xmlns`.
+//!
+//! Namespace URIs are interned: each distinct URI is stored once per parse
+//! and names carry its small index, so a name is O(local name) long however
+//! long the URI is. The table is bounded by [`MAX_NAMESPACES`] entries of at
+//! most [`MAX_COMPARED_URI_LEN`] bytes each, and by [`MAX_NAMESPACE_BYTES`]
+//! in total; any URI past those bounds is foreign and shares one index.
 
 use crate::SvgError;
 use crate::lexer::{Progress, is_ws};
@@ -19,15 +26,63 @@ use std::collections::{HashMap, HashSet};
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
-/// In-scope namespace declarations: a stack of URIs per prefix (`""` for
-/// the default namespace). Lookups are O(1) and every declaration is pushed
-/// and popped once, so the work is linear in the number of attributes.
+/// Longest namespace URI that is compared and interned. Longer URIs cannot
+/// be SVG or XLink, so they are foreign without being hashed or stored.
+pub(crate) const MAX_COMPARED_URI_LEN: usize = 512;
+/// Most distinct namespace URIs interned per parse.
+pub(crate) const MAX_NAMESPACES: usize = 4096;
+/// Budget of interned namespace URI bytes per parse.
+pub(crate) const MAX_NAMESPACE_BYTES: usize = 256 * 1024;
+
+/// Index of an interned namespace URI.
+type NsId = u32;
+const NS_SVG: NsId = 0;
+const NS_XLINK: NsId = 1;
+/// Shared index of every foreign URI that is not interned: longer than
+/// [`MAX_COMPARED_URI_LEN`], or past the table's count or byte budget.
+const NS_OTHER: NsId = 2;
+
+/// In-scope namespace declarations: a stack of interned URIs per prefix
+/// (`""` for the default namespace; `None` for an empty URI, which
+/// undeclares the prefix). Lookups are O(1) and every declaration is
+/// pushed and popped once, so the work is linear in the number of
+/// attributes. Each distinct URI is stored once, in `interned`.
 #[derive(Default)]
 struct Namespaces {
-    map: HashMap<String, Vec<String>>,
+    map: HashMap<String, Vec<Option<NsId>>>,
+    interned: HashMap<Box<str>, NsId>,
+    interned_bytes: usize,
 }
 
 impl Namespaces {
+    /// The index of `uri`, interning it within the table's bounds.
+    fn intern(&mut self, uri: &str) -> Option<NsId> {
+        if uri.is_empty() {
+            return None;
+        }
+        if uri.len() > MAX_COMPARED_URI_LEN {
+            return Some(NS_OTHER);
+        }
+        if uri == SVG_NS {
+            return Some(NS_SVG);
+        }
+        if uri == XLINK_NS {
+            return Some(NS_XLINK);
+        }
+        if let Some(&id) = self.interned.get(uri) {
+            return Some(id);
+        }
+        let bytes = self.interned_bytes.saturating_add(uri.len());
+        if self.interned.len() >= MAX_NAMESPACES || bytes > MAX_NAMESPACE_BYTES {
+            return Some(NS_OTHER);
+        }
+        // Bounded by `MAX_NAMESPACES`, so the index fits with room to spare.
+        let id = NsId::try_from(self.interned.len()).map_or(NS_OTHER, |n| n.saturating_add(NS_OTHER + 1));
+        self.interned.insert(uri.into(), id);
+        self.interned_bytes = bytes;
+        Some(id)
+    }
+
     /// Pushes the declarations among `attrs`; returns their prefixes.
     fn declare(&mut self, attrs: &[Attribute]) -> Vec<String> {
         let mut declared = Vec::new();
@@ -39,10 +94,13 @@ impl Namespaces {
             } else {
                 continue;
             };
-            self.map
-                .entry(prefix.to_string())
-                .or_default()
-                .push(a.value.trim().to_string());
+            let id = self.intern(a.value.trim());
+            match self.map.get_mut(prefix) {
+                Some(stack) => stack.push(id),
+                None => {
+                    self.map.insert(prefix.to_string(), vec![id]);
+                }
+            }
             declared.push(prefix.to_string());
         }
         declared
@@ -56,28 +114,24 @@ impl Namespaces {
         }
     }
 
-    fn uri(&self, prefix: &str) -> Option<&str> {
+    fn uri(&self, prefix: &str) -> Option<NsId> {
         if self.map.is_empty() {
             return None;
         }
-        self.map
-            .get(prefix)?
-            .last()
-            .map(String::as_str)
-            .filter(|u| !u.is_empty())
+        self.map.get(prefix)?.last().copied().flatten()
     }
 
     /// The stored name of an element written `qname`.
     fn element_name(&self, qname: &str) -> String {
         let (prefix, local) = qname.split_once(':').unwrap_or(("", qname));
         match self.uri(prefix) {
-            None | Some(SVG_NS) => local.to_string(),
-            Some(uri) => format!("{{{uri}}}{local}"),
+            None | Some(NS_SVG) => local.to_string(),
+            Some(id) => foreign_name(id, local),
         }
     }
 
     /// Normalizes prefixed attribute names: XLink → `xlink:`, other bound
-    /// namespaces (SVG's included: `svg:href` is not `href`) → `{uri}local`.
+    /// namespaces (SVG's included: `svg:href` is not `href`) → `{#k}local`.
     fn rename_attrs(&self, attrs: &mut [Attribute]) {
         for a in attrs {
             let Some((prefix, local)) = a.name.split_once(':') else {
@@ -88,14 +142,19 @@ impl Namespaces {
             }
             match self.uri(prefix) {
                 None => {}
-                Some(XLINK_NS) => a.name = format!("xlink:{local}"),
-                Some(uri) => a.name = format!("{{{uri}}}{local}"),
+                Some(NS_XLINK) => a.name = format!("xlink:{local}"),
+                Some(id) => a.name = foreign_name(id, local),
             }
         }
     }
 }
 
-/// The local part of a stored element name (`{uri}local` or `local`).
+/// The stored name of `local` in the namespace interned as `id`.
+fn foreign_name(id: NsId, local: &str) -> String {
+    format!("{{#{id}}}{local}")
+}
+
+/// The local part of a stored element name (`{#k}local` or `local`).
 fn stored_local(name: &str) -> &str {
     name.rfind('}').map_or(name, |i| &name[i + 1..])
 }
@@ -544,6 +603,126 @@ mod tests {
         let t = parse("<t>&lt;&gt;&amp;&quot;&apos;</t>", 10, 10, 8).unwrap();
         let root = t.root;
         assert_eq!(name(&t, t.nodes[root].children[0]), "<>&\"'");
+    }
+
+    /// Total bytes of element and attribute names: the parse heap that a
+    /// long namespace URI used to multiply.
+    fn name_bytes(t: &XmlTree) -> usize {
+        t.nodes
+            .iter()
+            .map(|n| match &n.kind {
+                NodeKind::Element { name, attrs } => name.len() + attrs.iter().map(|a| a.name.len()).sum::<usize>(),
+                NodeKind::Text(_) => 0,
+            })
+            .sum()
+    }
+
+    fn attr_names(t: &XmlTree, id: NodeId) -> Vec<&str> {
+        match &t.nodes[id].kind {
+            NodeKind::Element { attrs, .. } => attrs.iter().map(|a| a.name.as_str()).collect(),
+            NodeKind::Text(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn long_namespace_uris_are_not_copied_into_names() {
+        // Phase 19 N1: every foreign name held its own copy of the URI.
+        let n = if cfg!(miri) { 20 } else { 2000 };
+        for uri_len in [100, 600, 50_000] {
+            let uri = format!("u:{}", "A".repeat(uri_len));
+            let doc = format!(
+                r#"<svg xmlns="{SVG_NS}" xmlns:x="{uri}">{}</svg>"#,
+                r#"<x:a x:b="" x:c=""/>"#.repeat(n)
+            );
+            let t = parse(&doc, 10 * n, 10, 64).unwrap();
+            assert_eq!(name(&t, t.root), "svg");
+            // Three names of one byte each plus a `{#k}` prefix per element.
+            let bytes = name_bytes(&t);
+            assert!(bytes <= 3 + 64 + n * 3 * 8, "{uri_len}: {bytes} name bytes");
+            let a = t.nodes[t.root].children[0];
+            assert_eq!(stored_local(name(&t, a)), "a");
+            assert!(name(&t, a).starts_with("{#"));
+            for an in attr_names(&t, a) {
+                assert!(an.starts_with("{#") && an.len() <= 8, "{an}");
+            }
+        }
+    }
+
+    #[test]
+    fn namespaces_are_interned_by_uri() {
+        let doc = format!(
+            r#"<svg xmlns="{SVG_NS}" xmlns:p="urn:a" xmlns:q="urn:b" xmlns:l="{XLINK_NS}">
+            <p:e/><q:e/><g xmlns:q="urn:a"><q:e q:k="" l:href=""/></g><r:e xmlns:r="urn:b"/>
+            <svg:e xmlns:svg="{SVG_NS}" svg:href=""/><x:e xmlns:x=""/></svg>"#
+        );
+        let t = parse(&doc, 100, 10, 64).unwrap();
+        let kids = &t.nodes[t.root].children;
+        let pe = name(&t, kids[0]).to_string();
+        let qe = name(&t, kids[1]).to_string();
+        assert_ne!(pe, qe, "distinct URIs get distinct names");
+        let inner = t.nodes[kids[2]].children[0];
+        assert_eq!(name(&t, inner), pe, "the same URI under another prefix");
+        assert_eq!(name(&t, kids[3]), qe);
+        let ak = attr_names(&t, inner);
+        assert_eq!(ak[0], format!("{}k", &pe[..pe.len() - 1]));
+        assert_eq!(ak[1], "xlink:href");
+        // SVG elements keep their local name; `svg:href` is not `href`.
+        assert_eq!(name(&t, kids[4]), "e");
+        let svg_attrs = attr_names(&t, kids[4]);
+        assert!(svg_attrs[1].starts_with("{#") && svg_attrs[1].ends_with("}href"));
+        // An empty URI undeclares the prefix: the name is taken as SVG.
+        assert_eq!(name(&t, kids[5]), "e");
+    }
+
+    #[test]
+    fn overlong_and_excess_namespaces_share_one_foreign_index() {
+        // A URI past the compare cap is foreign, even with an SVG prefix.
+        let long = format!("{SVG_NS}{}", "/".repeat(MAX_COMPARED_URI_LEN));
+        let other = format!("u:{}", "B".repeat(MAX_COMPARED_URI_LEN));
+        let doc = format!(r#"<svg><a:e xmlns:a="{long}"/><b:e xmlns:b="{other}"/></svg>"#);
+        let t = parse(&doc, 100, 10, 64).unwrap();
+        let kids = &t.nodes[t.root].children;
+        assert_eq!(name(&t, kids[0]), foreign_name(NS_OTHER, "e"));
+        assert_eq!(name(&t, kids[1]), foreign_name(NS_OTHER, "e"));
+        // Exactly at the cap, a URI is still interned on its own.
+        let at_cap = format!("u:{}", "C".repeat(MAX_COMPARED_URI_LEN - 2));
+        let t = parse(&format!(r#"<c:e xmlns:c="{at_cap}"/>"#), 10, 10, 8).unwrap();
+        assert_ne!(name(&t, t.root), foreign_name(NS_OTHER, "e"));
+
+        // The table holds at most `MAX_NAMESPACES` URIs and
+        // `MAX_NAMESPACE_BYTES`; later URIs share `NS_OTHER`.
+        let mut ns = Namespaces::default();
+        let n = if cfg!(miri) { 64 } else { MAX_NAMESPACES };
+        for i in 0..n {
+            let id = ns.intern(&format!("urn:{i}"));
+            assert!(id.is_some_and(|id| id > NS_OTHER), "{i}");
+        }
+        if !cfg!(miri) {
+            assert_eq!(ns.intern("urn:one-too-many"), Some(NS_OTHER));
+        }
+        assert_eq!(ns.intern("urn:0"), Some(NS_OTHER + 1), "known URIs keep their index");
+        assert_eq!(ns.intern(SVG_NS), Some(NS_SVG));
+        assert_eq!(ns.intern(XLINK_NS), Some(NS_XLINK));
+        assert_eq!(ns.intern(""), None);
+        let mut ns = Namespaces::default();
+        let big = "D".repeat(MAX_COMPARED_URI_LEN);
+        let fit = MAX_NAMESPACE_BYTES / MAX_COMPARED_URI_LEN;
+        let n = if cfg!(miri) { 4 } else { fit };
+        for i in 0..n {
+            assert_ne!(ns.intern(&format!("{i:04}{}", &big[4..])), Some(NS_OTHER), "{i}");
+        }
+        if !cfg!(miri) {
+            assert_eq!(ns.intern(&format!("{fit:04}{}", &big[4..])), Some(NS_OTHER));
+            assert!(ns.interned_bytes <= MAX_NAMESPACE_BYTES);
+        }
+    }
+
+    #[test]
+    fn foreign_end_tags_match_by_local_name() {
+        let doc = r#"<svg xmlns:x="urn:x"><x:g><x:a></x:a></x:g></svg>"#;
+        assert!(parse(doc, 10, 10, 8).is_ok());
+        let bad = r#"<svg xmlns:x="urn:x"><x:g></x:a></svg>"#;
+        assert!(parse(bad, 10, 10, 8).is_err());
     }
 
     #[test]
