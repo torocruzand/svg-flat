@@ -1641,19 +1641,25 @@ impl Renderer<'_> {
                 && self.can_isolate(rect)
                 && let Some(mut layer) = self.render_isolated(&prefix_transform(content, &to_buf), rect, rect)?
             {
+                // The buffer and its RGBA copy stay counted until drawn, so
+                // the filter's memory budget does not spend them twice.
+                let held = layer.data.len() * 2 + w * h * 4;
+                self.live_bytes += held;
                 let filter = Prefix::new(to_buf).filter(f, 0);
                 self.apply_filter(&mut layer, &filter);
                 let mut rgba = vec![0u8; w * h * 4];
                 to_rgba8(&mut rgba, &layer.data, false);
-                self.recycle(layer.data);
-                if let Some(image) = Pixmap::from_rgba(w as u32, h as u32, rgba) {
-                    let back = to_buf.invert().unwrap_or(Transform::IDENTITY);
-                    self.image(&ImageCommand {
+                drop(layer);
+                let drawn = match Pixmap::from_rgba(w as u32, h as u32, rgba) {
+                    Some(image) => self.image(&ImageCommand {
                         image: Arc::new(image),
-                        transform: back,
+                        transform: to_buf.invert().unwrap_or(Transform::IDENTITY),
                         smooth: true,
-                    })?;
-                }
+                    }),
+                    None => Ok(()),
+                };
+                self.live_bytes -= held;
+                drawn?;
             }
         }
         self.pop_layer();
@@ -2245,11 +2251,14 @@ impl Renderer<'_> {
         }
         match self.stack.pop() {
             Some(Entry::Real(mut layer)) => {
-                self.live_bytes -= layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
+                // Still counted while its filter runs (the filter's memory
+                // budget is what the other layers leave).
+                let held = layer.data.len() * 2 + layer.clip.as_ref().map_or(0, Vec::len);
                 self.real_layers -= 1;
                 if let Some(filter) = layer.filter.take() {
                     self.apply_filter(&mut layer, &filter);
                 }
+                self.live_bytes -= held;
                 let r = layer.rect;
                 let bands = self.bands(r.h(), r.w(), 0);
                 if let Some((dst, mods)) = target_and_modifiers(&mut self.stack) {
