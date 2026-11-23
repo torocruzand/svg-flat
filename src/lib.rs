@@ -753,6 +753,14 @@ impl SvgDocument {
         attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str())
     }
 
+    /// The number of attributes of element `id` (0 for text).
+    pub(crate) fn attr_count(&self, id: NodeId) -> usize {
+        match &self.nodes[id].kind {
+            NodeKind::Element { attrs, .. } => attrs.len(),
+            NodeKind::Text(_) => 0,
+        }
+    }
+
     pub(crate) fn href(&self, id: NodeId) -> Option<&str> {
         self.attr(id, "href").or_else(|| self.attr(id, "xlink:href"))
     }
@@ -799,8 +807,9 @@ impl SvgDocument {
     ///
     /// Rules are bucketed by their subject's id, class or tag so each element
     /// only tests candidate rules; bare `*` rules are folded once. All
-    /// matching work (including selector backtracking and value sizes) is
-    /// bounded by [`ParseOptions::max_css_work`].
+    /// matching work (including selector backtracking, attribute lookups by
+    /// the names they compare, and value sizes) is bounded by
+    /// [`ParseOptions::max_css_work`].
     fn compute_props(&mut self) -> Result<(), SvgError> {
         let mut rules: Vec<CssRule> = Vec::new();
         for id in 0..self.nodes.len() {
@@ -1192,6 +1201,9 @@ impl CssElement for TreeEl<'_> {
     fn attr(&self, name: &str) -> Option<&str> {
         self.tree.doc.attr(self.id, name)
     }
+    fn attr_lookup_cost(&self) -> usize {
+        attr_lookup_cost(self.tree.doc.attr_count(self.id))
+    }
     fn parent(&self) -> Option<Self> {
         self.link(self.tree.parent[self.id])
     }
@@ -1223,6 +1235,19 @@ impl CssElement for TreeEl<'_> {
 /// ([`build_attr_index`]); scanning up to this many names takes tens of
 /// nanoseconds and needs no memory.
 const WIDE_ELEMENT_ATTRS: usize = 16;
+
+/// Extra CSS work units of one attribute lookup on an element with `count`
+/// attributes: a quarter of the names a linear scan compares, or half the
+/// probes of the binary search on a wide element (each probe is an indirect,
+/// unpredictable comparison). Measured, a unit then costs at most about as
+/// much as a compound test on a one-attribute element (~12 ns).
+fn attr_lookup_cost(count: usize) -> usize {
+    if count > WIDE_ELEMENT_ATTRS {
+        (count.ilog2() as usize).saturating_add(1) / 2
+    } else {
+        count / 4
+    }
+}
 
 /// Sorts the attribute positions of every wide element by name. A stable
 /// sort keeps equal names in document order, so the binary search finds the
@@ -1296,6 +1321,7 @@ mod tests {
         let wide = d.resolve_fragment("#w").unwrap();
         assert_eq!(d.attr_index.len(), 1);
         assert_eq!(d.attr_index[0].0, wide);
+        assert_eq!(d.attr_count(wide), 42);
         for n in &names {
             assert_eq!(d.attr(wide, n), Some(format!("v{n}").as_str()));
         }
@@ -1307,6 +1333,17 @@ mod tests {
         let narrow: Vec<NodeId> = d.element_children(d.root).skip(1).collect();
         assert_eq!(d.attr(narrow[0], "a3"), Some("x"));
         assert_eq!(d.attr(narrow[1], "a3"), None);
+        assert_eq!(d.attr_count(narrow[1]), 0);
+    }
+
+    #[test]
+    fn attribute_lookup_cost_follows_the_compares() {
+        assert_eq!(attr_lookup_cost(0), 0);
+        assert_eq!(attr_lookup_cost(3), 0);
+        assert_eq!(attr_lookup_cost(16), 4);
+        assert_eq!(attr_lookup_cost(17), 2); // binary search: 5 probes
+        assert_eq!(attr_lookup_cost(1024), 5); // 11 probes
+        assert_eq!(attr_lookup_cost(usize::MAX), 32);
     }
 
     #[test]
