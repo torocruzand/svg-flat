@@ -421,6 +421,10 @@ pub struct SvgDocument {
     props: Vec<Vec<style::Decl>>,
     /// Parent element per node (`usize::MAX` for the root and text).
     parents: Vec<NodeId>,
+    /// Attribute positions sorted by name, for every element with more than
+    /// [`WIDE_ELEMENT_ATTRS`] attributes, ordered by node id: lookups on wide
+    /// elements are binary searches instead of linear scans.
+    attr_index: Vec<(NodeId, Box<[u32]>)>,
     options: ParseOptions,
     width: f32,
     height: f32,
@@ -494,12 +498,14 @@ impl SvgDocument {
             });
         }
         let tree = xml::parse(svg, options.max_nodes, options.max_depth, options.max_attributes)?;
+        let attr_index = build_attr_index(&tree.nodes);
         let mut doc = SvgDocument {
             nodes: tree.nodes,
             root: tree.root,
             ids: HashMap::new(),
             props: Vec::new(),
             parents: Vec::new(),
+            attr_index,
             options: options.clone(),
             width: 100.0,
             height: 100.0,
@@ -725,11 +731,26 @@ impl SvgDocument {
         }
     }
 
+    /// The value of attribute `name` on element `id`: a linear scan on
+    /// elements with up to [`WIDE_ELEMENT_ATTRS`] attributes, a binary search
+    /// of the attribute index on wider ones.
     pub(crate) fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
-        match &self.nodes[id].kind {
-            NodeKind::Element { attrs, .. } => attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str()),
-            NodeKind::Text(_) => None,
+        let NodeKind::Element { attrs, .. } = &self.nodes[id].kind else {
+            return None;
+        };
+        if attrs.len() > WIDE_ELEMENT_ATTRS
+            && let Ok(k) = self.attr_index.binary_search_by_key(&id, |&(n, _)| n)
+            && let Some((_, index)) = self.attr_index.get(k)
+        {
+            let at = |i: u32| attrs.get(i as usize);
+            let p = index.partition_point(|&i| at(i).is_some_and(|a| a.name.as_str() < name));
+            return index
+                .get(p)
+                .and_then(|&i| at(i))
+                .filter(|a| a.name == name)
+                .map(|a| a.value.as_str());
         }
+        attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str())
     }
 
     pub(crate) fn href(&self, id: NodeId) -> Option<&str> {
@@ -839,8 +860,17 @@ impl SvgDocument {
                 }
             }
         }
+        // `id` and `class` per element, looked up once: compound tests read
+        // them in O(1) however many attributes the element has.
+        let (mut el_ids, mut el_classes): (Vec<Option<&str>>, Vec<&str>) = (Vec::new(), Vec::new());
+        if !rules.is_empty() {
+            el_ids = (0..n).map(|id| self.attr(id, "id").map(str::trim)).collect();
+            el_classes = (0..n).map(|id| self.attr(id, "class").unwrap_or("")).collect();
+        }
         let tree = Tree {
             doc: self,
+            ids: &el_ids,
+            classes: &el_classes,
             parent: &parent,
             prev: &prev,
             next: &next,
@@ -891,9 +921,9 @@ impl SvgDocument {
                 }
                 candidates.clear();
                 if !rules.is_empty() {
-                    let el_id = self.attr(id, "id").map(str::trim);
+                    let el_id = el_ids.get(id).copied().flatten();
                     class_list.clear();
-                    class_list.extend(self.attr(id, "class").unwrap_or("").split_ascii_whitespace());
+                    class_list.extend(el_classes.get(id).copied().unwrap_or("").split_ascii_whitespace());
                     work = work.saturating_add(class_list.len());
                     class_list.sort_unstable();
                     class_list.dedup();
@@ -1126,6 +1156,9 @@ impl SvgDocument {
 /// Structural view of the document for selector matching.
 struct Tree<'a> {
     doc: &'a SvgDocument,
+    /// Per element: the trimmed `id` attribute and the `class` attribute.
+    ids: &'a [Option<&'a str>],
+    classes: &'a [&'a str],
     parent: &'a [usize],
     prev: &'a [usize],
     next: &'a [usize],
@@ -1151,10 +1184,10 @@ impl CssElement for TreeEl<'_> {
         self.tree.doc.name(self.id)
     }
     fn id(&self) -> Option<&str> {
-        self.tree.doc.attr(self.id, "id").map(str::trim)
+        self.tree.ids.get(self.id).copied().flatten()
     }
     fn class_attr(&self) -> &str {
-        self.tree.doc.attr(self.id, "class").unwrap_or("")
+        self.tree.classes.get(self.id).copied().unwrap_or("")
     }
     fn attr(&self, name: &str) -> Option<&str> {
         self.tree.doc.attr(self.id, name)
@@ -1184,6 +1217,31 @@ impl CssElement for TreeEl<'_> {
         let p = if from_end { c - i + 1 } else { i };
         Some(p as usize)
     }
+}
+
+/// Elements with more attributes than this get a sorted name index
+/// ([`build_attr_index`]); scanning up to this many names takes tens of
+/// nanoseconds and needs no memory.
+const WIDE_ELEMENT_ATTRS: usize = 16;
+
+/// Sorts the attribute positions of every wide element by name. A stable
+/// sort keeps equal names in document order, so the binary search finds the
+/// first one, as the linear scan does. Costs O(a log a) per element, within
+/// the parse's existing per-attribute work.
+fn build_attr_index(nodes: &[xml::Node]) -> Vec<(NodeId, Box<[u32]>)> {
+    let mut out = Vec::new();
+    for (id, node) in nodes.iter().enumerate() {
+        if let NodeKind::Element { attrs, .. } = &node.kind
+            && attrs.len() > WIDE_ELEMENT_ATTRS
+            && let Ok(len) = u32::try_from(attrs.len())
+        {
+            let name = |i: u32| attrs.get(i as usize).map(|a| a.name.as_str());
+            let mut index: Vec<u32> = (0..len).collect();
+            index.sort_by(|&a, &b| name(a).cmp(&name(b)));
+            out.push((id, index.into_boxed_slice()));
+        }
+    }
+    out
 }
 
 /// Expansion weight of one element: 1, plus 1 per 16 bytes of geometry data.
@@ -1226,6 +1284,29 @@ mod tests {
         assert_eq!(d.prop(rects[0], "fill"), Some("blue"));
         assert_eq!(d.prop(rects[1], "fill"), Some("pink"));
         assert_eq!(d.prop(rects[2], "fill"), Some("green"));
+    }
+
+    #[test]
+    fn wide_elements_find_attributes_like_a_scan() {
+        // 40 attributes in no particular order, plus narrow elements.
+        let names: Vec<String> = (0..40).map(|i| format!("a{}", (i * 17) % 40)).collect();
+        let attrs: String = names.iter().map(|n| format!(r#" {n}="v{n}""#)).collect();
+        let svg = format!(r#"<svg><g id="w"{attrs} class="k"/><g a3="x"/><g/></svg>"#);
+        let d = SvgDocument::parse(&svg).unwrap();
+        let wide = d.resolve_fragment("#w").unwrap();
+        assert_eq!(d.attr_index.len(), 1);
+        assert_eq!(d.attr_index[0].0, wide);
+        for n in &names {
+            assert_eq!(d.attr(wide, n), Some(format!("v{n}").as_str()));
+        }
+        for absent in ["", "a", "a40", "a39x", "b", "\u{10ffff}"] {
+            assert_eq!(d.attr(wide, absent), None, "{absent}");
+        }
+        assert_eq!(d.attr(wide, "id"), Some("w"));
+        assert_eq!(d.attr(wide, "class"), Some("k"));
+        let narrow: Vec<NodeId> = d.element_children(d.root).skip(1).collect();
+        assert_eq!(d.attr(narrow[0], "a3"), Some("x"));
+        assert_eq!(d.attr(narrow[1], "a3"), None);
     }
 
     #[test]
