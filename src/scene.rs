@@ -1230,6 +1230,15 @@ fn looks_like_svg(data: &[u8]) -> bool {
     text.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && text.windows(4).any(|w| w == b"<svg")
 }
 
+/// Whether a `data:` URI declares the `image/svg+xml` media type (read
+/// without decoding its payload).
+fn declares_svg(href: &str) -> bool {
+    href.trim()
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split([',', ';']).next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml"))
+}
+
 /// Maximum nesting of `feImage` content (an `feImage` showing an element
 /// whose own filter uses `feImage` …). Each filter renders at most
 /// `filter::MAX_FE_IMAGES` images, so this bounds the sub-renders at 16.
@@ -1904,7 +1913,8 @@ pub(crate) struct DocCache {
 /// lifetime, on decoding and parsing SVG documents nested as `data:`
 /// images: in total a quarter of its `max_input_bytes`
 /// ([`NESTED_INPUT_SHARE`]) of decoded text (or of parsed size, when
-/// larger), not a fresh `max_input_bytes` per distinct URI.
+/// larger), not a fresh `max_input_bytes` per distinct URI, and one
+/// `max_css_work` of stylesheet matching between them, not one each.
 ///
 /// Each parse takes a grant of half what is left and returns the unused
 /// part, so a failing document cannot starve the ones after it. Parsed
@@ -1913,6 +1923,14 @@ pub(crate) struct DocCache {
 #[derive(Clone, Copy)]
 struct NestedAllowance {
     input: usize,
+    css_work: usize,
+}
+
+/// A part of the [`NestedAllowance`] taken by one nested parse.
+#[derive(Clone, Copy)]
+struct NestedGrant {
+    input: usize,
+    css_work: usize,
 }
 
 /// The nested-parse allowance of a document is its `max_input_bytes`
@@ -2054,27 +2072,36 @@ impl DocCache {
     }
 
     /// Takes a grant from the document's nested-parse allowance: half of
-    /// what is left (rounded up), at most `cap`.
-    fn reserve_nested(&self, doc: &SvgDocument, cap: usize) -> usize {
+    /// what is left of each part (rounded up), at most `input_cap` bytes.
+    fn reserve_nested(&self, doc: &SvgDocument, input_cap: usize) -> NestedGrant {
         let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
         let left = nested.get_or_insert(NestedAllowance {
             input: doc.options.max_input_bytes / NESTED_INPUT_SHARE,
+            css_work: doc.options.max_css_work,
         });
-        let grant = (left.input - left.input / 2).min(cap);
-        left.input -= grant;
+        let grant = NestedGrant {
+            input: (left.input - left.input / 2).min(input_cap),
+            css_work: left.css_work - left.css_work / 2,
+        };
+        left.input -= grant.input;
+        left.css_work -= grant.css_work;
         grant
     }
 
-    /// Settles a grant of which `used` bytes were spent: returns the rest,
-    /// or takes the excess from what is left.
-    fn settle_nested(&self, grant: usize, used: usize) {
+    /// Settles a grant of which `used` was spent: returns the rest, or
+    /// takes the excess from what is left.
+    fn settle_nested(&self, grant: NestedGrant, used: NestedGrant) {
+        let settle = |left: usize, grant: usize, used: usize| {
+            if used <= grant {
+                left.saturating_add(grant - used)
+            } else {
+                left.saturating_sub(used - grant)
+            }
+        };
         let mut nested = self.nested.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(left) = nested.as_mut() {
-            left.input = if used <= grant {
-                left.input.saturating_add(grant - used)
-            } else {
-                left.input.saturating_sub(used - grant)
-            };
+            left.input = settle(left.input, grant.input, used.input);
+            left.css_work = settle(left.css_work, grant.css_work, used.css_work);
         }
     }
 }
@@ -3855,6 +3882,9 @@ impl<'d> Builder<'d, '_> {
 
     fn decode_image(&mut self, href: &str) -> Option<ImageSource> {
         let doc = self.doc;
+        if self.image_depth > 0 && declares_svg(href) {
+            return None; // SVG images inside SVG images: not even decoded
+        }
         let uri = crate::image::parse_data_uri(href, doc.options.max_input_bytes)?;
         // Charge decoding work to the budget.
         for _ in 0..uri.data.len() / 4096 {
@@ -3883,33 +3913,56 @@ impl<'d> Builder<'d, '_> {
         }
     }
 
-    /// Parses an SVG document nested as an image. Its decoded size comes
-    /// out of the document's [`NestedAllowance`] and a quarter of this
-    /// build's remaining image bytes (the parse holds the text and its
-    /// tree at once), its nodes and reference expansion out of this
-    /// build's visits, rather than from a fresh set of limits. The parsed
-    /// size it returns is charged by the caller.
+    /// Parses an SVG document nested as an image. Its decoded size and
+    /// stylesheet matching come out of the document's [`NestedAllowance`]
+    /// and its decoded size also out of a quarter of this build's
+    /// remaining image bytes (the parse holds the text and its tree at
+    /// once), its nodes and reference expansion out of this build's
+    /// visits, rather than from a fresh set of limits. The parsed size it
+    /// returns is charged by the caller.
     fn parse_nested(&mut self, data: &[u8]) -> Option<ImageSource> {
         let doc = self.doc;
         let cache = doc.cache();
         let grant = cache.reserve_nested(doc, self.image_bytes_left / 4);
         let left = self.budget.get();
         let opts = crate::ParseOptions {
-            max_input_bytes: grant,
-            max_nodes: doc.options.max_nodes.min(left).min(grant / NESTED_NODE_BYTES),
+            max_input_bytes: grant.input,
+            max_nodes: doc.options.max_nodes.min(left).min(grant.input / NESTED_NODE_BYTES),
             max_expanded_nodes: doc.options.max_expanded_nodes.min(left),
+            max_css_work: grant.css_work,
             ..doc.options.clone()
         };
+        // The cascade matches only `<style>` rules, so a document without
+        // one spends no CSS work; any other may have spent its whole grant
+        // (also when a later check failed).
+        let css = |styled: bool| if styled { grant.css_work } else { 0 };
         let (used, parsed) = match crate::encoding::decode(data, &opts) {
             // Inflating may have produced up to the whole grant first.
-            Err(_) if crate::inflate::is_gzip(data) => (grant, None),
-            Err(_) => (data.len().min(grant), None),
+            Err(_) if crate::inflate::is_gzip(data) => (NestedGrant { css_work: 0, ..grant }, None),
+            Err(_) => (
+                NestedGrant {
+                    input: data.len().min(grant.input),
+                    css_work: 0,
+                },
+                None,
+            ),
             Ok(text) => match SvgDocument::parse_with_options(&text, &opts) {
                 Ok(d) => {
                     let bytes = document_bytes(&d).max(text.len());
-                    (bytes, Some((d, bytes)))
+                    let styled = (0..d.node_count()).any(|id| d.name(id) == "style");
+                    let used = NestedGrant {
+                        input: bytes,
+                        css_work: css(styled),
+                    };
+                    (used, Some((d, bytes)))
                 }
-                Err(_) => (text.len(), None),
+                Err(_) => (
+                    NestedGrant {
+                        input: text.len(),
+                        css_work: css(text.contains("style")),
+                    },
+                    None,
+                ),
             },
         };
         cache.settle_nested(grant, used);
@@ -5055,5 +5108,43 @@ fn set_alpha(c: Color, a: f32) -> Color {
     Color {
         a: (a * 255.0).round() as u8,
         ..c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declares_svg_reads_only_the_media_type() {
+        assert!(declares_svg("data:image/svg+xml;base64,AAAA"));
+        assert!(declares_svg(" data: Image/SVG+XML ,<svg/>"));
+        assert!(!declares_svg("data:image/png;base64,AAAA"));
+        assert!(!declares_svg("data:,<svg/>"));
+        assert!(!declares_svg("#frag"));
+    }
+
+    #[test]
+    fn nested_grants_halve_and_settle() {
+        let doc = SvgDocument::parse(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        let cache = DocCache::default();
+        let input = doc.options.max_input_bytes / NESTED_INPUT_SHARE;
+        let css = doc.options.max_css_work;
+        let a = cache.reserve_nested(&doc, usize::MAX);
+        assert_eq!((a.input, a.css_work), (input - input / 2, css - css / 2));
+        // Unused parts come back; an overrun is taken from what is left.
+        cache.settle_nested(a, NestedGrant { input: 10, css_work: 0 });
+        let b = cache.reserve_nested(&doc, 100);
+        assert_eq!(b.input, 100);
+        cache.settle_nested(
+            b,
+            NestedGrant {
+                input: usize::MAX,
+                css_work: b.css_work,
+            },
+        );
+        let c = cache.reserve_nested(&doc, usize::MAX);
+        assert_eq!(c.input, 0);
+        assert!(c.css_work <= css / 4 + 1);
     }
 }

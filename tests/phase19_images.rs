@@ -96,3 +96,65 @@ fn nested_svg_images_count_against_max_image_bytes() {
         assert_eq!(at(7), 2);
     });
 }
+
+/// N9: nested documents used to get a full `max_css_work` each. Now they
+/// share one: each styled document takes half of what is left, and
+/// documents without a `<style>` take nothing.
+#[test]
+fn nested_svg_images_share_max_css_work() {
+    use std::fmt::Write;
+    use svg_flat::ParseOptions;
+    let styled = |i: usize| {
+        let mut s = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>rect{{fill:red}}</style><g id="s{i}">"#
+        );
+        s.push_str(&r#"<rect width="1" height="1"/>"#.repeat(50));
+        s + "</g></svg>"
+    };
+    let plain = |i: usize| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect id="p{i}" width="1" height="1"/></svg>"#
+        )
+    };
+    // The least CSS work one styled document needs on its own.
+    let parses =
+        |work: usize| SvgDocument::parse_with_options(&styled(0), &ParseOptions::default().max_css_work(work)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1usize << 20);
+    assert!(parses(hi) && !parses(lo));
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if parses(mid) { hi = mid } else { lo = mid }
+    }
+    let need = hi;
+    let mut outer = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">"#);
+    let uri = |s: String| {
+        s.replace('%', "%25")
+            .replace('#', "%23")
+            .replace('"', "%22")
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+    };
+    for i in 0..4 {
+        write!(
+            outer,
+            r#"<image width="10" height="10" href="data:image/svg+xml,{}"/>"#,
+            uri(styled(i))
+        )
+        .unwrap();
+    }
+    for i in 0..4 {
+        write!(
+            outer,
+            r#"<image width="10" height="10" href="data:image/svg+xml,{}"/>"#,
+            uri(plain(i))
+        )
+        .unwrap();
+    }
+    outer.push_str("</svg>");
+    // Three documents' worth: the first styled one gets 1.5x what it needs,
+    // the second 0.75x (and fails), the rest less. Unfixed, all four drew.
+    let doc = SvgDocument::parse_with_options(&outer, &ParseOptions::default().max_css_work(3 * need)).unwrap();
+    assert_eq!(fills(&doc.flatten(10, 10, Color::BLACK)), 50 + 4);
+    let doc = SvgDocument::parse(&outer).unwrap();
+    assert_eq!(fills(&doc.flatten(10, 10, Color::BLACK)), 4 * 50 + 4);
+}
