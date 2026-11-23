@@ -1,18 +1,44 @@
+# Fast gates. Pull requests run the Linux jobs (about 10 billed minutes);
+# a push to main (one per merge) runs macOS, Windows, AddressSanitizer and
+# the cargo-fuzz smoke run instead. The slow tools are in verification.yml.
 name: CI
 
 on:
   push:
     branches: [main]
+    # Documentation-only changes skip CI. GitHub has no negation in
+    # paths-ignore, so this is paths with exclusions; README.md stays in
+    # because src/lib.rs includes it as the crate docs (doc-tested).
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - README.md
   pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - README.md
+  # The release gate (release-gate.yml) runs every job here.
+  workflow_call:
 
 permissions:
   contents: read
+
+# One run per workflow, event and branch: a new push cancels the run it
+# supersedes. The literal prefix keeps this group distinct from the caller's
+# when another workflow calls this one; the event keeps a merge from
+# cancelling a scheduled or manual run on main.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
-  # Nightly for the verification jobs (Miri, sanitizers); keep in sync with
+  # Nightly for AddressSanitizer; keep in sync with
   # fuzz-libfuzzer/rust-toolchain.toml and verification.yml.
   NIGHTLY: nightly-2026-11-22
 
@@ -23,7 +49,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Linux on pull requests; macOS (billed x10) and Windows (x2) once
+        # per merge; all three in any other run (the release gate).
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || github.event_name == 'push' && '["macos-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       # rust-toolchain.toml pins Rust 1.100.0 (the MSRV).
@@ -34,16 +62,9 @@ jobs:
       - name: Release-mode tests (optimizer-sensitive numerics)
         run: cargo test --release --all-targets
 
-  latest-stable:
-    name: Test (latest stable)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup override set stable
-      - run: cargo test --all-targets
-
   lint:
     name: Clippy, rustfmt, docs, policy
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,6 +78,7 @@ jobs:
 
   wasm:
     name: Build (wasm32)
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -65,6 +87,7 @@ jobs:
 
   fuzz-smoke:
     name: Fuzz (smoke)
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,33 +100,9 @@ jobs:
           name: fuzz-smoke-findings
           path: fuzz/findings
 
-  compare-resvg:
-    name: compare-resvg (tool)
-    runs-on: ubuntu-latest
-    # A standalone crate with its own lock file: resvg and its dependencies
-    # are built here only, never in the library jobs.
-    defaults:
-      run:
-        working-directory: tools/compare-resvg
-    steps:
-      - uses: actions/checkout@v7
-      - run: cargo fmt -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - name: Smoke run on tests/data (fails if svg-flat panics, crashes or hangs)
-        run: |
-          cargo run --locked --release -- --out "$RUNNER_TEMP/compare" \
-            ../../tests/data/settings.svg ../../tests/data/settings.svgz ../../tests/data/regressions
-          test -s "$RUNNER_TEMP/compare/comparison-report.md"
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: compare-resvg-smoke
-          path: ${{ runner.temp }}/compare
-          if-no-files-found: ignore
-
   libfuzzer-smoke:
     name: cargo-fuzz (smoke)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:
       # The prebuilt cargo-fuzz is a musl binary and would default to the
@@ -135,23 +134,15 @@ jobs:
           name: libfuzzer-smoke-artifacts
           path: fuzz-libfuzzer/artifacts
 
-  miri:
-    name: Miri (unit tests)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
-      - run: cargo "+$NIGHTLY" miri setup
-      # Slow loops sample their inputs under cfg(miri).
-      - run: cargo "+$NIGHTLY" miri test --lib
-
   sanitizers:
     name: Sanitizer (${{ matrix.sanitizer }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        sanitizer: [address, thread]
+        # ThreadSanitizer runs weekly (verification.yml).
+        sanitizer: [address]
     env:
       # Sanitizer flags replace the workflow's -D warnings (lints run in `lint`).
       RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
@@ -161,55 +152,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
-      # std is rebuilt instrumented (required for TSan to see std's atomics,
-      # and for complete ASan coverage). Includes the threaded tests.
+      # std is rebuilt instrumented, for complete ASan coverage. Includes the
+      # threaded tests.
       - run: cargo "+$NIGHTLY" test -Zbuild-std --target x86_64-unknown-linux-gnu --lib --tests
-
-  unsafe-audit:
-    name: Unsafe audit (cargo-geiger)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-geiger@0.14.0
-      # Scans the library only: the fuzz and tool crates are separate
-      # packages outside its dependency graph (which is empty).
-      - name: No unsafe code, forbid(unsafe_code) declared
-        run: |
-          cargo geiger --output-format Json > geiger.json
-          jq -e '.packages[] | select(.package.id.name == "svg-flat") | .unsafety
-            | .forbids_unsafe and ([.used[], .unused[] | .unsafe_] | add) == 0' geiger.json
-
-  kani:
-    name: Kani proofs
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Kani 0.68.0
-        run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
-      - run: cargo kani --lib -Z stubbing
-
-  coverage:
-    name: Coverage (informational)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    env:
-      # Instrumented builds are slower; scale the timing-bound tests.
-      SVG_FLAT_TEST_TIME_SCALE: "4"
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup component add llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-      - run: cargo llvm-cov --all-targets --summary-only
 
   semver:
     name: API compatibility (informational)
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -223,3 +172,65 @@ jobs:
       # API frozen for 0.1.0 (.github/semver-baseline). After the first
       # release this becomes --baseline-version (see RELEASING.md).
       - run: cargo semver-checks --baseline-rev "$(cat .github/semver-baseline)"
+
+  # Memory and time per input byte (phase 18, audit L6): every document in
+  # tests/data/amplification (the audit's PoCs) and the regression and
+  # image-bomb corpora is parsed and rendered at 1024² with the default
+  # limits, one process each, under a 4 GiB address-space cap that Linux
+  # enforces. A file fails the job if the process does not exit cleanly,
+  # peaks above 2 GiB or runs longer than 120 s. CI only: macOS does not
+  # enforce memory limits, so never run this loop on a developer machine.
+  # On a pull request it runs only if the library or the job's inputs
+  # changed; not on main (the PR ran it).
+  amplification:
+    name: Amplification (memory and time per input byte)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pull_request merge commit and its base parent.
+          fetch-depth: 2
+      - name: Check for changed inputs
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD \
+            | grep -qE '^(src/|examples/amplification\.rs$|tests/data/(amplification|regressions|images)/|\.github/workflows/ci\.yml$)'; then
+            echo run=true >> "$GITHUB_OUTPUT"
+          else
+            echo "No library or amplification input changed: skipped." >> "$GITHUB_STEP_SUMMARY"
+            echo run=false >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.run == 'true'
+        run: cargo build --release --example amplification
+      - name: Measure
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          fail=0
+          {
+            echo '| file | input bytes | peak RSS MiB | RSS KiB per input byte | wall s | output |'
+            echo '|---|---:|---:|---:|---:|---|'
+          } > amplification.md
+          for f in tests/data/amplification/* tests/data/regressions/*.svg tests/data/images/*.svgz; do
+            bytes=$(stat -c %s "$f")
+            rc=0
+            out=$(/usr/bin/time -o time.txt -f '%M %e' \
+              prlimit --as=4294967296 -- target/release/examples/amplification "$f" 1024 2>&1) || rc=$?
+            read -r rss_kib wall < <(tail -1 time.txt)
+            per_byte=$(awk -v r="$rss_kib" -v b="$bytes" 'BEGIN { printf "%.1f", r / (b > 0 ? b : 1) }')
+            echo "| ${f#tests/data/} | $bytes | $((rss_kib / 1024)) | $per_byte | $wall | ${out//|/\\|} |" >> amplification.md
+            if [ "$rc" -ne 0 ] || [ "$rss_kib" -gt $((2048 * 1024)) ] || awk -v w="$wall" 'BEGIN { exit !(w > 120) }'; then
+              echo "::error file=$f::exit $rc, peak ${rss_kib} KiB, ${wall} s"
+              fail=1
+            fi
+          done
+          cat amplification.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
+      - if: always() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: amplification
+          path: amplification.md

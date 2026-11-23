@@ -8,25 +8,36 @@ either installed by CI or lives in a standalone, unpublished crate with its
 own `Cargo.toml` and lock file, so none of them appear in the library's
 dependency graph (and none are counted by the unsafe-code check).
 
-| Tool | Scope | Pull requests | Scheduled (`verification.yml`, weekly + manual) |
-|---|---|---|---|
-| Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | 1.2M cases nightly (`fuzz.yml`) |
-| cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | 30 s per target | 20 min per target |
-| Miri | undefined behaviour, leaks, data races in the interpreter | unit tests | unit + `tests/api.rs` |
-| AddressSanitizer (+ LeakSanitizer), ThreadSanitizer | whole test suite, std rebuilt | yes | — |
-| MemorySanitizer | whole test suite, std rebuilt | — | yes |
-| cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | yes | — |
-| Kani 0.68.0 | 9 bounded proofs of small critical functions | yes (~30 s of proving) | — |
-| cargo-mutants 27.1.0 | mutation testing of the parsers and decoders | — (CI only, never locally) | 8 shards |
-| [compare-resvg](../tools/compare-resvg/README.md) | differential rendering against resvg 0.50.0 | builds, lints, smoke run on `tests/data` | resvg suite on demand (`compare-resvg.yml`) |
-| Amplification (`examples/amplification.rs`) | peak memory and time per input byte of the audit PoCs (`tests/data/amplification`), regressions and image bombs, under a 4 GiB `prlimit` | — (CI only, never locally) | every file: clean exit, ≤ 2 GiB, ≤ 120 s |
+| Tool | Scope | Pull requests (`ci.yml`) | Push to `main` (`ci.yml`) | Weekly (`verification.yml`) | Manual only |
+|---|---|---|---|---|---|
+| Tests, debug + release | whole suite | Linux | macOS, Windows | latest stable (Linux) | — |
+| Grammar fuzzer (`fuzz/`) | whole pipeline, generated SVG | 20k cases | — | 1.2M cases nightly (`fuzz.yml`) | — |
+| cargo-fuzz / libFuzzer (`fuzz-libfuzzer/`) | 7 targets, coverage-guided, ASan | — | 30 s per target | — | 20 min per target (`scope: fuzz`) |
+| Miri | undefined behaviour, leaks, data races in the interpreter | — | — | unit + `tests/api.rs` | — |
+| AddressSanitizer (+ LeakSanitizer) | whole test suite, std rebuilt | — | yes | — | — |
+| ThreadSanitizer, MemorySanitizer | whole test suite, std rebuilt | — | — | yes | — |
+| cargo-geiger 0.14.0 | no `unsafe` anywhere in the library, `forbid(unsafe_code)` declared | — | — | yes | — |
+| Kani 0.68.0 | 9 bounded proofs of small critical functions | — | — | yes (~30 s of proving) | — |
+| cargo-mutants 27.1.0 | mutation testing of the parsers and decoders (CI only, never locally) | — | — | — | 8 shards (`scope: mutants`) |
+| [compare-resvg](../tools/compare-resvg/README.md) | differential rendering against resvg 0.50.0 | only PRs that change the tool: builds, lints, smoke run on `tests/data`, resvg suite | — | — | resvg suite (`compare-resvg.yml`) |
+| Amplification (`examples/amplification.rs`) | peak memory and time per input byte of the audit PoCs (`tests/data/amplification`), regressions and image bombs, under a 4 GiB `prlimit` (CI only, never locally) | only PRs that change `src/` or its inputs: every file, clean exit, ≤ 2 GiB, ≤ 120 s | — | — | — |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
 0.4.10. GitHub Actions in the verification jobs are pinned by commit SHA.
 
-The scheduled workflow also runs on any pull request that changes it, with
-shortened durations, so its jobs are known to work before they are merged.
+GitHub Actions minutes are the budget, so each job runs as rarely as its
+risk allows. Pull requests run the fast Linux gates (about 10 billed
+minutes) and skip changes to Markdown files (except `README.md`, the crate
+docs) and `docs/`. A push to `main`, once per merge, runs the jobs billed
+at a premium (macOS ×10, Windows ×2) or that take minutes. A new push
+cancels the run it supersedes. `verification.yml` runs weekly, or on
+demand with `scope` set to `weekly`, `mutants`, `fuzz` or `all`; a pull
+request that changes it runs short versions of its quick jobs, 60 s of
+cargo-fuzz per target and one mutants shard, so they are known to work
+before they are merged. Before a release, the manual **release gate**
+(`release-gate.yml`) runs everything above in one run: every `ci.yml` job
+on all three systems, every `verification.yml` job and the grammar fuzz.
 
 ## cargo-fuzz (libFuzzer)
 
@@ -85,7 +96,8 @@ Local runs of about 10 minutes per target (2026-11-22; roughly 7M `png`,
 
 ## Amplification
 
-The weekly `amplification` job (`verification.yml`) runs
+The `amplification` job (`ci.yml`, on pull requests that change `src/`,
+`examples/amplification.rs`, its corpora or `ci.yml`) runs
 `examples/amplification.rs` once per document in `tests/data/amplification`
 (the phase 18 PoCs: PNG bombs, a 1.2M-cubic path, `<use>` overdraw and
 filtered-layer fan-out, convolution and turbulence chains, nested rotated
@@ -138,9 +150,9 @@ nightly sanitizers on Linux, with the standard library rebuilt
 instrumented (`-Zbuild-std`) and `SVG_FLAT_TEST_TIME_SCALE=8` for the
 timing bounds:
 
-- **AddressSanitizer** (pull requests): out-of-bounds and use-after-free;
+- **AddressSanitizer** (push to `main`): out-of-bounds and use-after-free;
   on Linux it includes LeakSanitizer. libFuzzer runs also use ASan.
-- **ThreadSanitizer** (pull requests): data races, mainly in the opt-in
+- **ThreadSanitizer** (weekly): data races, mainly in the opt-in
   rasterizer threads (`std::thread::scope` bands and the job queue).
   Rebuilding std is required, or TSan reports false races inside std's
   uninstrumented atomics.
@@ -231,7 +243,8 @@ mutated test processes to 40-80 GiB each and panicked the kernel three
 times (watchdog timeouts), and macOS does not enforce `ulimit -v`, so
 there is no safe local setting. The same rule applies to any other
 open-ended local run; cargo-fuzz keeps its default `-rss_limit_mb`. The
-weekly `mutants` job (8 shards) runs each test process under
+manual `mutants` job (8 shards; `verification.yml` with `scope: mutants`
+or the release gate) runs each test process under
 `prlimit --as=4294967296` (4 GiB, enforced by Linux, applied through the
 cargo runner so rustc is not limited), with `-j 1` and a test timeout of
 twice the unmutated baseline (at least 60 s), so a runaway mutant dies
@@ -248,8 +261,8 @@ so these mutants fail tests instead of running away.
 | Before new tests (all 5 modules) | 699 | 95 | 28 | 10 | 88.4% |
 | After new tests (`image`, `inflate`, `encoding`: 556 mutants; the `lexer` / `xml` shards were stopped, see above) | 526 | 22 | 0 | 8 | 96.0% |
 
-The weekly CI run is the authoritative score from now on (download the
-`mutants-shard-*` artifacts).
+The CI run (manual, and in the release gate) is the authoritative score
+from now on (download the `mutants-shard-*` artifacts).
 
 Surviving mutants that mattered became tests (security and limit logic
 first): the exact `max_input_bytes`, `max_nodes` and `max_depth`
@@ -304,9 +317,10 @@ cd tools/compare-resvg
 cargo run --release -- --out report path/to/svgs
 ```
 
-CI builds and lints it, runs its unit tests and runs it on the
-`tests/data` inputs on every pull request; the manual `compare-resvg`
-workflow runs it on the pinned resvg test suite and uploads the report.
+The `compare-resvg` workflow builds and lints it, runs its unit tests and
+runs it on the `tests/data` inputs, then on the pinned resvg test suite,
+and uploads the report. It runs on demand and on pull requests that change
+the tool.
 
 **Findings** (resvg suite at commit 433d021, 1801 files, intrinsic size,
 threshold 3): svg-flat never panicked, crashed or hung; both rendered 1751
