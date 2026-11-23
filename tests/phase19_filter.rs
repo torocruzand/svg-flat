@@ -7,11 +7,13 @@
 //! budget (a full budget projected to ~83 s). Each primitive is now
 //! weighted by its measured kernel cost and every conversion is charged.
 //!
-//! Each test lays out eight filtered 16 × 16 squares in a row and gives the
-//! renderer a budget of about 2.5 squares at the new weights: the first
-//! square is drawn and the last one is not. At the old weights all eight
-//! fitted. The assertions hold whether an over-budget filter is hidden or
-//! first retried at reduced resolution.
+//! Each test lays out eight filtered 16 × 16 squares of 1 px black and
+//! white stripes in a row and gives the renderer a budget of about 2.5
+//! squares at the new weights: the first square is filtered at full
+//! resolution and the last one is not. At the old weights all eight fitted.
+//! "Not at full resolution" covers both outcomes of an over-budget filter:
+//! hidden (transparent) or retried at reduced resolution (the stripes
+//! average out). Either way two neighbouring columns come out equal.
 
 mod common;
 
@@ -24,16 +26,17 @@ const SIDE: u32 = 16;
 /// Squares in the row.
 const COUNT: u32 = 8;
 
-/// Eight squares in a row, each filtered by `primitives`.
+/// Eight striped squares in a row, each filtered by `primitives`.
 fn row(primitives: &str) -> SvgDocument {
     let mut s = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{SIDE}"><filter id="f" x="0" y="0" width="1" height="1">{primitives}</filter>"#,
         w = SIDE * COUNT
     );
+    let stripes: String = (0..SIDE / 2).map(|j| format!("M{} 0h1v{SIDE}h-1z", 2 * j)).collect();
     for i in 0..COUNT {
         let _ = write!(
             s,
-            r##"<rect x="{x}" width="{SIDE}" height="{SIDE}" fill="#8a4" filter="url(#f)"/>"##,
+            r#"<g filter="url(#f)" transform="translate({x} 0)"><rect width="{SIDE}" height="{SIDE}"/><path d="{stripes}" fill="white"/></g>"#,
             x = i * SIDE
         );
     }
@@ -41,26 +44,31 @@ fn row(primitives: &str) -> SvgDocument {
     SvgDocument::parse(&s).unwrap()
 }
 
-/// Alpha at the centre of every square, rendered with `max_pixel_work`.
-fn alphas(doc: &SvgDocument, max_pixel_work: u64) -> Vec<u8> {
+/// For every square, whether it was filtered at full resolution: opaque,
+/// with a white and a black column side by side at its centre.
+fn sharp(doc: &SvgDocument, max_pixel_work: u64) -> Vec<bool> {
     let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(max_pixel_work));
     let p = timed(|| doc.render_rgba_with_options(SIDE * COUNT, SIDE, Color::BLACK, &opts)).unwrap();
     (0..COUNT)
-        .map(|i| p.pixel(i * SIDE + SIDE / 2, SIDE / 2).map_or(0, |c| c.a))
+        .map(|i| {
+            let px = |x: u32| p.pixel(i * SIDE + x, SIDE / 2).unwrap_or(Color::rgba(0, 0, 0, 0));
+            let (white, black) = (px(SIDE / 2), px(SIDE / 2 + 1));
+            white.a > 200 && black.a > 200 && white.g > 200 && black.g < 50
+        })
         .collect()
 }
 
-/// Asserts all squares draw at the defaults, and that a budget of
-/// `units_per_pixel × 2.5` squares stops the row before its last square.
+/// Asserts all squares are filtered at full resolution at the defaults, and
+/// that a budget of `units_per_pixel × 2.5` squares stops the row before
+/// its last square.
 fn assert_charged(doc: &SvgDocument, units_per_pixel: u64) {
-    let all = alphas(doc, RenderLimits::default().max_pixel_work);
-    assert!(all.iter().all(|&a| a > 200), "default budget: {all:?}");
+    let all = sharp(doc, RenderLimits::default().max_pixel_work);
+    assert!(all.iter().all(|&s| s), "default budget: {all:?}");
     let square = units_per_pixel * u64::from(SIDE * SIDE);
-    let limited = alphas(doc, square * 5 / 2);
-    assert!(limited[0] > 200, "the first square fits: {limited:?}");
-    assert_eq!(
-        limited[COUNT as usize - 1],
-        0,
+    let limited = sharp(doc, square * 5 / 2);
+    assert!(limited[0], "the first square fits: {limited:?}");
+    assert!(
+        !limited[COUNT as usize - 1],
         "the last square is over budget: {limited:?}"
     );
 }
