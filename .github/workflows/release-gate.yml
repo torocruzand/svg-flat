@@ -1,0 +1,33 @@
+# Release gate: the full matrix in one manual run, before a release tag
+# (see RELEASING.md and docs/verification.md). It runs every ci.yml job on
+# Linux, macOS and Windows, every verification.yml job (weekly ones, the 8
+# cargo-mutants shards and long cargo-fuzz) and the 1.2M-case grammar fuzz.
+# About 500-700 billed minutes: dispatch it from the final commit on main.
+name: Release gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per cargo-fuzz target
+        default: "1200"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  verification:
+    uses: ./.github/workflows/verification.yml
+    with:
+      scope: all
+      fuzz_seconds: ${{ inputs.fuzz_seconds }}
+
+  grammar-fuzz:
+    uses: ./.github/workflows/fuzz.yml

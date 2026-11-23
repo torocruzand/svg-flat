@@ -20,6 +20,8 @@ on:
       - "!**.md"
       - "!docs/**"
       - README.md
+  # The release gate (release-gate.yml) runs every job here.
+  workflow_call:
 
 permissions:
   contents: read

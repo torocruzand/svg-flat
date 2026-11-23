@@ -29,6 +29,15 @@ on:
       fuzz_seconds:
         description: Seconds per cargo-fuzz target
         default: "1200"
+  # The release gate (release-gate.yml) calls this with scope all.
+  workflow_call:
+    inputs:
+      scope:
+        type: string
+        required: true
+      fuzz_seconds:
+        type: string
+        default: "1200"
 
 permissions:
   contents: read

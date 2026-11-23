@@ -8,6 +8,8 @@ on:
       iterations:
         description: Cases per seed
         default: "300000"
+  # The release gate (release-gate.yml) runs it with the default iterations.
+  workflow_call:
 
 permissions:
   contents: read
