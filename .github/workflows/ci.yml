@@ -6,10 +6,31 @@ name: CI
 on:
   push:
     branches: [main]
+    # Documentation-only changes skip CI. GitHub has no negation in
+    # paths-ignore, so this is paths with exclusions; README.md stays in
+    # because src/lib.rs includes it as the crate docs (doc-tested).
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - README.md
   pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - README.md
 
 permissions:
   contents: read
+
+# One run per workflow, event and branch: a new push cancels the run it
+# supersedes. The literal prefix keeps this group distinct from the caller's
+# when another workflow calls this one; the event keeps a merge from
+# cancelling a scheduled or manual run on main.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

@@ -21,6 +21,14 @@ on:
 permissions:
   contents: read
 
+# One run per workflow, event and branch: a new push cancels the run it
+# supersedes. The literal prefix keeps this group distinct from the caller's
+# when another workflow calls this one; the event keeps a merge from
+# cancelling a scheduled or manual run on main.
+concurrency:
+  group: compare-resvg-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
