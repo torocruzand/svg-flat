@@ -181,10 +181,12 @@ pub struct RenderLimits {
     /// from the header, before anything is decompressed.
     pub max_image_bytes: usize,
     /// Maximum pixel work per render, in units of roughly one pixel blended
-    /// once (a few nanoseconds). Every draw costs its scanned area, every
-    /// layer its area, every filter its area times a per-primitive weight
-    /// (a 15×15 convolution weighs ~110, `feFlood` 1), every clip shape its
-    /// area. Once spent, the rest of the scene is dropped, like past
+    /// once (a few nanoseconds). Every draw costs its scanned area plus its
+    /// edges (the pixel rows each spans, times 8 sub-scanlines and a sort
+    /// weight of 1 to 6 that grows with the edge count), every layer its
+    /// area, every filter its area times a per-primitive weight (a 15×15
+    /// convolution weighs ~110, `feFlood` 1), every clip shape its area
+    /// plus its edges. Once spent, the rest of the scene is dropped, like past
     /// [`max_scene_commands`](Self::max_scene_commands). The default
     /// (2³², about ten seconds on a laptop) is 64 full-canvas passes at
     /// the largest output size; it bounds render time for hosts that do
@@ -1536,7 +1538,7 @@ impl Renderer<'_> {
                     // Layers count against `max_scene_commands` like draws;
                     // past it, a layer is skipped with its content.
                     match b {
-                        Some(b) if self.take_draw() && self.charge_work(b.rect.area()) => {
+                        Some(b) if self.take_draw() && self.charge_work(b.rect.area() as u64) => {
                             if let Some(f) = l.filter.as_deref()
                                 && needs_filter_space(&f.transform)
                             {
@@ -1635,7 +1637,7 @@ impl Renderer<'_> {
                 y1: h,
             };
             // Copy the content only once the buffer is known to fit.
-            if self.charge_work(rect.area())
+            if self.charge_work(rect.area() as u64)
                 && self.can_isolate(rect)
                 && let Some(mut layer) = self.render_isolated(&prefix_transform(content, &to_buf), rect, rect)?
             {
@@ -1700,8 +1702,7 @@ impl Renderer<'_> {
     /// when they were emitted; they are bounded by their own data.
     /// Spends `units` of pixel work; `false` (and nothing left) when they
     /// do not fit `max_pixel_work`, which drops the rest of the scene.
-    fn charge_work(&mut self, units: usize) -> bool {
-        let units = units as u64;
+    fn charge_work(&mut self, units: u64) -> bool {
         if units > self.work_left {
             self.work_left = 0;
             return false;
@@ -1852,13 +1853,16 @@ impl Renderer<'_> {
         shader: &Shader,
         anti_alias: bool,
     ) -> Result<(), SvgError> {
-        if !self.build_edges(polys, rect) {
+        let Some(edge_work) = self.build_edges(polys, rect) else {
             return Ok(());
-        }
+        };
         let Some(setup) = ScanSetup::new(&mut self.edges, rect) else {
             return Ok(());
         };
-        if !self.charge_work(setup.rect.w().saturating_mul(setup.y_end - setup.y_start)) {
+        // The scanned area, plus the edges: a path of many tall edges costs
+        // far more than its bounding box.
+        let area = setup.rect.w().saturating_mul(setup.y_end - setup.y_start) as u64;
+        if !self.charge_work(area.saturating_add(edge_work)) {
             return Ok(());
         }
         let edges = core::mem::take(&mut self.edges);
@@ -1928,10 +1932,14 @@ impl Renderer<'_> {
             .max(1)
     }
 
-    /// Builds the edge list for polygons clipped to `rect`. Returns `false`
-    /// if there is nothing to draw or the edge budget is exceeded.
-    fn build_edges<'p>(&mut self, polys: impl Iterator<Item = &'p [Point]>, rect: IRect) -> bool {
+    /// Builds the edge list for polygons clipped to `rect` and returns its
+    /// work in [`max_pixel_work`](RenderLimits::max_pixel_work) units (see
+    /// [`edge_work`]). `None` if there is nothing to draw or the edge budget
+    /// is exceeded.
+    fn build_edges<'p>(&mut self, polys: impl Iterator<Item = &'p [Point]>, rect: IRect) -> Option<u64> {
         self.edges.clear();
+        // Pixel rows the edges span inside `rect`.
+        let mut rows = 0u64;
         let (left, right) = (rect.x0 as f32, rect.x1 as f32);
         let (top, bottom) = (rect.y0 as f32, rect.y1 as f32);
         for poly in polys {
@@ -1968,13 +1976,15 @@ impl Renderer<'_> {
                     dir,
                     dxdy,
                 });
+                // Both ends are finite, so is the span (`as` saturates).
+                rows = rows.saturating_add((q.y.min(bottom).ceil() - p.y.max(top).floor()) as u64);
                 if self.edges.len() > self.limits.max_path_edges {
                     self.edges.clear();
-                    return false;
+                    return None;
                 }
             }
         }
-        !self.edges.is_empty()
+        (!self.edges.is_empty()).then(|| edge_work(rows, self.edges.len()))
     }
 
     /// Pushes a layer for `l`, with its filter when `filtered` (a layer
@@ -2288,7 +2298,7 @@ impl Renderer<'_> {
             let Some(sb) = IRect::from_rect(&bounds.outset(1.0), rect) else {
                 continue;
             };
-            if !self.charge_work(sb.area()) {
+            if !self.charge_work(sb.area() as u64) {
                 break;
             }
             let covered = IRect::from_rect(&bounds, rect).is_none_or(|tight| {
@@ -2306,10 +2316,13 @@ impl Renderer<'_> {
             ) else {
                 continue;
             };
-            if !self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) {
+            let Some(edge_work) = self.build_edges(polys.iter().map(|p| p.points.as_slice()), sb) else {
                 continue;
-            }
+            };
             drop(polys);
+            if !self.charge_work(edge_work) {
+                break;
+            }
             // A shape with its own clip contributes only inside it. Children
             // usually share one clip, so the last mask is reused when it
             // covers this shape.
@@ -2419,6 +2432,19 @@ fn extend_full_run(run: &mut (usize, usize), cells: &[f32], x0: usize) {
             *run = (a, b);
         }
     }
+}
+
+/// Work of scanning `n` edges spanning `rows` pixel rows in all, in
+/// [`max_pixel_work`](RenderLimits::max_pixel_work) units: every edge is a
+/// crossing on each sub-scanline it spans, kept in order by an insertion
+/// sort while edges stay parallel (about one unit each, measured) and by a
+/// full sort when they cross, whose cost per crossing grows with
+/// `log2(n)`: about 4 units at 50 000 crossing edges. The weight follows
+/// the crossing case, so a path of many tall edges can never cost more
+/// time than it is charged.
+fn edge_work(rows: u64, n: usize) -> u64 {
+    let weight = u64::from(n.max(1).ilog2().div_ceil(4)).max(1);
+    rows.saturating_mul(SUBSAMPLES as u64).saturating_mul(weight)
 }
 
 /// Scan-converts `edges` within `rect`, calling `emit(y, x0, coverage_row)`
@@ -3667,7 +3693,7 @@ mod tests {
             y1: h,
         };
         let mut out = vec![0f32; w * h];
-        if r.build_edges(polys.iter().map(Vec::as_slice), rect) {
+        if r.build_edges(polys.iter().map(Vec::as_slice), rect).is_some() {
             let mut edges = r.edges.clone();
             scan(
                 &mut edges,
@@ -3932,6 +3958,20 @@ mod phase19 {
         // full resolution `per` times it, at half resolution a quarter.
         let p = render(area * (per / 2 + 8));
         assert_eq!(centre(&p), red, "half the full filter cost");
+    }
+
+    /// N3: edge work follows the measured scan cost. 100 000 full-height
+    /// edges at 1024 rows take ~2 s and fit the default budget (2³², ~10 s);
+    /// 400 000 (9 s) and the 4M-edge projection (~6 min) do not.
+    #[test]
+    fn edge_work_tracks_scan_cost() {
+        let default = RenderLimits::default().max_pixel_work;
+        assert!(edge_work(100_000 * 1024, 100_000) < default);
+        assert!(edge_work(400_000 * 1024, 400_000) > default);
+        assert!(edge_work(4_000_000 * 4096, 4_000_000) > default * 16);
+        assert_eq!(edge_work(64, 4), 64 * SUBSAMPLES as u64);
+        assert_eq!(edge_work(0, 0), 0);
+        assert_eq!(edge_work(u64::MAX, usize::MAX), u64::MAX);
     }
 
     /// N8: the depth-bounded copy renders exactly like the original, which

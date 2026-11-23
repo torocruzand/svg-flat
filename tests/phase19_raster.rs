@@ -6,6 +6,9 @@
 //!   sized from its layer with edge bleed (16 Mpx at any output size), and
 //!   when that was too large the reduced-resolution buffer never fit
 //!   because of rounding, so the element vanished.
+//! - N3 (edges): a fill was charged its bounding box only, so a 1-pixel
+//!   wide path of 400 000 full-height edges (4.4 KB gzipped) took 9 s per
+//!   draw, even under a `max_pixel_work` 4096 times below the default.
 
 mod common;
 
@@ -158,5 +161,18 @@ fn deep_masks_in_a_skewed_filter_layer_render() {
         let r = timed(|| render_scene_with_options(&s, &RasterOptions::default()));
         assert!(r.is_ok(), "skew={skew}: {r:?}");
         drop_iteratively(s);
+    }
+}
+
+/// N3: the 400 000-edge path is charged its edges and skipped up front,
+/// at the default budget (it took 9 s) and under a small one.
+#[test]
+fn edge_heavy_fill_is_charged_its_edges() {
+    let doc = SvgDocument::from_bytes(&data("tests/data/amplification/edges400k.svg.gz")).unwrap();
+    for work in [RenderLimits::default().max_pixel_work, 1 << 20] {
+        let opts = RenderOptions::default().limits(RenderLimits::default().max_pixel_work(work));
+        let t = std::time::Instant::now();
+        doc.render_rgba_with_options(1024, 1024, Color::BLACK, &opts).unwrap();
+        assert!(t.elapsed() < common::time_bound() / 10, "{work}: {:?}", t.elapsed());
     }
 }
