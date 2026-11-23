@@ -896,6 +896,112 @@ const BLEED_MIN_PIXELS: usize = 1 << 18;
 /// layer (8) plus the filter's f32 RGBA buffers (at least 64), with slack.
 const BLEED_BYTES_PER_PIXEL: usize = 128;
 
+/// Largest area in pixels a filtered layer whose region covers `on_canvas`
+/// pixels of the canvas may grow to: [`BLEED_AREA_FACTOR`] times that
+/// (at least [`BLEED_MIN_PIXELS`]), within `MAX_FILTER_PIXELS`.
+fn area_cap(on_canvas: usize) -> usize {
+    on_canvas
+        .saturating_mul(BLEED_AREA_FACTOR)
+        .clamp(BLEED_MIN_PIXELS, crate::filter::MAX_FILTER_PIXELS)
+}
+
+/// [`area_cap`] for edge bleed, which also keeps within `max_layer_bytes`
+/// at [`BLEED_BYTES_PER_PIXEL`].
+fn bleed_cap(on_canvas: usize, max_layer_bytes: usize) -> usize {
+    area_cap(on_canvas).min(max_layer_bytes / BLEED_BYTES_PER_PIXEL)
+}
+
+/// A filter-space buffer: its origin and size in buffer pixels, and the
+/// resolution divisor `k` (buffer pixel = `k` filter-space units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FilterBuf {
+    x0: f64,
+    y0: f64,
+    w: usize,
+    h: usize,
+    k: f64,
+}
+
+/// Pixels of `r` at `1/k` resolution, snapped outwards to whole pixels:
+/// `(x0, y0, w, h)` (non-finite or empty gives zero size).
+fn snap(r: Rect, k: f64) -> (f64, f64, f64, f64) {
+    let (x0, y0) = ((f64::from(r.x0) / k).floor(), (f64::from(r.y0) / k).floor());
+    let (x1, y1) = ((f64::from(r.x1) / k).ceil(), (f64::from(r.y1) / k).ceil());
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        (x0, y0, w, h)
+    } else {
+        (x0, y0, 0.0, 0.0)
+    }
+}
+
+/// Margin in buffer pixels a filter-space buffer keeps around the visible
+/// layer (where the layer's edge bleed reaches that far), even when that
+/// costs resolution: without it, blurs fade at the canvas edges.
+const MIN_FILTER_SPACE_MARGIN: f32 = 32.0;
+
+/// Sizes the filter-space buffer of a layer filtered in filter space.
+///
+/// `core` is the filter region over the visible layer and `reach` the same
+/// over the layer with edge bleed. Like [`filtered_rect`] in device space,
+/// `core` grows towards `reach` by the widest margin within `bleed_max`
+/// pixels, and by at least [`MIN_FILTER_SPACE_MARGIN`]. A buffer larger
+/// than `bleed_max` runs at full resolution if it fits `core_max` pixels,
+/// else at reduced resolution: the area of a rotated or skewed layer's
+/// bounding box in filter space grows with the distortion, which must not
+/// make memory unbounded at small output sizes. `None` if nothing fits (an
+/// empty or non-finite area).
+fn filter_space_buf(core: Rect, reach: Rect, bleed_max: usize, core_max: usize) -> Option<FilterBuf> {
+    let area = |r: Rect, k: f64| {
+        let (.., w, h) = snap(r, k);
+        w * h
+    };
+    let grow = |m: f32| core.outset(m).intersection(&reach).unwrap_or(core);
+    let core_area = area(core, 1.0);
+    // `snap` gives zero for an empty or non-finite area.
+    if core_area <= 0.0 {
+        return None;
+    }
+    let (bleed_max, core_max) = (bleed_max as f64, core_max.max(bleed_max) as f64);
+    let mut m = 0usize;
+    if core_area <= bleed_max {
+        let mut hi = MAX_FILTER_BLEED;
+        while m < hi {
+            let mid = m + (hi - m).div_ceil(2);
+            if area(grow(mid as f32), 1.0) <= bleed_max {
+                m = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+    let full = grow((m as f32).max(MIN_FILTER_SPACE_MARGIN));
+    let fit = |r: Rect, k: f64| {
+        let (x0, y0, w, h) = snap(r, k);
+        (w >= 1.0 && h >= 1.0 && w * h <= core_max).then_some(FilterBuf {
+            x0,
+            y0,
+            w: w as usize,
+            h: h as usize,
+            k,
+        })
+    };
+    if let Some(b) = fit(full, 1.0) {
+        return Some(b);
+    }
+    // Reduced resolution, keeping the minimum margin in buffer pixels.
+    // Snapping outwards adds up to a pixel per side, so the first `k` can
+    // land just over the cap: step it up until the buffer fits.
+    let mut k = (core_area / core_max).sqrt().max(1.0);
+    for _ in 0..128 {
+        if let Some(b) = fit(grow(MIN_FILTER_SPACE_MARGIN * k as f32), k) {
+            return Some(b);
+        }
+        k *= 1.03;
+    }
+    None
+}
+
 /// Rectangle of a filtered layer whose region (∩ clip) is `r`: the part of
 /// the region inside `parent`, grown past it (up to `world`) by the widest
 /// margin that keeps the layer within the bleed cap, `MAX_FILTER_PIXELS`
@@ -920,10 +1026,7 @@ fn filtered_rect(
         fallback: (rect != clipped).then_some(clipped),
     };
     let on_canvas = IRect::from_rect(&r, canvas).map_or(0, |c| c.area());
-    let max_area = on_canvas
-        .saturating_mul(BLEED_AREA_FACTOR)
-        .clamp(BLEED_MIN_PIXELS, crate::filter::MAX_FILTER_PIXELS)
-        .min(max_layer_bytes / BLEED_BYTES_PER_PIXEL);
+    let max_area = bleed_cap(on_canvas, max_layer_bytes);
     // `clipped` grown by `m` on every side, within `extended`.
     let grow = |m: usize| IRect {
         x0: clipped.x0.saturating_sub(m).max(extended.x0),
@@ -1467,9 +1570,10 @@ impl Renderer<'_> {
     /// with its clip, mask, opacity and blend mode as usual.
     ///
     /// `from` starts at the layer's `PushLayer`. The buffer is the filter
-    /// region within the layer's device rectangle mapped back, scaled down
-    /// to fit [`crate::filter::MAX_FILTER_PIXELS`]; the filter itself keeps
-    /// every budget and fallback of [`apply_filter`](Self::apply_filter).
+    /// region over the visible layer mapped back, with edge bleed and at a
+    /// resolution chosen by [`filter_space_buf`] within the device path's
+    /// area caps; the filter itself keeps every budget and fallback of
+    /// [`apply_filter`](Self::apply_filter).
     fn filtered_in_user_space(
         &mut self,
         from: &[SceneCommand],
@@ -1496,36 +1600,32 @@ impl Renderer<'_> {
         let content = from.get(1..end).unwrap_or_default();
         let Some(inv) = inv.filter(|_| sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) else {
             // Degenerate transform: nothing to filter (an empty layer).
-            self.push_layer(l, bounds, false)?;
+            self.push_layer(l, LayerRect::new(bounds.fallback.unwrap_or(bounds.rect)), false)?;
             self.pop_layer();
             return Ok(());
         };
         // Filter space: device → user → scaled. The buffer covers the filter
-        // region where it can reach the layer's device rectangle.
+        // region where it can reach the visible layer, grown towards the
+        // layer's edge bleed within the device path's area cap, so memory
+        // follows the visible area (times the transform's distortion of a
+        // bounding box), never the bleed alone.
+        let clipped = bounds.fallback.unwrap_or(bounds.rect);
         let to_filter = Transform::scale(sx, sy) * inv;
-        let reach = bounds.rect.to_rect().transform(&to_filter);
         let region = f.region.transform(&Transform::scale(sx, sy));
-        let area = region
-            .intersection(&reach)
-            .filter(|r| r.width() >= 0.5 && r.height() >= 0.5);
-        let mut k = 1.0f64;
-        let mut px = None;
-        if let Some(a) = area {
-            let pixels = a.width() as f64 * a.height() as f64;
-            let max = crate::filter::MAX_FILTER_PIXELS as f64;
-            if pixels.is_finite() {
-                k = (pixels / max).sqrt().max(1.0);
-                let s = 1.0 / k as f32;
-                let (x0, y0) = ((a.x0 * s).floor(), (a.y0 * s).floor());
-                let (x1, y1) = ((a.x1 * s).ceil(), (a.y1 * s).ceil());
-                let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-                if w > 0 && h > 0 && w.saturating_mul(h) <= crate::filter::MAX_FILTER_PIXELS {
-                    px = Some((x0, y0, w, h));
-                }
-            }
-        }
-        self.push_layer(l, bounds, false)?;
-        if let Some((x0, y0, w, h)) = px {
+        let reach = |r: IRect| {
+            region
+                .intersection(&r.to_rect().transform(&to_filter))
+                .filter(|r| r.width() >= 0.5 && r.height() >= 0.5)
+        };
+        let (bleed_max, core_max) = (
+            bleed_cap(clipped.area(), self.limits.max_layer_bytes),
+            area_cap(clipped.area()),
+        );
+        let buf = reach(clipped)
+            .and_then(|core| filter_space_buf(core, reach(bounds.rect).unwrap_or(core), bleed_max, core_max));
+        // The filter runs in the buffer: the layer needs no bleed.
+        self.push_layer(l, LayerRect::new(clipped), false)?;
+        if let Some(FilterBuf { x0, y0, w, h, k }) = buf {
             // Device → buffer pixels, and the filter's user → buffer pixels.
             let to_buf = Transform::translate(-x0, -y0) * Transform::scale(1.0 / k, 1.0 / k) * to_filter;
             let rect = IRect {
@@ -3720,6 +3820,53 @@ mod phase19 {
             });
         }
         depth
+    }
+
+    /// N6: the filter-space buffer always fits its cap (the rounded
+    /// reduced-resolution buffer used to land just over it, and the element
+    /// vanished), covers the visible area, and keeps full resolution when
+    /// the visible area fits.
+    #[test]
+    fn filter_space_buf_fits_and_covers() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| Rect { x0, y0, x1, y1 };
+        let check = |core: Rect, reach: Rect, bleed: usize, cap: usize| {
+            let b = filter_space_buf(core, reach, bleed, cap).expect("a buffer");
+            assert!(b.w * b.h <= cap.max(bleed), "{b:?} over {cap}");
+            assert!(b.x0 * b.k <= f64::from(core.x0) + 1e-3 && b.y0 * b.k <= f64::from(core.y0) + 1e-3);
+            assert!((b.x0 + b.w as f64) * b.k >= f64::from(core.x1) - 1e-3);
+            assert!((b.y0 + b.h as f64) * b.k >= f64::from(core.y1) - 1e-3);
+            b
+        };
+        // `rot10.svg` at 4096²: a full canvas rotated by 10° (a 4744² box in
+        // filter space), larger than `MAX_FILTER_PIXELS`.
+        let core = rect(-324.0, -324.0, 4420.0, 4420.0);
+        let reach = core.outset(4096.0);
+        let max = crate::filter::MAX_FILTER_PIXELS;
+        let b = check(core, reach, max / 2, max);
+        assert!(b.k > 1.0 && b.k < 1.25, "{b:?}");
+        // A visible area that fits keeps full resolution and the margin.
+        let b = check(
+            rect(0.0, 0.0, 300.0, 200.0),
+            rect(-1e4, -1e4, 1e4, 1e4),
+            1 << 18,
+            1 << 20,
+        );
+        assert_eq!(b.k, 1.0);
+        assert!(b.x0 <= -MIN_FILTER_SPACE_MARGIN as f64);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as f32
+        };
+        for _ in 0..if cfg!(miri) { 20 } else { 2000 } {
+            let (x, y) = (next(20_000) - 10_000.0, next(20_000) - 10_000.0);
+            let core = rect(x, y, x + 0.5 + next(30_000), y + 0.5 + next(30_000));
+            let reach = core.outset(next(5000));
+            let cap = (1usize << 10) + next(1 << 24) as usize;
+            check(core, reach, cap / (1 + next(8) as usize), cap);
+        }
     }
 
     /// N8: the depth-bounded copy renders exactly like the original, which
