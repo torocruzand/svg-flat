@@ -1,2 +1,2 @@
-<!-- Panicked with "min > max, or either was NaN" before the fix: the kernel sum overflowed to +inf, inf/inf = NaN became a clamp bound (phase 18, C1). -->
+<!-- Panicked with "min > max, or either was NaN" before the fix: the kernel sum overflowed to +inf, inf/inf = NaN became a clamp bound. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><filter id="f"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 3e38 3e38"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>

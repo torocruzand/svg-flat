@@ -1913,7 +1913,7 @@ mod tests {
     #[test]
     fn convolve_never_panics_on_extreme_values() {
         // Four 3e38 entries sum to +∞: the divisor once became ∞ and
-        // ∞/∞ = NaN reached `clamp(0.0, NaN)` (phase 18, C1).
+        // ∞/∞ = NaN reached `clamp(0.0, NaN)`.
         let extremes = [
             f32::NAN,
             f32::INFINITY,

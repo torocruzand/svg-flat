@@ -1,7 +1,7 @@
-//! Phase 19 audit, finding N1: namespace URIs were copied into every
+//! XML namespace interning: namespace URIs used to be copied into every
 //! prefixed element and attribute name (`{uri}local`), so a 292-byte
 //! `.svgz` reached 665 MB. Names now carry an interned index; these tests
-//! replay the audit's inputs and check that foreign names still behave.
+//! replay the original inputs and check that foreign names still behave.
 //! The parse heap itself is asserted by the unit tests in `src/xml.rs`.
 
 mod common;

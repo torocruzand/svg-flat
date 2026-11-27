@@ -1,12 +1,11 @@
-//! Phase 19 audit regressions for `<image>`: nested SVG documents charged
-//! against the parent's budgets (N2, N9) and O(1) image lookups per `<use>`
-//! instance (N5).
+//! `<image>` budgets: nested SVG documents are charged against the
+//! parent's budgets, and image lookups per `<use>` instance are O(1).
 
 mod common;
 
 use svg_flat::{Color, SvgDocument};
 
-/// N5: an `<image>` with a long `href` under a `<use>` fan-out. Each
+/// An `<image>` with a long `href` under a `<use>` fan-out. Each
 /// instance used to hash the whole URI again (1.95 s for 1 MB × 10⁴ in
 /// release); now a node is resolved once per build.
 #[test]
@@ -50,7 +49,7 @@ fn nested_bomb() -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-/// N2: distinct nested documents used to get a fresh `max_input_bytes`
+/// Distinct nested documents used to get a fresh `max_input_bytes`
 /// each (a 5.3 KB file reached 666 MiB). Now they share one allowance per
 /// document, a quarter of its `max_input_bytes`: here 8 MiB, which fits the
 /// first 3 MiB document (a grant of half the allowance) but not the next
@@ -69,7 +68,7 @@ fn nested_svg_images_share_one_input_allowance() {
     assert_eq!(common::timed(|| fills(&doc.flatten(10, 10, Color::BLACK))), 4);
 }
 
-/// N2: a nested document's parsed size counts against `max_image_bytes`,
+/// A nested document's parsed size counts against `max_image_bytes`,
 /// on every build that uses it, and its decoded text may take at most a
 /// quarter of the build's remaining image bytes (the parse briefly holds
 /// the text and its tree). Unfixed, every case drew all 10.
@@ -97,7 +96,7 @@ fn nested_svg_images_count_against_max_image_bytes() {
     });
 }
 
-/// N9: nested documents used to get a full `max_css_work` each. Now they
+/// Nested documents used to get a full `max_css_work` each. Now they
 /// share one: each styled document takes half of what is left, and
 /// documents without a `<style>` take nothing.
 #[test]

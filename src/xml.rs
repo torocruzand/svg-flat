@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn long_namespace_uris_are_not_copied_into_names() {
-        // Phase 19 N1: every foreign name held its own copy of the URI.
+        // Every foreign name used to hold its own copy of the URI.
         let n = if cfg!(miri) { 20 } else { 2000 };
         for uri_len in [100, 600, 50_000] {
             let uri = format!("u:{}", "A".repeat(uri_len));

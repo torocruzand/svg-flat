@@ -1,2 +1,2 @@
-<!-- Panicked in f32::clamp with a NaN bound before the fix (audit C1): the kernel sum overflows to +inf, so the default divisor made alpha inf/inf = NaN. -->
+<!-- Panicked in f32::clamp with a NaN bound before the fix: the kernel sum overflows to +inf, so the default divisor made alpha inf/inf = NaN. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><filter id="f"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 3e38 3e38"/></filter><rect width="20" height="20" filter="url(#f)"/></svg>

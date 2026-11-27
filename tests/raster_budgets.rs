@@ -1,12 +1,12 @@
-//! Phase 19 audit, rasterizer findings:
-//! - N8: copying a filtered layer's content into filter space recursed once
+//! Rasterizer resource bounds:
+//! - Copying a filtered layer's content into filter space recursed once
 //!   per nested mask, so a hand-built scene 10 000 masks deep aborted the
 //!   process with a stack overflow.
-//! - N6/N7: a rotated or skewed filtered element got a filter-space buffer
+//! - A rotated or skewed filtered element got a filter-space buffer
 //!   sized from its layer with edge bleed (16 Mpx at any output size), and
 //!   when that was too large the reduced-resolution buffer never fit
 //!   because of rounding, so the element vanished.
-//! - N3 (edges): a fill was charged its bounding box only, so a 1-pixel
+//! - A fill was charged its bounding box only, so a 1-pixel
 //!   wide path of 400 000 full-height edges (4.4 KB gzipped) took 9 s per
 //!   draw, even under a `max_pixel_work` 4096 times below the default.
 
@@ -44,7 +44,7 @@ fn border_and_centre(pm: &svg_flat::Pixmap) -> impl Iterator<Item = [u8; 4]> + '
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 
-/// N6: a full-canvas skewed blur (`matrix(1 0 10 1 0 0)`) stays red up to
+/// A full-canvas skewed blur (`matrix(1 0 10 1 0 0)`) stays red up to
 /// its edges at every size; it vanished from 128×128 up.
 #[test]
 fn skewed_blur_renders_at_every_size() {
@@ -55,7 +55,7 @@ fn skewed_blur_renders_at_every_size() {
     }
 }
 
-/// N7: its buffer follows the canvas, so a 64×64 render fits a 16 MiB
+/// Its buffer follows the canvas, so a 64×64 render fits a 16 MiB
 /// layer budget (the 16 Mpx buffer did not, and the element vanished).
 #[test]
 fn skewed_blur_fits_a_small_layer_budget() {
@@ -65,7 +65,7 @@ fn skewed_blur_fits_a_small_layer_budget() {
     assert!(pm.data().as_chunks::<4>().0.iter().all(|p| *p == RED));
 }
 
-/// N7: 16 skewed blurred elements at 64×64 took 5 s (16 Mpx each).
+/// 16 skewed blurred elements at 64×64 took 5 s (16 Mpx each).
 #[test]
 fn many_skewed_blurs_stay_cheap() {
     let doc = SvgDocument::from_bytes(&data("tests/data/amplification/skew16.svg")).unwrap();
@@ -152,7 +152,7 @@ fn drop_iteratively(s: VectorScene) {
     }
 }
 
-/// N8: the audit's `deepmask 100000 1` returns instead of aborting, and a
+/// A scene 100 000 masks deep returns instead of aborting, and a
 /// shallow copy renders the masked content as before.
 #[test]
 fn deep_masks_in_a_skewed_filter_layer_render() {
@@ -164,7 +164,7 @@ fn deep_masks_in_a_skewed_filter_layer_render() {
     }
 }
 
-/// N3: the 400 000-edge path is charged its edges and skipped up front,
+/// The 400 000-edge path is charged its edges and skipped up front,
 /// at the default budget (it took 9 s) and under a small one.
 #[test]
 fn edge_heavy_fill_is_charged_its_edges() {

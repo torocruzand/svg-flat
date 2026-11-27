@@ -173,8 +173,8 @@ jobs:
       # release this becomes --baseline-version (see RELEASING.md).
       - run: cargo semver-checks --baseline-rev "$(cat .github/semver-baseline)"
 
-  # Memory and time per input byte (phase 18, audit L6): every document in
-  # tests/data/amplification (the audit's PoCs) and the regression and
+  # Memory and time per input byte : every document in
+  # tests/data/amplification (security proofs of concept) and the regression and
   # image-bomb corpora is parsed and rendered at 1024² with the default
   # limits, one process each, under a 4 GiB address-space cap that Linux
   # enforces. A file fails the job if the process does not exit cleanly,

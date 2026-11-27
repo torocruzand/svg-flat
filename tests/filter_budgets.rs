@@ -1,4 +1,4 @@
-//! Phase 19 audit, finding N3 (filters): filter chains were charged against
+//! Filter work budget: filter chains used to be charged against
 //! `max_pixel_work` 8–9× below their cost. `feComponentTransfer` (four
 //! `powf` per pixel with gamma functions) and `feColorMatrix` weighed one
 //! unit like a copy, and the sRGB ↔ linearRGB conversion between primitives
@@ -79,7 +79,7 @@ fn alternating(n: usize, primitive: impl Fn(&str) -> String) -> String {
         .collect()
 }
 
-/// The audit's `fc_gamma.svg` chain: 64 gamma transfers in alternating
+/// The `fc_gamma.svg` chain: 64 gamma transfers in alternating
 /// colour spaces. Old weight 68 units per pixel, now ~770.
 #[test]
 fn gamma_transfer_chains_are_charged_per_channel_and_conversion() {
@@ -90,7 +90,7 @@ fn gamma_transfer_chains_are_charged_per_channel_and_conversion() {
     assert_charged(&row(&chain), 770);
 }
 
-/// The audit's `fc_matrix.svg` chain: 64 hue rotations in alternating
+/// The `fc_matrix.svg` chain: 64 hue rotations in alternating
 /// colour spaces. Old weight 68 units per pixel, now ~320.
 #[test]
 fn color_matrix_chains_are_charged_per_conversion() {

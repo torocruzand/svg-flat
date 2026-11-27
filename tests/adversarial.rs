@@ -153,7 +153,7 @@ fn css_fan_out_hits_work_budget() {
 }
 
 /// Tag-only compounds nested in `:is()` / `:not()` were free: one 150 KB
-/// selector cost 0.4 ms per element for 2 work units (phase 18, H2).
+/// selector cost 0.4 ms per element for 2 work units.
 #[test]
 fn nested_pseudo_class_lists_are_charged() {
     fn e(k: u32) -> String {
@@ -263,7 +263,7 @@ fn rendering_is_cancellable() {
 }
 
 /// A chain of 63 full-size 15×15 convolutions ran for 15 s per Mpx and
-/// ignored the cancel flag (phase 18, H1). Kernels now poll it every few
+/// ignored the cancel flag. Kernels now poll it every few
 /// rows.
 #[test]
 fn filter_kernels_observe_cancellation() {
@@ -335,7 +335,7 @@ fn unused_filter_primitives_are_skipped() {
 }
 
 /// `<use>` fan-out of an empty filtered group: 100k layers, no draws, so
-/// `max_scene_commands` never applied (phase 18, M1).
+/// `max_scene_commands` never applied.
 fn empty_filtered_groups(levels: usize) -> SvgDocument {
     let mut s = String::from(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f" x="0" y="0" width="100" height="100" filterUnits="userSpaceOnUse"><feFlood flood-color="red" flood-opacity="0.01"/></filter><g id="l0" filter="url(#f)"/>"#,
@@ -365,7 +365,7 @@ fn layers_count_against_the_command_limit() {
 }
 
 /// Overdraw is bounded without a cancel flag: 10k full-canvas
-/// translucent rects from 1 KB took 26 s at 1024² (phase 18, M2).
+/// translucent rects from 1 KB took 26 s at 1024².
 #[test]
 fn pixel_work_budget_bounds_overdraw() {
     let mut s = String::from(
@@ -585,7 +585,7 @@ fn nested_logical(e: &str) -> String {
 
 #[test]
 fn nested_logical_pseudo_classes_are_bounded() {
-    // Audit H2: two levels of 16 × 16 nesting (65 536 compounds) in one
+    // Two levels of 16 × 16 nesting (65 536 compounds) in one
     // rule, matched against every element. This used to be charged ~2 work
     // units per element while doing 65 536 compound tests.
     let rule = nested_logical(&nested_logical("a"));
@@ -1085,7 +1085,7 @@ fn nested_text_decorations_are_bounded() {
     timed(|| doc.render_rgba_with_options(64, 64, Color::BLACK, &opts).unwrap());
 }
 
-// ---- Programmatic scenes (phase 13) -----------------------------------------
+// ---- Programmatic scenes -----------------------------------------------------
 
 fn unit_fill(t: svg_flat::Transform, paint: Paint) -> svg_flat::FillCommand {
     svg_flat::FillCommand::new(
@@ -1389,7 +1389,7 @@ fn smooth_image_sampling_at_huge_coordinates() {
     }
 }
 
-/// Audit C2: eight `<image>`s with distinct hrefs for one 4096 x 4096 RGBA
+/// Eight `<image>`s with distinct hrefs for one 4096 x 4096 RGBA
 /// PNG (64 MiB decoded each) in a 7 KB `.svgz`. Without an aggregate image
 /// budget every one was decoded and kept (~73 MB per image).
 #[test]
@@ -1413,7 +1413,7 @@ fn distinct_png_bombs_share_one_image_budget() {
     assert_eq!(images(RenderLimits::default()), 2);
 }
 
-/// Audits C2 / E1: eight `<image>`s with the same href for one 4096 x 4096
+/// Eight `<image>`s with the same href for one 4096 x 4096
 /// PNG. They used to decode once per element and again on every frame.
 #[test]
 #[cfg_attr(miri, ignore = "decodes a 4096 x 4096 image")]

@@ -41,7 +41,7 @@ otherwise.
 | External resource access | Nothing is ever fetched; external references rejected (or ignored if configured) |
 | Unbounded render time | `RenderLimits::max_pixel_work` (draws, layers, clips, filters weighted per primitive; layers also count against `max_scene_commands`); cooperative cancellation via `RenderOptions::cancel`, polled while building the scene, between draws and every few rows of fills and filter primitives |
 | Unbounded parse time | Linear tokenizer and validator; CSS matching bounded by `max_css_work` (under a second at the defaults). Parsing takes no cancel flag. |
-| Panics on non-finite values | NaN and infinities are rejected or mapped before reaching `clamp` bounds, divisions or casts (a NaN `clamp` bound in `feConvolveMatrix` was the one found, in phase 18) |
+| Panics on non-finite values | NaN and infinities are rejected or mapped before reaching `clamp` bounds, divisions or casts (a NaN `clamp` bound in `feConvolveMatrix` was the one found, before the first release) |
 | Memory-safety bugs | `#![forbid(unsafe_code)]`, zero dependencies |
 
 ## Hardening guidance for integrators

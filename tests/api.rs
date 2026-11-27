@@ -406,7 +406,7 @@ fn draw_commands_report_device_bounds() {
 
 #[test]
 fn convolve_matrix_with_extreme_values_never_panics() {
-    // Audit C1: a kernel whose sum overflows, or NaN / infinite bias and
+    // A kernel whose sum overflows, or NaN / infinite bias and
     // divisor values, once made a clamp bound NaN and panicked.
     use svg_flat::Rect;
     use svg_flat::filter::{EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive};

@@ -38,7 +38,7 @@ fn num(r: &mut Rng) -> String {
 }
 
 /// A `kernelMatrix` of `n` entries, often all extreme: a single huge entry
-/// cannot make the kernel sum overflow (audit C1).
+/// cannot make the kernel sum overflow.
 fn kernel_list(r: &mut Rng, n: usize) -> String {
     let v = r.pick(&["3e38", "-3e38", "3.4e38", "1e-45", "0", "1"]);
     match r.below(3) {
@@ -89,7 +89,7 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
     let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "bias", "preserveAlpha", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
-        // Number lists where every entry is extreme (phase 18, audit L6):
+        // Number lists where every entry is extreme:
         // sums, products and divisors over such lists overflow, which
         // single extreme values never do.
         if LIST_ATTRS.contains(&name) && r.chance(20) {
@@ -130,7 +130,7 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
             "text-decoration" => r.pick(&["underline", "overline line-through", "none", "blink"]).to_string(),
             "xml:space" => "preserve".to_string(),
             // Whole lists of extreme values: a single huge entry cannot make
-            // the kernel sum overflow (audit C1).
+            // the kernel sum overflow.
             "kernelMatrix" => kernel_list(r, 9),
             "preserveAlpha" => r.pick(&["true", "false", "x"]).to_string(),
             _ => num(r),

@@ -1,4 +1,4 @@
-<!-- Extreme feConvolveMatrix kernels, divisors and biases (audit C1): overflowing positive, negative and alternating sums, preserveAlpha, a huge bias, a denormal divisor and an all-zero kernel. Also a fuzz seed. -->
+<!-- Extreme feConvolveMatrix kernels, divisors and biases: overflowing positive, negative and alternating sums, preserveAlpha, a huge bias, a denormal divisor and an all-zero kernel. Also a fuzz seed. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
 <filter id="a"><feConvolveMatrix order="2" kernelMatrix="3e38 3e38 3e38 3e38" preserveAlpha="true"/></filter>
 <filter id="b"><feConvolveMatrix order="2" kernelMatrix="-3e38 -3e38 -3e38 -3e38"/></filter>

@@ -1,5 +1,5 @@
 # libFuzzer dictionary for every svg-flat target (`-dict=svg.dict`).
-# Extreme numbers and whole extreme lists (phase 18, audit L6): sums and
+# Extreme numbers and whole extreme lists: sums and
 # divisors over lists of huge values overflow where single values do not.
 "3e38"
 "-3e38"

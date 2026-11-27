@@ -20,7 +20,7 @@ dependency graph (and none are counted by the unsafe-code check).
 | Kani 0.68.0 | 9 bounded proofs of small critical functions | — | — | yes (~30 s of proving) | — |
 | cargo-mutants 27.1.0 | mutation testing of the parsers and decoders (CI only, never locally) | — | — | — | 8 shards (`scope: mutants`) |
 | [compare-resvg](../tools/compare-resvg/README.md) | differential rendering against resvg 0.50.0 | only PRs that change the tool: builds, lints, smoke run on `tests/data`, resvg suite | — | — | resvg suite (`compare-resvg.yml`) |
-| Amplification (`examples/amplification.rs`) | peak memory and time per input byte of the audit PoCs (`tests/data/amplification`), regressions and image bombs, under a 4 GiB `prlimit` (CI only, never locally) | only PRs that change `src/` or its inputs: every file, clean exit, ≤ 2 GiB, ≤ 120 s | — | — | — |
+| Amplification (`examples/amplification.rs`) | peak memory and time per input byte of the security proofs of concept (`tests/data/amplification`), regressions and image bombs, under a 4 GiB `prlimit` (CI only, never locally) | only PRs that change `src/` or its inputs: every file, clean exit, ≤ 2 GiB, ≤ 120 s | — | — | — |
 
 Pinned versions: nightly `nightly-2026-11-22` (in
 `fuzz-libfuzzer/rust-toolchain.toml`), cargo-fuzz 0.13.2, libfuzzer-sys
@@ -99,14 +99,13 @@ Local runs of about 10 minutes per target (2026-11-22; roughly 7M `png`,
 The `amplification` job (`ci.yml`, on pull requests that change `src/`,
 `examples/amplification.rs`, its corpora or `ci.yml`) runs
 `examples/amplification.rs` once per document in `tests/data/amplification`
-(the phase 18 PoCs: PNG bombs, a 1.2M-cubic path, `<use>` overdraw and
-filtered-layer fan-out, convolution and turbulence chains, nested rotated
-filters), `tests/data/regressions` and `tests/data/images`, at 1024² with the
+(proofs of concept from security reviews: PNG bombs, a 1.2M-cubic path, `<use>` overdraw and
+filtered-layer fan-out, convolution, turbulence and transfer chains,
+nested and skewed filters, CSS and namespace floods), `tests/data/regressions` and `tests/data/images`, at 1024² with the
 default limits, under a 4 GiB address-space cap that Linux enforces. The
 step summary and the `amplification` artifact list each file's input size,
 peak RSS, RSS per input byte and wall time; a file that exits abnormally,
-peaks above 2 GiB or runs longer than 120 s fails the job. On a laptop
-(phase 18) the worst file peaks at 1.1 GB (100 nested rotated filters) and
+peaks above 2 GiB or runs longer than 120 s fails the job. On a laptop the worst file peaks at 1.1 GB (100 nested rotated filters) and
 the slowest takes 15 s (one million full-canvas draws, bounded by
 `max_pixel_work`). Like cargo-mutants, it runs only in CI: macOS does not
 enforce memory limits.
@@ -114,8 +113,7 @@ enforce memory limits.
 The grammar fuzzer (`fuzz/`) and the libFuzzer dictionary
 (`fuzz-libfuzzer/svg.dict`) generate number lists whose every entry is
 extreme, which single extreme values cannot replace: sums, products and
-divisors over such lists overflow (the `feConvolveMatrix` panic of phase
-18 survived 1.2M nightly cases for this reason).
+divisors over such lists overflow (the one `feConvolveMatrix` panic found before release survived 1.2M nightly cases for this reason).
 
 ## Miri
 

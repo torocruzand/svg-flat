@@ -25,7 +25,7 @@ criterion medians; expect a few percent of run-to-run noise.
 | flatten/chart | 398 µs | 5 587 | 753 736 |
 | render/chart | 9.71 ms | 7 301 | 3 914 064 |
 
-## After (phase 13)
+## After (per-document caches and frame reuse)
 
 `*_into` rows reuse one `VectorScene`, `Rasterizer` and `Pixmap` across
 frames.
@@ -58,7 +58,7 @@ frames.
 * **Render time** is within noise of the baseline (this machine shows
   ±5 % run to run; interleaved runs of `render/icon` gave 755–805 µs
   for the baseline and 785–843 µs after). Rasterization is dominated by
-  coverage and blending, which this phase does not change.
+  coverage and blending, which these changes do not touch.
 * Remaining per-frame allocations are stroke expansion (one outline
   vector per polygon) and the scene builder's per-element style state.
 

@@ -1,5 +1,5 @@
-//! Phase 19 audit, finding N4 (and L5): CSS attribute, id and class tests
-//! were linear scans over up to 1024 attributes charged as one unit of
+//! CSS matching budgets: attribute, id and class tests used to be
+//! linear scans over up to 1024 attributes charged as one unit of
 //! `max_css_work`, so a 64 KB `.svgz` took a 17 s parse that no flag could
 //! cancel. Wide elements now carry a sorted attribute index, `id` and
 //! `class` are read once per element, and every attribute lookup is charged
@@ -18,7 +18,7 @@ fn data(name: &str) -> Vec<u8> {
 }
 
 /// `elements` `<g>`s with `attrs` attributes each, styled by `rules` rules
-/// of 256 missing attribute tests (`:not([q9999] ×16) ×16`), the audit's
+/// of 256 missing attribute tests (`:not([q9999] ×16) ×16`), the worst
 /// `gen_cssattr.py` shape.
 fn attr_scan_doc(elements: usize, attrs: usize, rules: usize) -> String {
     let list = vec!["[q9999]"; 16].join(",");
@@ -36,7 +36,7 @@ fn attr_scan_doc(elements: usize, attrs: usize, rules: usize) -> String {
     s
 }
 
-/// The audit's PoC: 1000 elements with 1000 attributes and 40 rules, a
+/// The original proof of concept: 1000 elements with 1000 attributes and 40 rules, a
 /// 64 KB `.svgz` (17.3 s before). It now stays within the default budget
 /// or reports it, in well under a second of matching in release builds.
 #[test]
@@ -105,7 +105,7 @@ fn selectors_match_wide_elements() {
     }
 }
 
-/// L5: the builder reads attributes of wide elements through the same
+/// The builder reads attributes of wide elements through the same
 /// index, so a 1000-attribute element under a `<use>` fan-out stays cheap.
 #[test]
 fn wide_elements_under_use_fan_out_flatten_quickly() {

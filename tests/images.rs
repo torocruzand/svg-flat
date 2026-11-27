@@ -268,7 +268,7 @@ fn refused_or_cancelled_images_are_not_cached() {
     assert_eq!(image_draws(&doc.flatten(64, 64, Color::BLACK)), 2);
 }
 
-/// Audit L2: SVG images nested in a document share its decoded-image
+/// SVG images nested in a document share its decoded-image
 /// budget and its element-visit budget instead of getting fresh limits.
 #[test]
 fn nested_svg_images_share_the_parent_budgets() {
@@ -291,8 +291,7 @@ fn nested_svg_images_share_the_parent_budgets() {
     };
     assert_eq!(draws(RenderLimits::default()), 2);
     // The smallest budget that draws one nested image holds one decode
-    // (16 KiB of pixels plus 64 * 257 scanline bytes) and, since phase 19
-    // N2, the parsed nested document: the second one finds it spent.
+    // (16 KiB of pixels plus 64 * 257 scanline bytes) and the parsed nested document: the second one finds it spent.
     let at = |bytes: usize| draws(RenderLimits::default().max_image_bytes(bytes));
     let (mut lo, mut hi) = (0usize, 1usize << 20);
     assert_eq!(at(hi), 2);
