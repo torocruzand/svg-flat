@@ -1329,8 +1329,8 @@ pub struct TextOutline {
 /// * [`bidi_levels`](GlyphOutliner::bidi_levels): with `unicode-bidi`, build
 ///   `BidiInfo::new(text, Some(Level::rtl() or Level::ltr()))` and return
 ///   one `level.number()` per `char` (its `levels` are per byte: take the
-///   level at each `char_indices` offset). cosmic-text re-exports
-///   `unicode-bidi`.
+///   level at each `char_indices` offset). cosmic-text depends on
+///   `unicode-bidi` too, so the crate is usually already in the build.
 ///
 /// The answers are untrusted: out-of-range, unsorted or duplicate
 /// boundaries are dropped, levels are clamped to 125, and a level list of

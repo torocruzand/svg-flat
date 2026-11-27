@@ -149,8 +149,8 @@ let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
 Without an outliner, text is skipped.
 
 The trait docs describe implementing `grapheme_boundaries` with
-`unicode-segmentation` and `bidi_levels` with `unicode-bidi` (cosmic-text
-re-exports it). With them, combining marks and emoji sequences stay whole,
+`unicode-segmentation` and `bidi_levels` with `unicode-bidi` (both
+already dependencies of cosmic-text). With them, combining marks and emoji sequences stay whole,
 and right-to-left and mixed text is reordered; each bidi run is shaped in
 one call, in logical order. svg-flat has no font metrics: decoration lines
 and the central baseline of sideways vertical text use typical em

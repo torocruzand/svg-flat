@@ -4,9 +4,11 @@
 //! This module contains no code, only documentation. svg-flat has no
 //! dependencies, so everything it does not do itself is a small trait
 //! the host implements or a buffer the host copies. The runnable examples
-//! below use self-contained mocks; the `ignore`d ones sketch the same
-//! pattern with a popular crate (versions current at the time of writing:
-//! check them against the crate you use). Complete programs live in the
+//! below use self-contained mocks; the `ignore`d ones show the same
+//! pattern with a popular crate. They were compile-checked against
+//! rustybuzz 0.20 (ttf-parser 0.25), cosmic-text 0.19, image 0.25,
+//! vello 0.12, softbuffer 0.4, tiny-skia 0.12, egui 0.37 and iced 0.14;
+//! other versions may differ. Complete programs live in the
 //! repository's
 //! [`examples/`](https://github.com/torocruzand/svg-flat/tree/main/examples)
 //! directory.
@@ -70,7 +72,9 @@
 //! `ttf-parser`'s `OutlineBuilder`, scaling font units to `font_size` and
 //! flipping y (fonts are y-up, SVG is y-down). Resolve
 //! `req.font_family` / `font_weight` / `italic` to a face with your own
-//! font database (for example `fontdb`).
+//! font database (for example `fontdb`). Use the `ttf_parser` that
+//! rustybuzz re-exports (`rustybuzz::ttf_parser`) or the same version, so
+//! the `OutlineBuilder` trait matches.
 //!
 //! ```ignore
 //! use svg_flat::{GlyphOutliner, Path, Point, TextOutline, TextRequest};
@@ -117,7 +121,7 @@
 //!             rustybuzz::Direction::LeftToRight
 //!         });
 //!         let glyphs = rustybuzz::shape(&face, &[], buffer);
-//!         let scale = req.font_size / f32::from(face.units_per_em());
+//!         let scale = req.font_size / face.units_per_em() as f32;
 //!         let (mut path, mut pen) = (Path::new(), 0.0);
 //!         for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
 //!             let mut sink = Sink {
@@ -170,7 +174,8 @@
 //! with `font_system.db().query(..)` from the request's family, weight and
 //! style, shape with `ShapeLine` or `Buffer`, and turn each glyph's
 //! `SwashCache::get_outline_commands` into [`Path`] segments (flip y as
-//! above). cosmic-text re-exports `unicode-bidi` for `bidi_levels`.
+//! above). cosmic-text already depends on `unicode-bidi`, which
+//! `bidi_levels` can use as shown above.
 //!
 //! Outliner answers are treated as untrusted: out-of-range or unsorted
 //! cluster boundaries are dropped, bidi levels are clamped, non-finite
@@ -410,8 +415,11 @@
 //!                 // mask or a filter needs the CPU fallback described above.
 //!                 let blend = BlendMode::from(Mix::Normal); // map l.blend
 //!                 match l.clip.as_ref().and_then(|c| c.shapes.first()) {
-//!                     Some(shape) => out.push_layer(blend, l.opacity, affine(&shape.transform), &bez(&shape.path)),
-//!                     None => out.push_layer(blend, l.opacity, Affine::IDENTITY, &canvas),
+//!                     Some(shape) => {
+//!                         let rule = if shape.rule == FillRule::EvenOdd { Fill::EvenOdd } else { Fill::NonZero };
+//!                         out.push_layer(rule, blend, l.opacity, affine(&shape.transform), &bez(&shape.path))
+//!                     }
+//!                     None => out.push_layer(Fill::NonZero, blend, l.opacity, Affine::IDENTITY, &canvas),
 //!                 }
 //!             }
 //!             SceneCommand::PopLayer => out.pop_layer(),
@@ -491,7 +499,7 @@
 //! let texture = ctx.load_texture("icon", image, egui::TextureOptions::LINEAR);
 //! ui.image((texture.id(), texture.size_vec2()));
 //!
-//! // iced: an image handle from straight RGBA bytes.
+//! // iced (with its `image` feature): an image handle from straight RGBA bytes.
 //! let handle = iced::widget::image::Handle::from_rgba(pixmap.width(), pixmap.height(), pixmap.into_data());
 //! let widget = iced::widget::image(handle);
 //! ```
