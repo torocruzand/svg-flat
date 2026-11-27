@@ -195,8 +195,9 @@ pub struct RenderLimits {
     /// Maximum bytes of simultaneously allocated layer and clip buffers
     /// (the base canvas included). Layers beyond the budget are approximated
     /// by applying their opacity and clip to each child draw directly, and
-    /// filters run at reduced resolution. Filter buffers and the spare
-    /// buffers a [`Rasterizer`] keeps count too.
+    /// filters run at reduced resolution. Filter buffers, cached pattern
+    /// tiles (rendered at reduced resolution when they do not fit) and the
+    /// spare buffers a [`Rasterizer`] keeps count too.
     ///
     /// Default: 1 GiB.
     pub max_layer_bytes: usize,
@@ -449,6 +450,7 @@ impl<'a> Renderer<'a> {
             ends: scratch.ends,
             luts,
             tiles: HashMap::new(),
+            tile_bytes: 0,
             spare: scratch.spare,
             spare_bytes: 0,
             floor: 0,
@@ -1302,7 +1304,10 @@ struct Renderer<'a> {
     ends: Vec<usize>,
     luts: LutCache,
     /// Rendered pattern tiles keyed by (content identity, size, opacity).
+    /// Their bytes (`tile_bytes`) count in `live_bytes` against
+    /// `max_layer_bytes` while cached.
     tiles: HashMap<(usize, usize, usize, u32), Arc<TilePixels>>,
+    tile_bytes: usize,
     /// Freed layer buffers, reused by later layers. Their bytes count with
     /// `live_bytes` against `max_layer_bytes`.
     spare: Vec<Vec<u16>>,
@@ -1468,7 +1473,22 @@ impl Renderer<'_> {
             tw = (tw * k).floor().max(1.0);
             th = (th * k).floor().max(1.0);
         }
-        let (tw, th) = (tw as usize, th as usize);
+        let (mut tw, mut th) = (tw as usize, th as usize);
+        // The tile's render layer and its cached pixels must fit the layer
+        // budget. Cached tiles are dropped first, then the tile resolution
+        // is halved until it fits; a pattern that fits at no resolution is
+        // not drawn.
+        let need = |w: usize, h: usize| w * h * (LAYER_BYTES_PER_PIXEL + TILE_BYTES_PER_PIXEL);
+        if !self.fits_live(need(tw, th)) {
+            self.evict_tiles();
+        }
+        while !self.fits_live(need(tw, th)) && (tw > 1 || th > 1) {
+            tw = tw.div_ceil(2);
+            th = th.div_ceil(2);
+        }
+        if !self.fits_live(need(tw, th)) {
+            return Ok(None);
+        }
         let key = (
             Arc::as_ptr(&p.commands) as *const SceneCommand as usize,
             tw,
@@ -1502,9 +1522,16 @@ impl Renderer<'_> {
                     .map(|q| q.map(|c| c as f32 / U16_SCALE * o))
                     .collect();
                 let t = Arc::new(TilePixels { w: tw, h: th, data });
-                if self.tiles.len() < MAX_CACHED_TILES {
-                    self.tiles.insert(key, Arc::clone(&t));
+                // Every tile is cached, so its bytes stay counted while a
+                // draw samples it (no draw is in progress while another
+                // tile is rendered, so evicting here frees nothing in use).
+                if self.tiles.len() >= MAX_CACHED_TILES {
+                    self.evict_tiles();
                 }
+                let bytes = tw * th * TILE_BYTES_PER_PIXEL;
+                self.tile_bytes += bytes;
+                self.live_bytes += bytes;
+                self.tiles.insert(key, Arc::clone(&t));
                 t
             }
         };
@@ -1738,6 +1765,20 @@ impl Renderer<'_> {
         }
         self.evict_spare(n.saturating_mul(2));
         vec![0; n]
+    }
+
+    /// Whether `extra` more live bytes fit the layer budget (spare buffers
+    /// are dropped first if they are in the way).
+    fn fits_live(&mut self, extra: usize) -> bool {
+        self.evict_spare(extra);
+        self.live_bytes.saturating_add(extra) <= self.limits.max_layer_bytes
+    }
+
+    /// Drops every cached pattern tile and releases its bytes.
+    fn evict_tiles(&mut self) {
+        self.tiles.clear();
+        self.live_bytes -= self.tile_bytes;
+        self.tile_bytes = 0;
     }
 
     /// Drops spare buffers until `extra` more bytes fit the layer budget.
@@ -3270,6 +3311,8 @@ const MAX_TILE_DIM: usize = 2048;
 const MAX_TILE_PIXELS: usize = 1 << 20;
 /// Maximum number of cached pattern tiles.
 const MAX_CACHED_TILES: usize = 64;
+/// Bytes per cached pattern tile pixel (premultiplied `f32` RGBA).
+const TILE_BYTES_PER_PIXEL: usize = size_of::<[f32; 4]>();
 
 /// Returns `commands` with `extra` prepended to every user→device transform
 /// (draws, clip shapes, mask regions and mask content, recursively).
@@ -3866,6 +3909,53 @@ mod tests {
 #[cfg(test)]
 mod budget_regressions {
     use super::*;
+    use crate::PatternPaint;
+
+    /// `n` fills of one pixel each, every one painted with its own
+    /// 1024 × 1024 pattern tile (16 MiB of cached pixels per tile).
+    fn tile_flood(n: usize) -> Vec<SceneCommand> {
+        (0..n)
+            .map(|i| {
+                let dot = square(i as f32, 0.0, i as f32 + 1.0, 1.0);
+                let tile = PatternPaint::new(
+                    Rect::from_xywh(0.0, 0.0, 1024.0, 1024.0),
+                    Transform::IDENTITY,
+                    vec![fill(&dot, Color::rgb(255, 0, 0))],
+                );
+                SceneCommand::Fill(FillCommand::new(
+                    square(0.0, 0.0, 64.0, 64.0),
+                    Transform::IDENTITY,
+                    Paint::from(tile),
+                    FillRule::NonZero,
+                ))
+            })
+            .collect()
+    }
+
+    /// Cached pattern tiles were not counted against `max_layer_bytes`:
+    /// 64 distinct tiles held 1 GiB whatever the budget. They now count,
+    /// and a tile that does not fit is rendered at a lower resolution.
+    #[test]
+    fn pattern_tiles_count_against_the_layer_budget() {
+        let budget = 8 << 20;
+        let limits = RenderLimits::default().max_layer_bytes(budget);
+        let mut r = Renderer::new(&RasterOptions::default().limits(limits), Scratch::default());
+        let rect = IRect {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        };
+        let layer = r.render_isolated(&tile_flood(64), rect, rect).unwrap().unwrap();
+        let cached: usize = r.tiles.values().map(|t| t.w * t.h * TILE_BYTES_PER_PIXEL).sum();
+        assert_eq!(cached, r.tile_bytes);
+        assert!(cached > 0 && cached <= budget, "{cached} bytes of tiles");
+        assert_eq!(r.live_bytes, r.tile_bytes);
+        // The last tile's dot (at x = 63) is still drawn, at reduced resolution.
+        assert!(layer.data.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        r.evict_tiles();
+        assert_eq!((r.live_bytes, r.tile_bytes), (0, 0));
+    }
 
     fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Arc<Path> {
         Arc::new(Path::rect(x0, y0, x1 - x0, y1 - y0, 0.0, 0.0))

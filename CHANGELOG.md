@@ -133,8 +133,8 @@ need a new minor version (while the version starts with 0) and a
     compares).
   - `RenderLimits`: `max_scene_commands` (draws and layers),
     `max_path_edges` (flattening stops early), `max_layer_depth`,
-    `max_layer_bytes` (layers, clips, filter buffers and a `Rasterizer`'s
-    spare buffers), `max_image_bytes` (decoded pixels and nested SVG
+    `max_layer_bytes` (layers, clips, filter buffers, cached pattern tiles
+    and a `Rasterizer`'s spare buffers), `max_image_bytes` (decoded pixels and nested SVG
     documents per build, sized from headers before decoding) and
     `max_pixel_work` (draws by area and edges, layers and clips by area,
     filters by area times a measured per-primitive cost).

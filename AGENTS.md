@@ -104,7 +104,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Builder work (element visits, bbox walks, gradient resolution) | `Builder::budget` (= `max_expanded_nodes`) |
 | Gradient stops, dash entries, cached gradients | `MAX_GRADIENT_STOPS`, `MAX_DASH_ENTRIES`, `MAX_CACHED_GRADIENTS` |
 | Edges per fill/stroke, stroke outline points | `RenderLimits::max_path_edges` (flattening stops at 2 × that many points) |
-| Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}` |
+| Layers (count and bytes) | `RenderLimits::{max_layer_depth, max_layer_bytes}`; cached pattern tiles count in the same bytes |
 | Output size | `raster::MAX_PIXELS` |
 | Emitted draw commands and layers (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` (also enforced by the rasterizer on top-level draws and layers) |
 | Hand-built scenes (`VectorScene::push_*`, `push_document`) | `max_scene_commands` (draws and layers), `scene::MAX_LAYER_NESTING`; `clear` keeps ≤ 2 × `max_scene_commands` capacity |
