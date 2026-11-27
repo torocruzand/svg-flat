@@ -8,13 +8,14 @@
 A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
 anti-aliased software rasterizer.
 
-> [!NOTE]
-> This project was created using "vibe coding": its code, tests and
-> documentation were written by an AI coding assistant
+> **How this crate was written.** The code, tests and documentation were
+> written with an AI coding assistant
 > ([Claude Code](https://claude.com/claude-code)) under the maintainer's
-> direction. Every change goes through unit, pixel, adversarial and fuzz
-> testing, but please review it as you would any new dependency before
-> relying on it in production.
+> direction. Confidence in it rests on verification, not on authorship:
+> unit, analytic pixel, golden-image, adversarial and regression tests,
+> continuous fuzzing, Miri, sanitizers and Kani proofs (see
+> [Testing](#testing)). It is a 0.1 release; review it as you would any
+> new dependency before relying on it in production.
 
 - **Zero dependencies.** `[dependencies]` is empty. The XML tokenizer, CSS
   color/style resolver, path parser, affine math, Bézier flattening, stroker
@@ -76,7 +77,7 @@ Complete programs are in [`examples/`](https://github.com/torocruzand/svg-flat/t
 | Geometry | Adaptive De Casteljau flattening with a configurable tolerance. Tight path bounds. |
 | Strokes | `miter` / `round` / `bevel` joins, `butt` / `round` / `square` caps, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, and caps on zero-length subpaths |
 | Styling | Presentation attributes < `<style>` sheets < inline `style="…"`, then `!important` in the same order. Selectors: type, `*`, `.class`, `#id`, attribute (`[a]`, `=`, `~=`, `\|=`, `^=`, `$=`, `*=`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()`, `:root`, `:empty`, `:not()` / `:is()` / `:where()` (compound-selector lists), and the combinators descendant, `>`, `+`, `~`. `@media` queries with media types and `prefers-color-scheme` (`ParseOptions::color_scheme`). Properties: `fill`, `stroke`, `opacity`, `fill-opacity`, `stroke-opacity`, `fill-rule`, `clip-rule`, `display`, `visibility`, `color`, `font-*` and the `font` shorthand, `text-anchor`, `stop-*`, `transform` (CSS syntax and units), `transform-origin`, and the painting properties above |
-| Colors | `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()` (comma or space syntax, `/ alpha`), `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` (`srgb`, `srgb-linear`, `display-p3`, `xyz`), all 148 named colors, `transparent`, `currentColor` |
+| Colors | `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()` (comma or space syntax, `/ alpha`), `hsl()`, `hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` (`srgb`, `srgb-linear`, `display-p3`, `xyz`, `xyz-d50`, `xyz-d65`), all 148 named colors, `transparent`, `currentColor` |
 | Paint | Solid colors, patterns (`patternUnits`, `patternContentUnits`, `viewBox`, `patternTransform`, `href`), linear and radial (focal point, `fr`) gradients, `objectBoundingBox` / `userSpaceOnUse`, `gradientTransform`, `spreadMethod` pad / reflect / repeat, `color-interpolation` (sRGB / linearRGB), `href` inheritance, paint fallbacks |
 | Transforms | `matrix`, `translate`, `scale`, `rotate` (with a center), `skewX`, `skewY` |
 | Viewport | `viewBox` + `preserveAspectRatio` (all alignments, `meet` / `slice`), absolute and relative units (`px pt pc mm cm in em ex %`) |
@@ -149,9 +150,9 @@ let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
 Without an outliner, text is skipped.
 
 The trait docs describe implementing `grapheme_boundaries` with
-`unicode-segmentation` and `bidi_levels` with `unicode-bidi` (both
-already dependencies of cosmic-text). With them, combining marks and emoji sequences stay whole,
-and right-to-left and mixed text is reordered; each bidi run is shaped in
+`unicode-segmentation` and `bidi_levels` with `unicode-bidi` (both already
+dependencies of cosmic-text). With them, combining marks and emoji
+sequences stay whole, and right-to-left and mixed text is reordered; each bidi run is shaped in
 one call, in logical order. svg-flat has no font metrics: decoration lines
 and the central baseline of sideways vertical text use typical em
 fractions, and `textPath` text is always horizontal.
@@ -173,7 +174,7 @@ fractions, and `textPath` text is always horizontal.
 | Hand-built scenes | `push_*` methods count draws and layers against `max_scene_commands` and cap nesting at `MAX_LAYER_NESTING`; the rasterizer enforces `max_scene_commands` on any command list |
 | Namespace floods | Each distinct namespace URI is stored once per parse, within fixed count and byte caps, so a name's size does not depend on its URI |
 | Render time | `RenderLimits::max_pixel_work` bounds the work of a render approximately (draws and clip shapes by area and edges, layers by area, filters by area times a measured per-primitive weight) without any host help; cooperative cancellation (`RenderOptions::cancel`) is checked while building the scene, between draws, every 32 rows of a fill and every 16 rows of a filter primitive, and stops every rasterizer thread. Parsing has no cancel flag: its limits bound it (stylesheet matching about half a second at the default `max_css_work`, on the worst shapes measured). |
-| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change; one overflow found by libFuzzer is fixed. |
+| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
 [SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md) for the full threat model.
@@ -274,7 +275,7 @@ for size in [64, 64, 128] {
 ## Testing
 
 ```sh
-cargo test                       # unit, analytic, adversarial, format, fuzz and golden tests
+cargo test                       # unit, analytic, adversarial, format, regression and golden tests
 cargo clippy --all-targets -- -D warnings
 cargo doc --no-deps
 UPDATE_GOLDEN=1 cargo test --test golden   # regenerate reference images

@@ -5,8 +5,8 @@ for robustness is high, but the workflow is simple.
 
 ## Ground rules
 
-1. Read [AGENTS.md](AGENTS.md): it contains the project rules (they apply
-   to humans too) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+1. Read [AGENTS.md](AGENTS.md), the project rules (they apply to humans
+   too), and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 2. Priorities: **security > efficiency > compatibility > speed**.
 3. No new dependencies and no `unsafe`. These are hard constraints.
 4. By contributing you agree that your work is dual-licensed under

@@ -28,7 +28,7 @@ otherwise.
 |---|---|
 | Entity expansion ("billion laughs") | DOCTYPE skipped; only predefined and numeric entities decoded |
 | Reference fan-out via `<use>` / `clip-path` | Exact memoized expansion weight (geometry-weighted) ≤ `max_expanded_nodes` |
-| Reference cycles | Rejected at parse time (`CyclicReference`) |
+| Reference cycles | Rejected at parse time (`CyclicReference`), or cut where they close with `reject_cyclic_references(false)` |
 | Stack exhaustion | Iterative XML parser, validator and scene walk (heap work lists, no per-level recursion); nested paint servers, markers, masks and `feImage` capped by small constants; depth capped by `max_depth` (at most `MAX_DEPTH_CEILING`) as a resource bound |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes` |
 | Corrupt compressed data | Strict Huffman validation; CRC-32 / Adler-32 verified |
@@ -41,7 +41,7 @@ otherwise.
 | External resource access | Nothing is ever fetched; external references rejected (or ignored if configured) |
 | Unbounded render time | `RenderLimits::max_pixel_work` (draws, layers, clips, filters weighted per primitive; layers also count against `max_scene_commands`); cooperative cancellation via `RenderOptions::cancel`, polled while building the scene, between draws and every few rows of fills and filter primitives |
 | Unbounded parse time | Linear tokenizer and validator; CSS matching bounded by `max_css_work` (under a second at the defaults). Parsing takes no cancel flag. |
-| Panics on non-finite values | NaN and infinities are rejected or mapped before reaching `clamp` bounds, divisions or casts (a NaN `clamp` bound in `feConvolveMatrix` was the one found, before the first release) |
+| Panics on non-finite values | NaN and infinities are rejected or mapped before reaching `clamp` bounds, divisions or casts; `f32::clamp` / `f64::clamp` are banned in favour of a helper that cannot panic |
 | Memory-safety bugs | `#![forbid(unsafe_code)]`, zero dependencies |
 
 ## Hardening guidance for integrators
