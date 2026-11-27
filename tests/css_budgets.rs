@@ -18,10 +18,10 @@ fn data(name: &str) -> Vec<u8> {
 }
 
 /// `elements` `<g>`s with `attrs` attributes each, styled by `rules` rules
-/// of 256 missing attribute tests (`:not([q9999] ×16) ×16`), the worst
-/// `gen_cssattr.py` shape.
+/// of 256 missing attribute tests (`:not([q9999] ×16) ×16`), the most
+/// expensive attribute-selector shape measured.
 fn attr_scan_doc(elements: usize, attrs: usize, rules: usize) -> String {
-    let list = vec!["[q9999]"; 16].join(",");
+    let list = ["[q9999]"; 16].join(",");
     let sel = format!(":not({list})").repeat(16);
     let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>"#);
     for _ in 0..rules {

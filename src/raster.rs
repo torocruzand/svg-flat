@@ -3267,7 +3267,9 @@ fn image_rect(i: &ImageCommand) -> Rect {
 fn image_texel(img: &Pixmap, x: i64, y: i64) -> [f32; 4] {
     let (w, h) = (img.width() as i64, img.height() as i64);
     if w == 0 || h == 0 {
-        return [0.0; 4]; // `Pixmap::from_rgba` accepts empty images
+        // Callers skip empty images today; `Pixmap::from_rgba` allows them,
+        // so keep the clamp below from ever seeing `min > max`.
+        return [0.0; 4];
     }
     let (x, y) = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
     let o = (y * w as usize + x) * 4;
