@@ -150,6 +150,59 @@ fn repeated_flattens_share_geometry_and_stops() {
     assert_eq!(ids(&doc.flatten(20, 20, Color::BLACK)), first);
 }
 
+/// Basic shapes keep their `PathId` while their geometry is unchanged,
+/// and get fresh geometry (and a new id) when viewport units resolve
+/// differently.
+#[test]
+fn basic_shapes_keep_their_path_ids_across_flattens() {
+    use svg_flat::PathId;
+    let doc = SvgDocument::parse(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+        <rect width="4" height="4" rx="1"/><circle cx="10" cy="10" r="3"/>
+        <ellipse cx="5" cy="15" rx="3" ry="2"/><line x2="20" y2="20" stroke="black"/>
+        </svg>"#,
+    )
+    .unwrap();
+    let ids = |scene: &VectorScene| -> Vec<PathId> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|c| match c {
+                SceneCommand::Fill(f) => Some(f.path_id()),
+                SceneCommand::Stroke(s) => Some(s.path_id()),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = ids(&doc.flatten(20, 20, Color::BLACK));
+    assert_eq!(first.len(), 5); // the line is filled (empty) and stroked
+    assert_eq!(
+        ids(&doc.flatten(200, 200, Color::BLACK)),
+        first,
+        "a viewBox scale keeps user-space geometry"
+    );
+    assert_eq!(ids(&doc.clone().flatten(20, 20, Color::BLACK)), first);
+
+    // Percentages inside a symbol follow each `<use>`'s viewport: the two
+    // instances get their own geometry.
+    let doc = SvgDocument::parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+        <symbol id="s"><rect width="50%" height="50%"/></symbol>
+        <use href="#s" width="10" height="10"/><use href="#s" width="30" height="30"/></svg>"##,
+    )
+    .unwrap();
+    let widths: Vec<_> = doc
+        .flatten(40, 40, Color::BLACK)
+        .commands()
+        .iter()
+        .filter_map(|c| match c {
+            SceneCommand::Fill(f) => f.path.bounds().map(|r| r.width()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, [5.0, 15.0]);
+}
+
 #[test]
 fn repeated_flattens_decode_images_once_within_the_budget() {
     let png = Pixmap::from_rgba(64, 64, vec![90; 64 * 64 * 4]).unwrap().encode_png();

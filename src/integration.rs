@@ -265,15 +265,15 @@
 //!   isolated group composited with opacity, an optional [`ClipPath`],
 //!   [`Mask`], [`BlendMode`] and filter.
 //!
-//! A host walks the list once per frame. The geometry of `<path>`,
-//! `<polyline>` and `<polygon>` elements and resolved gradient stops are
-//! cached per document, so those elements yield the same `Arc` every
-//! frame: key GPU buffers by [`PathId`] / [`GradientId`] and upload only
-//! what is new. Basic shapes (`<rect>`, `<circle>`, `<ellipse>`,
-//! `<line>`) may use viewport-relative units, so they are rebuilt (cheaply,
-//! with new ids) on every flatten; hosts that care can key those by
-//! their segments instead. Keep a [`Weak`](std::sync::Weak) next to each entry to
-//! know when it can be evicted (and to rule out a reused address).
+//! A host walks the list once per frame. Element geometry and resolved
+//! gradient stops are cached per document, so an unchanged element yields
+//! the same `Arc` every frame: key GPU buffers by [`PathId`] /
+//! [`GradientId`] and upload only what is new. This holds for every
+//! shape element; the exception is a basic shape whose percentage units
+//! resolve differently from one use to the next (a `<symbol>` drawn at
+//! several sizes), which gets fresh geometry. Keep a
+//! [`Weak`](std::sync::Weak) next to each entry to know when it can be
+//! evicted (and to rule out a reused address).
 //! [`SvgDocument::flatten_into`] refills one scene without reallocating.
 //!
 //! ```
@@ -341,9 +341,9 @@
 //!     assert_eq!(layer_depth, 0);
 //!     cache.evict();
 //! }
-//! // The `<path>` is shared by its `<use>` and uploaded once; the
-//! // `<circle>` is rebuilt (with a new id) every frame.
-//! assert_eq!(cache.uploads, 1 + 3);
+//! // The `<path>` (shared by its `<use>`) and the `<circle>` are each
+//! // uploaded once; later frames reuse them.
+//! assert_eq!(cache.uploads, 2);
 //! # Ok::<(), svg_flat::SvgError>(())
 //! ```
 //!

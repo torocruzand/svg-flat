@@ -643,8 +643,10 @@ impl From<RadialGradient> for Paint {
 /// buffers, tessellations) that should survive across frames.
 ///
 /// Equal ids mean the same shared allocation. A document caches the
-/// geometry of its `path`, `polyline` and `polygon` elements for as long
-/// as it lives, so flattening it again yields the same ids. An id is only
+/// geometry of its shape elements for as long as it lives, so flattening
+/// it again yields the same ids. (A basic shape whose percentage units
+/// resolve differently between uses, such as a `<symbol>` drawn at two
+/// sizes, gets new geometry; so do basic shapes past the first 65,536.) An id is only
 /// meaningful while its allocation lives: keep a [`Weak`](std::sync::Weak)
 /// to the path next to a cached entry, which also rules out the address
 /// being reused for another path.
@@ -1249,6 +1251,11 @@ const MAX_MASK_NESTING: usize = 8;
 
 /// Maximum number of distinct resolved gradients kept in the builder cache.
 const MAX_CACHED_GRADIENTS: usize = 4096;
+
+/// Maximum number of basic shapes (`rect`, `circle`, `ellipse`, `line`)
+/// whose geometry a document keeps to give them stable [`PathId`]s; later
+/// ones get a new id on every flatten. About 400 bytes each at most.
+const MAX_CACHED_SHAPES: usize = 1 << 16;
 
 /// Gradient stops beyond this count are ignored (a 256-entry color ramp
 /// cannot show more detail, and it bounds per-paint work).
@@ -1894,15 +1901,21 @@ struct Builder<'d, 'o> {
 ///
 /// Only work that does not depend on the render is cached: geometry of
 /// `path` / `polyline` / `polygon` (no units), stops per (owner,
-/// current color) and decoded `data:` images. An entry is stored only once
-/// it is complete, so a cancelled or budget-limited build never leaves a
-/// wrong entry behind. Memory is bounded: one path per node (`max_nodes`),
-/// at most `MAX_CACHED_GRADIENTS` stop lists, raster images within the
+/// current color) and decoded `data:` images. Basic shapes (`rect`,
+/// `circle`, `ellipse`, `line`) may use viewport units, so they are built
+/// on every flatten and the cache only keeps the last `Arc` per node to
+/// hand out again while the geometry is unchanged (stable [`PathId`]s).
+/// An entry is stored only once it is complete, so a cancelled or
+/// budget-limited build never leaves a wrong entry behind. Memory is
+/// bounded: one path per node (`max_nodes`), at most
+/// [`MAX_CACHED_SHAPES`] basic shapes and `MAX_CACHED_GRADIENTS` stop
+/// lists, raster images within the
 /// `max_image_bytes` of the build that decoded them, and nested SVG
 /// documents within the nested-parse allowance ([`NestedAllowance`]).
 #[derive(Default)]
 pub(crate) struct DocCache {
     paths: OnceLock<Box<[PathSlot]>>,
+    shapes: Mutex<HashMap<NodeId, Arc<Path>>>,
     stops: Mutex<HashMap<(NodeId, Color), Option<StopList>>>,
     images: Mutex<ImageCache>,
     /// Unset until the first nested SVG image is parsed.
@@ -2028,6 +2041,23 @@ impl DocCache {
         self.paths
             .get_or_init(|| (0..doc.node_count()).map(|_| OnceLock::new()).collect())
             .get(id)
+    }
+
+    /// `path`, as the `Arc` handed out for node `id` last time when the
+    /// geometry is unchanged, so its [`PathId`] stays stable across
+    /// flattens.
+    fn shape(&self, id: NodeId, path: Path) -> Arc<Path> {
+        let mut map = self.shapes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = map.get(&id)
+            && **cached == path
+        {
+            return Arc::clone(cached);
+        }
+        let path = Arc::new(path);
+        if map.len() < MAX_CACHED_SHAPES || map.contains_key(&id) {
+            map.insert(id, Arc::clone(&path));
+        }
+        path
     }
 
     fn stops(&self, key: (NodeId, Color)) -> Option<Option<StopList>> {
@@ -2927,7 +2957,11 @@ impl<'d> Builder<'d, '_> {
                 .get_or_init(|| self.build_shape_path(id, vp, fs).map(Arc::new))
                 .clone();
         }
-        self.build_shape_path(id, vp, fs).map(Arc::new)
+        let path = self.build_shape_path(id, vp, fs)?;
+        if matches!(self.doc.name(id), "rect" | "circle" | "ellipse" | "line") {
+            return Some(self.doc.cache().shape(id, path));
+        }
+        Some(Arc::new(path))
     }
 
     fn build_shape_path(&self, id: NodeId, vp: Viewport, fs: f32) -> Option<Path> {

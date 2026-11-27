@@ -8,8 +8,8 @@
 //! ```
 //!
 //! Without an input it uses the svg-flat logo. Prints per-frame counts of
-//! draws, layers and uploads: after the first frame, cached geometry is
-//! not uploaded again. Replace the `Gpu` methods with real `wgpu` /
+//! draws, layers and uploads: after the first frame, unchanged geometry and
+//! gradient ramps are not uploaded again. Replace the `Gpu` methods with real `wgpu` /
 //! `vello` calls (see the `svg_flat::integration` docs).
 
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "example reporting to the user")]

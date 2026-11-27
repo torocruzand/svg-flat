@@ -81,10 +81,11 @@ need a new minor version (while the version starts with 0) and a
   (`text-orientation`, `glyph-orientation-vertical`), `baseline-shift`
   and `text-decoration`. The host's shaper supplies grapheme and bidi
   answers, so the crate carries no Unicode tables.
-- Frame reuse for animation and GPU hosts: path geometry, gradient stops
-  and decoded images are cached per document (shared by clones and
-  threads). `PathId` and `GradientId` identify the shared allocations so
-  hosts can key GPU uploads by them across frames, and
+- Frame reuse for animation and GPU hosts: the geometry of every shape
+  element, gradient stops and decoded images are cached per document
+  (shared by clones and threads). `PathId` and `GradientId` identify the
+  shared allocations, stable across frames, so hosts can key GPU uploads
+  by them, and
   `SvgDocument::flatten_into` refills an existing scene without
   reallocating.
 - Programmatic scenes: `VectorScene::push_fill`, `push_stroke`,

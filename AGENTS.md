@@ -108,7 +108,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | Output size | `raster::MAX_PIXELS` |
 | Emitted draw commands and layers (marker / `<use>` amplification) | `RenderLimits::max_scene_commands` (also enforced by the rasterizer on top-level draws and layers) |
 | Hand-built scenes (`VectorScene::push_*`, `push_document`) | `max_scene_commands` (draws and layers), `scene::MAX_LAYER_NESTING`; `clear` keeps ≤ 2 × `max_scene_commands` capacity |
-| Per-document caches | one path per node (`max_nodes`), `MAX_CACHED_GRADIENTS` stop lists |
+| Per-document caches | one path per node (`max_nodes`), `MAX_CACHED_SHAPES` basic shapes, `MAX_CACHED_GRADIENTS` stop lists |
 | `Rasterizer` state kept between frames | spare layers within `max_layer_bytes`, buffers trimmed to `max_path_edges`, `MAX_CACHED_LUTS`, `MAX_SPARE_LAYERS` |
 | Filters | `filter::MAX_PRIMITIVES`, `MAX_FILTER_PIXELS`, `MAX_KERNEL`, octave cap, buffer budget from `max_layer_bytes`; edge bleed past the canvas capped by `raster::MAX_FILTER_BLEED` and an area factor |
 | Images | `image::MAX_IMAGE_PIXELS`, `RenderLimits::max_image_bytes` (decoded pixels per build, charged from the PNG header), decode once per distinct `data:` URI, SVG images one level deep |
