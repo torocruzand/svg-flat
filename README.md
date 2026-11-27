@@ -50,6 +50,23 @@ for cmd in scene.commands() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## What it does, and what it does not
+
+| svg-flat does | svg-flat does not, by design |
+|---|---|
+| Parse untrusted `.svg` and `.svgz` (gzip) in many encodings, with every resource bounded and no panics | Bundle fonts or Unicode tables: `<text>` needs a host [`GlyphOutliner`](https://docs.rs/svg-flat/latest/svg_flat/trait.GlyphOutliner.html) (`rustybuzz` + `ttf-parser`, `cosmic-text`, …); without one, text is skipped |
+| Resolve CSS, `<use>`, markers, units and viewports into a flat [`VectorScene`](https://docs.rs/svg-flat/latest/svg_flat/struct.VectorScene.html) of fills, strokes, images and layers for GPU renderers | Decode JPEG, GIF or WebP: PNG and SVG `data:` images are built in, other formats need a host [`ImageDecoder`](https://docs.rs/svg-flat/latest/svg_flat/trait.ImageDecoder.html) (the `image` crate, …) |
+| Rasterize on the CPU into straight-alpha `RGBA8` ([`Pixmap`](https://docs.rs/svg-flat/latest/svg_flat/struct.Pixmap.html)), optionally multithreaded, with conversions for `softbuffer`, `tiny-skia` and PNG | Fetch anything: no files, URLs or non-`data:` images are ever read; external references are rejected or ignored |
+| Build scenes in code and embed SVG documents in them | Run scripts, SMIL animation, `<foreignObject>` content or interactive pseudo-classes (`:hover`, …) |
+| Depend on nothing but `std`, with `#![forbid(unsafe_code)]` | Write SVG: it is a reader and renderer, not an editor or serializer |
+
+The [`integration`](https://docs.rs/svg-flat/latest/svg_flat/integration/index.html)
+module has guides and examples for connecting svg-flat to fonts
+(`rustybuzz`, `cosmic-text`), image decoders (`image`), GPU renderers
+(`vello`, `wgpu`) with `PathId` / `GradientId` caching, GUI toolkits
+(`softbuffer`, `tiny-skia`, `egui`, `iced`), and programmatic scenes.
+Complete programs are in [`examples/`](https://github.com/torocruzand/svg-flat/tree/main/examples).
+
 ## Supported features
 
 | Area | Support |
@@ -68,8 +85,9 @@ for cmd in scene.commands() {
 | Rasterizer | Anti-aliased scanline fills, premultiplied 16-bit layers. Opt-in multithreading on `std` only (`RenderOptions::threads`): bands of rows, output identical for every thread count, limits shared by all threads. |
 | Scenes and frames | Build a `VectorScene` by hand (`push_fill`, `push_stroke`, `push_layer`, `pop_layer`, `push_document` to embed an SVG at a transform) under the same limits as documents. For animation or GPU hosts: per-document geometry, gradient and decoded-image caches with stable `PathId` / `GradientId`, `flatten_into` and `Rasterizer::render_into` reuse memory every frame. `Color::oklch` / `Color::oklab`. |
 
-**Not supported (yet):** external (non-`data:`) images (by design: nothing is fetched), and interactive or other CSS pseudo-classes
-(`:hover`, `:focus`, …; rules using them are skipped).
+**Not supported:** external (non-`data:`) images (by design: nothing is
+fetched), scripting and SMIL animation, and interactive CSS
+pseudo-classes (`:hover`, `:focus`, …; rules using them are skipped).
 
 ## Requirements and MSRV policy
 

@@ -30,6 +30,7 @@ pub mod filter;
 pub mod geometry;
 pub mod image;
 mod inflate;
+pub mod integration;
 mod lexer;
 mod num;
 pub mod path;
@@ -243,33 +244,57 @@ pub const MAX_DEPTH_CEILING: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParseOptions {
-    /// Maximum input size in bytes.
+    /// Maximum input size in bytes, after `.svgz` decompression: larger
+    /// input fails with [`SvgError::InputTooLarge`]. SVG images nested as
+    /// `data:` URIs share a quarter of it over the document's lifetime.
+    ///
+    /// Default: 64 MiB.
     pub max_input_bytes: usize,
-    /// Maximum number of XML nodes (elements + text nodes).
+    /// Maximum number of XML nodes (elements + text nodes); more fail with
+    /// [`SvgError::TooManyNodes`].
+    ///
+    /// Default: 1,000,000.
     pub max_nodes: usize,
     /// Maximum nesting depth, both in the XML tree and through references.
     /// Values above [`MAX_DEPTH_CEILING`] are clamped to it.
     ///
     /// Rendering does not recurse per level, so this is a resource bound,
     /// not a stack-size concern: any value up to the ceiling renders on
-    /// small thread stacks.
+    /// small thread stacks. Deeper documents fail with
+    /// [`SvgError::TooDeep`].
+    ///
+    /// Default: 128.
     pub max_depth: usize,
     /// Maximum total weight after expanding all `<use>` and `clip-path`
     /// references. Every element weighs 1 plus 1 per 16 bytes of geometry
     /// data (`d`, `points`), so heavy paths referenced many times are
     /// bounded as well as deep reference fan-out ("billion laughs").
+    /// Exceeding it fails with [`SvgError::ExpansionLimit`].
+    ///
+    /// Default: 8,000,000.
     pub max_expanded_nodes: usize,
-    /// Maximum number of attributes on a single element.
+    /// Maximum number of attributes on a single element; more fail with
+    /// [`SvgError::TooManyAttributes`].
+    ///
+    /// Default: 1024.
     pub max_attributes: usize,
     /// Maximum work units spent matching `<style>` rules against elements.
     /// Every compound selector tried costs a unit (those inside `:is()`,
-    /// `:not()` and `:where()` included), plus units for long class and
-    /// attribute values and sibling walks. Together with the other limits
-    /// this bounds parse time: parsing has no cancellation flag and needs
-    /// none (well under a second at the defaults on a laptop).
+    /// `:not()` and `:where()` included), every attribute lookup costs the
+    /// attribute names it compares, and long class and attribute values and
+    /// sibling walks cost more. Exceeding it fails with
+    /// [`SvgError::StyleTooComplex`]. Together with the other limits this
+    /// bounds parse time: parsing has no cancellation flag (about half a
+    /// second at the default on a laptop, on the worst shapes measured).
+    /// SVG images nested as `data:` URIs share one more such budget.
+    ///
+    /// Default: 50,000,000.
     pub max_css_work: usize,
     /// Reject external references (`href="file.svg#x"`, `url(http://…)`).
-    /// When `false`, they are silently ignored instead.
+    /// When `false`, they are silently ignored instead. Nothing external
+    /// is ever fetched either way.
+    ///
+    /// Default: `true`.
     pub reject_external_references: bool,
     /// Reject documents whose references form a cycle (`<use>`,
     /// `clip-path`, `mask`, markers, patterns, filters, gradient `href`)
@@ -277,9 +302,13 @@ pub struct ParseOptions {
     /// where it closes: the reference that would re-enter an element being
     /// rendered draws nothing, as browsers do. Rendering stays bounded
     /// either way.
+    ///
+    /// Default: `true`.
     pub reject_cyclic_references: bool,
     /// The color scheme `@media (prefers-color-scheme: …)` rules in
-    /// `<style>` sheets are evaluated against. Defaults to light.
+    /// `<style>` sheets are evaluated against.
+    ///
+    /// Default: [`ColorScheme::Light`].
     pub color_scheme: ColorScheme,
 }
 
@@ -334,28 +363,65 @@ setters!(RenderOptions<'a> {
 
 /// Options for [`SvgDocument::flatten_with_options`] and
 /// [`SvgDocument::render_rgba_with_options`].
+///
+/// The struct is `#[non_exhaustive]`: start from
+/// [`RenderOptions::default`] and chain the builder-style setters. It
+/// borrows the host's plugins and cancel flag, so it is cheap to copy.
+///
+/// ```
+/// use std::sync::atomic::AtomicBool;
+/// use svg_flat::{Color, RenderLimits, RenderOptions, SvgDocument};
+///
+/// let cancel = AtomicBool::new(false); // set from a timer thread for a deadline
+/// let opts = RenderOptions::default()
+///     .limits(RenderLimits::default().max_pixel_work(1 << 28))
+///     .cancel(Some(&cancel))
+///     .languages(&["fr", "en"])
+///     .threads(4);
+///
+/// let doc = SvgDocument::parse(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#)?;
+/// let pixmap = doc.render_rgba_with_options(4, 4, Color::BLACK, &opts)?;
+/// assert_eq!(pixmap.width(), 4);
+/// # Ok::<(), svg_flat::SvgError>(())
+/// ```
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct RenderOptions<'a> {
-    /// Curve flattening tolerance in device pixels (CPU rasterizer).
+    /// Curve flattening tolerance in device pixels (CPU rasterizer):
+    /// smaller is smoother and slower.
+    ///
+    /// Default: 0.1.
     pub tolerance: f32,
     /// Optional text shaper that provides glyph outlines for `<text>`.
-    /// Without one, text is skipped.
+    /// Without one, text is skipped. See the [`integration`] guide.
+    ///
+    /// Default: `None`.
     pub glyph_outliner: Option<&'a dyn GlyphOutliner>,
-    /// Rasterizer resource limits.
+    /// Scene-building and rasterizer resource limits.
+    ///
+    /// Default: [`RenderLimits::default`].
     pub limits: RenderLimits,
     /// Cooperative cancellation flag, checked while building the scene,
     /// between draw commands, every few rows of a fill and every few rows
     /// of each filter primitive. Set it from another thread to bound render
     /// time; the render then fails with [`SvgError::Cancelled`].
+    ///
+    /// Default: `None`.
     pub cancel: Option<&'a AtomicBool>,
-    /// Optional decoder for embedded image formats other than PNG and SVG.
+    /// Optional decoder for embedded image formats other than PNG and SVG
+    /// (JPEG, GIF, WebP, …). Without one, such images are skipped. See the
+    /// [`integration`] guide.
+    ///
+    /// Default: `None`.
     pub image_decoder: Option<&'a dyn ImageDecoder>,
     /// User languages for `systemLanguage` (BCP 47 tags, preferred first).
-    /// Defaults to `["en"]`.
+    ///
+    /// Default: `["en"]`.
     pub languages: &'a [&'a str],
     /// Rasterizer threads (see [`RasterOptions::threads`]). `0` or `1`, the
     /// default, renders on the calling thread only.
+    ///
+    /// Default: 1.
     pub threads: usize,
 }
 

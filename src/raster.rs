@@ -153,32 +153,69 @@ impl Pixmap {
     }
 }
 
-/// Resource limits applied while rasterizing. They bound memory and work
-/// for hostile scenes; legitimate documents stay far below them.
+/// Resource limits applied while building and rasterizing a scene. They
+/// bound memory and work for hostile scenes; legitimate documents stay far
+/// below them. Exceeding a limit degrades the output (later content is
+/// dropped, layers are approximated, filters run at reduced resolution)
+/// rather than failing the render.
+///
+/// The struct is `#[non_exhaustive]`: start from
+/// [`RenderLimits::default`] and chain the builder-style setters.
+///
+/// ```
+/// use svg_flat::{RenderLimits, RenderOptions};
+///
+/// // A tighter budget for a thumbnail service.
+/// let limits = RenderLimits::default()
+///     .max_layer_bytes(64 << 20)
+///     .max_image_bytes(16 << 20)
+///     .max_scene_commands(50_000)
+///     .max_pixel_work(1 << 28);
+/// let opts = RenderOptions::default().limits(limits);
+/// assert_eq!(opts.limits.max_scene_commands, 50_000);
+/// assert_eq!(RenderLimits::default().max_layer_depth, 64);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RenderLimits {
     /// Maximum number of edges in a single flattened fill or stroke outline.
     /// Strokes exceeding it are retried with bevel joins and butt caps, and
     /// skipped if that is still too large. Fills exceeding it are skipped.
+    /// Flattening stops at twice as many points, so an oversized path is
+    /// never flattened completely.
+    ///
+    /// Default: 4,000,000.
     pub max_path_edges: usize,
     /// Maximum number of simultaneously allocated compositing layers.
     /// Layers beyond it are approximated like layers beyond
     /// [`max_layer_bytes`](Self::max_layer_bytes).
+    ///
+    /// Default: 64.
     pub max_layer_depth: usize,
     /// Maximum bytes of simultaneously allocated layer and clip buffers
     /// (the base canvas included). Layers beyond the budget are approximated
-    /// by applying their opacity and clip to each child draw directly.
+    /// by applying their opacity and clip to each child draw directly, and
+    /// filters run at reduced resolution. Filter buffers and the spare
+    /// buffers a [`Rasterizer`] keeps count too.
+    ///
+    /// Default: 1 GiB.
     pub max_layer_bytes: usize,
-    /// Maximum number of fill and stroke commands the scene builder emits.
-    /// Bounds amplification (markers on every vertex, `<use>` fan-out); the
-    /// rest of the document is dropped once it is reached.
+    /// Maximum number of draws and layers in a scene. Bounds amplification
+    /// (markers on every vertex, `<use>` fan-out): the scene builder drops
+    /// the rest of the document once it is reached, the `VectorScene::push_*`
+    /// methods return [`SvgError::SceneCommandLimit`], and the rasterizer
+    /// enforces it on any command list.
+    ///
+    /// Default: 1,000,000.
     pub max_scene_commands: usize,
     /// Maximum bytes of decoded image pixels (RGBA, 4 bytes per pixel) a
     /// document build may hold at once, nested SVG images included.
     /// Identical `data:` URIs are decoded once and counted once; images
     /// that would exceed the budget are not drawn. PNG sizes are checked
-    /// from the header, before anything is decompressed.
+    /// from the header, before anything is decompressed. The estimated
+    /// parsed size of nested SVG images counts too.
+    ///
+    /// Default: 256 MiB.
     pub max_image_bytes: usize,
     /// Maximum pixel work per render, in units of roughly one pixel blended
     /// once (a few nanoseconds). Every draw costs its scanned area plus its
@@ -191,7 +228,11 @@ pub struct RenderLimits {
     /// (2³², about ten seconds on a laptop) is 64 full-canvas passes at
     /// the largest output size; it bounds render time for hosts that do
     /// not set a cancel flag. Nested sub-renders (masks, pattern tiles,
-    /// `feImage`) are charged too.
+    /// `feImage`) are charged too. A filter that does not fit is retried at
+    /// reduced resolution before it is dropped. The bound is approximate:
+    /// slower machines take longer per unit.
+    ///
+    /// Default: 2³² (4,294,967,296).
     pub max_pixel_work: u64,
 }
 
@@ -217,17 +258,32 @@ setters!(RenderLimits {
     max_pixel_work: u64,
 });
 
-/// Options for [`render_scene_with_options`].
+/// Options for [`render_scene_with_options`] and [`Rasterizer::render_into`].
+///
+/// ```
+/// use svg_flat::{RasterOptions, RenderLimits, VectorScene, render_scene_with_options};
+///
+/// let opts = RasterOptions::default().tolerance(0.25).threads(2).limits(RenderLimits::default());
+/// let pixmap = render_scene_with_options(&VectorScene::new(8, 8, Vec::new()), &opts)?;
+/// assert_eq!((pixmap.width(), pixmap.height()), (8, 8));
+/// # Ok::<(), svg_flat::SvgError>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct RasterOptions<'a> {
     /// Curve flattening tolerance in device pixels (clamped to `0.01..=10`;
     /// non-positive or non-finite values mean the default `0.1`).
+    ///
+    /// Default: 0.1 (stored as `0.0`, which means the default).
     pub tolerance: f32,
     /// Resource limits.
+    ///
+    /// Default: [`RenderLimits::default`].
     pub limits: RenderLimits,
     /// Cooperative cancellation: when the flag becomes `true`, rendering
     /// stops at the next check and returns [`SvgError::Cancelled`].
+    ///
+    /// Default: `None`.
     pub cancel: Option<&'a AtomicBool>,
     /// Worker threads (`std::thread::scope`, bands of rows). `0` or `1`,
     /// the default, renders on the calling thread only; larger values are
@@ -235,6 +291,8 @@ pub struct RasterOptions<'a> {
     /// thread count. Scratch memory of the extra threads counts against
     /// [`RenderLimits::max_layer_bytes`]; draws too small or too close to
     /// the limit to gain from threads stay on the calling thread.
+    ///
+    /// Default: 0 (the calling thread only).
     pub threads: usize,
 }
 
@@ -3803,11 +3861,10 @@ mod tests {
     }
 }
 
-/// Kani model-checking proofs (`cargo kani`): exhaustive over all inputs
-/// within the stated bounds. See `docs/verification.md`.
-/// Phase 19 audit fixes (see also `tests/phase19_raster.rs`).
+/// Regression tests for rasterizer resource bounds (see also
+/// `tests/raster_budgets.rs`).
 #[cfg(test)]
-mod phase19 {
+mod budget_regressions {
     use super::*;
 
     fn square(x0: f32, y0: f32, x1: f32, y1: f32) -> Arc<Path> {
@@ -4021,6 +4078,8 @@ mod phase19 {
     }
 }
 
+/// Kani model-checking proofs (`cargo kani`): exhaustive over all inputs
+/// within the stated bounds. See `docs/verification.md`.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

@@ -77,12 +77,15 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `src/scene.rs` | `VectorScene` types, the programmatic builder API, per-document caches and the document → scene builder |
 | `src/scene/text.rs` | Text layout through the host's `GlyphOutliner`: clusters, bidi, vertical text, decorations |
 | `src/raster.rs` | Scanline anti-aliasing rasterizer, reusable `Rasterizer`, layers, `Pixmap`, PNG writer |
+| `src/integration.rs` | Documentation-only module: integration guides for fonts, image decoders, GPU and GUI hosts (doctests use mocks; external crates in `ignore` blocks) |
 | `tests/render.rs` | Analytic pixel tests (expected values derived from geometry) |
 | `tests/golden.rs` | Golden-image regression tests (`tests/golden/*.pam`) |
 | `tests/security.rs` | Malformed / cyclic / external-reference input |
 | `tests/adversarial.rs` | Regression tests for every DoS vector ever found |
 | `tests/regressions.rs` | Replays `tests/data/regressions/*.svg`: every input that ever crashed or hung |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
+| `tests/*_budgets.rs`, `tests/xml_namespaces.rs` | Regression tests for CSS, filter, image and rasterizer work budgets and namespace interning |
+| `examples/` | `render` (SVG → PNG), `gpu_scene`, `hybrid_scene` and `host_plugins` (integration patterns), `bench`, `reference_suite`, `amplification` (CI) |
 | `docs/ARCHITECTURE.md` | Data flow and invariants: read before structural changes |
 | `tools/compare-resvg/` | Differential testing against resvg: report, side-by-side and heatmap images, timings (standalone crate, never a library dependency) |
 | `tools/gpu-scene-bench/` | Frame-reuse benchmarks (criterion, stats_alloc; standalone crate, never a library dependency) and `baseline.md` |
