@@ -3944,7 +3944,7 @@ mod budget_regressions {
         depth
     }
 
-    /// N6: the filter-space buffer always fits its cap (the rounded
+    /// The filter-space buffer always fits its cap (the rounded
     /// reduced-resolution buffer used to land just over it, and the element
     /// vanished), covers the visible area, and keeps full resolution when
     /// the visible area fits.
@@ -3991,7 +3991,7 @@ mod budget_regressions {
         }
     }
 
-    /// N11: a filter over the remaining work budget at full resolution runs
+    /// A filter over the remaining work budget at full resolution runs
     /// at reduced resolution instead of vanishing.
     #[test]
     fn filter_over_the_work_budget_degrades() {
@@ -4026,7 +4026,7 @@ mod budget_regressions {
         assert_eq!(centre(&p), red, "half the full filter cost");
     }
 
-    /// N3: edge work follows the measured scan cost. 100 000 full-height
+    /// Edge work follows the measured scan cost. 100 000 full-height
     /// edges at 1024 rows take ~2 s and fit the default budget (2³², ~10 s);
     /// 400 000 (9 s) and the 4M-edge projection (~6 min) do not.
     #[test]
@@ -4040,7 +4040,7 @@ mod budget_regressions {
         assert_eq!(edge_work(u64::MAX, usize::MAX), u64::MAX);
     }
 
-    /// N8: the depth-bounded copy renders exactly like the original, which
+    /// The depth-bounded copy renders exactly like the original, which
     /// shows the dropped content was never drawn (or drawn as "hidden").
     #[test]
     fn bounded_prefix_copy_renders_the_same() {
@@ -4065,7 +4065,7 @@ mod budget_regressions {
         }
     }
 
-    /// N8: a mask nested far past the sub-render limit is copied only as
+    /// A mask nested far past the sub-render limit is copied only as
     /// deep as the rasterizer renders (the original overflowed the stack).
     #[test]
     fn deep_mask_copy_is_bounded() {
