@@ -181,7 +181,9 @@ fn basic_shapes_keep_their_path_ids_across_flattens() {
         first,
         "a viewBox scale keeps user-space geometry"
     );
-    assert_eq!(ids(&doc.clone().flatten(20, 20, Color::BLACK)), first);
+    let copy = doc.clone(); // clones share the cache
+    assert_eq!(ids(&copy.flatten(20, 20, Color::BLACK)), first);
+    assert_eq!(ids(&doc.flatten(20, 20, Color::BLACK)), first);
 
     // Percentages inside a symbol follow each `<use>`'s viewport: the two
     // instances get their own geometry.
