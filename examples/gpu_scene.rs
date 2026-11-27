@@ -12,7 +12,7 @@
 //! gradient ramps are not uploaded again. Replace the `Gpu` methods with real `wgpu` /
 //! `vello` calls (see the `svg_flat::integration` docs).
 
-#![allow(clippy::print_stdout, clippy::print_stderr, reason = "example reporting to the user")]
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "example reporting to the user")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};

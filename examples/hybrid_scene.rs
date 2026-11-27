@@ -10,7 +10,7 @@
 //! limits as documents, so a scene assembled from untrusted parts stays
 //! bounded.
 
-#![allow(clippy::print_stderr, reason = "example reporting to the user")]
+#![expect(clippy::print_stderr, reason = "example reporting to the user")]
 
 use svg_flat::{
     Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint, Path, RenderOptions,
@@ -21,8 +21,9 @@ const ICON: &str = include_str!("../assets/svg-flat-icon.svg");
 
 fn build() -> Result<VectorScene, SvgError> {
     let icon = SvgDocument::parse(ICON)?;
-    let (w, h) = (640.0, 240.0);
-    let mut scene = VectorScene::new(640, 240, Vec::new());
+    let (width, height) = (640, 240);
+    let (w, h) = (width as f32, height as f32);
+    let mut scene = VectorScene::new(width, height, Vec::new());
 
     // Background: a vertical gradient over the whole canvas.
     let background = LinearGradient::new(

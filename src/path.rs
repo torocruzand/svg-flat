@@ -144,7 +144,6 @@ impl Path {
 
     /// Adds an SVG elliptical arc from the current point to `p`
     /// (converted into at most four cubic Béziers per full turn).
-    #[allow(clippy::too_many_arguments)]
     pub fn arc_to(&mut self, rx: f32, ry: f32, x_axis_rotation: f32, large_arc: bool, sweep: bool, p: Point) {
         let p0 = self.current;
         arc_to_cubics(self, p0, rx, ry, x_axis_rotation, large_arc, sweep, p);
@@ -527,7 +526,7 @@ impl Path {
 }
 
 /// Converts an SVG endpoint-parameterised arc into cubic Béziers appended to `path`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors the SVG arc command's parameters")]
 fn arc_to_cubics(path: &mut Path, p0: Point, rx: f32, ry: f32, phi_deg: f32, large: bool, sweep: bool, p1: Point) {
     use std::f64::consts::PI;
     if p0 == p1 {

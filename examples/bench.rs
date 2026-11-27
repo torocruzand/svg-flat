@@ -5,7 +5,7 @@
 //! BENCH_THREADS=8 cargo run --release --example bench
 //! ```
 
-#![allow(clippy::print_stdout, clippy::print_stderr, reason = "benchmark report")]
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "benchmark report")]
 
 use std::fmt::Write;
 use std::time::{Duration, Instant};

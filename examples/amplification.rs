@@ -11,7 +11,7 @@
 //! Never run it over hostile inputs on a machine without a memory limit
 //! (macOS does not enforce one): see `docs/verification.md`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr, reason = "measurement tool")]
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "measurement tool")]
 
 use std::time::Instant;
 use svg_flat::{Color, RenderOptions, SvgDocument};

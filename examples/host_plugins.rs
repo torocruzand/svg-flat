@@ -11,11 +11,11 @@
 //! docs show the same traits implemented with `rustybuzz` + `ttf-parser`
 //! and the `image` crate.
 
-#![allow(clippy::print_stderr, reason = "example reporting to the user")]
+#![expect(clippy::print_stderr, reason = "example reporting to the user")]
 
 use svg_flat::{
     Color, GlyphOutliner, ImageDecoder, Path, Pixmap, RenderOptions, SvgDocument, TextOrientation, TextOutline,
-    TextRequest,
+    TextRequest, Transform,
 };
 
 /// A monospace "font" of boxes: 0.6 em advance, 0.7 em cap height.
@@ -26,7 +26,7 @@ impl GlyphOutliner for BoxFont {
         let em = req.font_size;
         // Bold text gets wider boxes, italic text is skewed (y is down).
         let stem = if req.font_weight >= 600 { 0.55 } else { 0.45 } * em;
-        let skew = if req.italic { -0.2 } else { 0.0 };
+        let slant = Transform::skew_x(if req.italic { -9.0 } else { 0.0 });
         let vertical = !matches!(req.orientation, TextOrientation::Horizontal);
         let mut path = Path::new();
         let mut pen = 0.0;
@@ -38,7 +38,7 @@ impl GlyphOutliner for BoxFont {
                 } else {
                     Path::rect(pen + 0.05 * em, -0.7 * em, stem, 0.7 * em, 0.0, 0.0)
                 };
-                path.extend(&glyph.transform(&svg_flat::Transform::skew_x(skew * 45.0)));
+                path.extend(&glyph.transform(&slant));
             }
             pen += if vertical { em } else { 0.6 * em };
         }

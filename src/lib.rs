@@ -107,7 +107,8 @@ pub enum SvgError {
     },
     /// The root element is not `<svg>`.
     NotSvg,
-    /// More elements than [`ParseOptions::max_nodes`].
+    /// More XML nodes (elements and text nodes) than
+    /// [`ParseOptions::max_nodes`].
     TooManyNodes {
         /// Configured limit.
         limit: usize,
@@ -246,7 +247,8 @@ pub const MAX_DEPTH_CEILING: usize = 4096;
 pub struct ParseOptions {
     /// Maximum input size in bytes, after `.svgz` decompression: larger
     /// input fails with [`SvgError::InputTooLarge`]. SVG images nested as
-    /// `data:` URIs share a quarter of it over the document's lifetime.
+    /// `data:` URIs share a quarter of it, decoded or parsed, over the
+    /// document's lifetime.
     ///
     /// Default: 64 MiB.
     pub max_input_bytes: usize,

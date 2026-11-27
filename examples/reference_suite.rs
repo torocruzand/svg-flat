@@ -20,7 +20,7 @@
 //! Exits with an error if any test panics or takes longer than 10 s (a
 //! crash or hang regression); the match rate is informational.
 
-#![allow(clippy::print_stdout, clippy::print_stderr, reason = "suite report")]
+#![expect(clippy::print_stdout, clippy::print_stderr, reason = "suite report")]
 
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
