@@ -11,8 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The first public release. It has not been tagged or published yet; see
 `RELEASING.md`. From this version on, breaking changes to the public API
 need a new minor version (while the version starts with 0) and a
-"Changed" entry. The crate was developed under the names `svg4rust` and
-`svg-std` before it was renamed `svg-flat`; none of those were published.
+"Changed" entry.
 
 ### Parsing
 

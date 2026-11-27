@@ -1,7 +1,7 @@
 //! Replays every input in `tests/data/regressions/`: documents that once
-//! crashed, hung or misbehaved (minimized fuzz and red-team findings).
+//! crashed, hung or misbehaved (minimized from fuzzing and security testing).
 //! Each must parse or fail with an error, and render without panicking
-//! within the time bound. Add new findings as `.svg` files with a comment
+//! within the time bound. Add new cases as `.svg` files with a comment
 //! describing the original failure.
 
 mod common;

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/torocruzand/svg-flat/main/assets/svg-flat-horizontal-dark.svg">
-    <img src="https://raw.githubusercontent.com/torocruzand/svg-flat/main/assets/svg-flat-horizontal.svg" alt="svg-flat" width="480">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg-flat-horizontal-dark.svg">
+    <img src="assets/svg-flat-horizontal.svg" alt="svg-flat" width="480">
   </picture>
 </p>
 

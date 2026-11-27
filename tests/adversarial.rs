@@ -1,4 +1,4 @@
-//! Regression tests for denial-of-service vectors found while red-teaming.
+//! Regression tests for denial-of-service vectors found in security testing.
 //! Each test reproduces an attack (scaled down where needed) and asserts it
 //! is rejected or completes within generous bounds.
 

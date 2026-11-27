@@ -12,8 +12,13 @@ keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
 categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
 # Ship only what building and reading the library needs. Tests, golden
 # images, examples, tools, fuzzers and CI stay in the repository (the
-# README links to them by absolute URL).
-include = ["/src/", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+# README links to them by absolute URL; its logo uses relative paths, which
+# crates.io resolves against `repository`).
+include = ["/src/", "/docs/rustdoc-header.html", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+# Hides the README logo, whose relative paths do not resolve on docs.rs.
+rustdoc-args = ["--html-in-header", "docs/rustdoc-header.html"]
 
 [dependencies]
 # Intentionally empty: svg-flat is built on `std` only.
