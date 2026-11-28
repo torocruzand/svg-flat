@@ -38,7 +38,7 @@ jobs:
           cargo run --release --example reference_suite -- resvg/crates/resvg/tests/tests results.tsv | tee summary.txt
           { echo '```'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reference-suite-results
           path: results.tsv
