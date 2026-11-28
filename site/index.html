@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>svg-flat</title>
+<meta name="description" content="An SVG parser, vector scene emitter and anti-aliased software rasterizer for Rust, written against the standard library alone.">
+<link rel="icon" href="assets/svg-flat-icon-auto.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-soft: #f6f7f8;
+    --ink: #25282d;
+    --ink-soft: #5b6168;
+    --line: #e3e5e8;
+    --accent: #c9461f;
+    --accent-ink: #ffffff;
+    --code-bg: #f3f4f6;
+    --kw: #9b3412;
+    --str: #2f6b3b;
+    --com: #7a8088;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #17191c;
+      --bg-soft: #1e2125;
+      --ink: #e8eaed;
+      --ink-soft: #a7adb4;
+      --line: #2e3237;
+      --accent: #f26b43;
+      --accent-ink: #17191c;
+      --code-bg: #202328;
+      --kw: #f59a78;
+      --str: #9fd3a8;
+      --com: #868d95;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #17191c;
+    --bg-soft: #1e2125;
+    --ink: #e8eaed;
+    --ink-soft: #a7adb4;
+    --line: #2e3237;
+    --accent: #f26b43;
+    --accent-ink: #17191c;
+    --code-bg: #202328;
+    --kw: #f59a78;
+    --str: #9fd3a8;
+    --com: #868d95;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--accent); text-underline-offset: 2px; }
+  a:hover { text-decoration-thickness: 2px; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 0.9em; }
+  :not(pre) > code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; }
+
+  .wrap { max-width: 960px; margin: 0 auto; padding: 0 16px; }
+
+  header.top { border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--ink); text-decoration: none; font-weight: 650; font-size: 1.05rem; }
+  .brand img { width: 28px; height: 28px; }
+  nav.links { display: flex; gap: 18px; flex-wrap: wrap; }
+  nav.links a { color: var(--ink-soft); text-decoration: none; font-size: 0.95rem; }
+  nav.links a:hover { color: var(--ink); }
+
+  .hero { padding: 56px 0 40px; text-align: center; }
+  .hero picture img { width: min(440px, 100%); height: auto; }
+  .hero p.lede { font-size: 1.2rem; color: var(--ink-soft); max-width: 640px; margin: 20px auto 28px; }
+  .install {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 10px 10px 16px; max-width: 100%;
+  }
+  .install code { background: none; padding: 0; font-size: 1rem; white-space: nowrap; overflow-x: auto; }
+  .install button {
+    font: inherit; font-size: 0.85rem; cursor: pointer;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+    border-radius: 6px; padding: 4px 10px;
+  }
+  .install button:hover { border-color: var(--ink-soft); }
+  .cta { margin-top: 22px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn { display: inline-block; padding: 9px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; border: 1px solid var(--line); color: var(--ink); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn:hover { text-decoration: none; filter: brightness(1.05); }
+
+  section { padding: 44px 0; border-top: 1px solid var(--line); }
+  section h2 { font-size: 1.5rem; margin: 0 0 8px; letter-spacing: -0.01em; }
+  section > .wrap > p.intro { color: var(--ink-soft); margin: 0 0 24px; max-width: 680px; }
+  h3 { font-size: 1.05rem; margin: 0 0 6px; }
+
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .card { background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  .card p { margin: 0; color: var(--ink-soft); font-size: 0.95rem; }
+
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px; overflow-x: auto; line-height: 1.5; margin: 0;
+  }
+  .k { color: var(--kw); }
+  .s { color: var(--str); }
+  .c { color: var(--com); font-style: italic; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
+  th, td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; white-space: nowrap; }
+  td { color: var(--ink-soft); }
+  .table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+  .table-scroll tr:last-child th, .table-scroll tr:last-child td { border-bottom: 0; }
+
+  .two { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  ul.plain { margin: 0; padding-left: 1.2em; color: var(--ink-soft); }
+  ul.plain li { margin: 4px 0; }
+
+  .note { background: var(--bg-soft); border-left: 3px solid var(--accent); padding: 14px 18px; border-radius: 0 8px 8px 0; color: var(--ink-soft); font-size: 0.95rem; }
+
+  footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--ink-soft); font-size: 0.9rem; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  footer a { color: var(--ink-soft); }
+
+  @media (max-width: 560px) {
+    .hero { padding: 36px 0 28px; }
+    .hero p.lede { font-size: 1.05rem; }
+    nav.links { gap: 12px; }
+    section { padding: 32px 0; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <img src="assets/svg-flat-icon-auto.svg" alt="" width="28" height="28">
+      svg-flat
+    </a>
+    <nav class="links" aria-label="Project links">
+      <a href="https://docs.rs/svg-flat">Docs</a>
+      <a href="https://crates.io/crates/svg-flat">crates.io</a>
+      <a href="https://github.com/torocruzand/svg-flat">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/svg-flat-horizontal-dark.svg">
+        <img src="assets/svg-flat-horizontal.svg" alt="svg-flat" width="440" height="120">
+      </picture>
+      <p class="lede">An SVG parser, vector scene emitter and anti-aliased software rasterizer for Rust, written against the standard library alone.</p>
+      <div class="install">
+        <code id="install-cmd">cargo add svg-flat</code>
+        <button type="button" id="copy" aria-label="Copy install command">Copy</button>
+      </div>
+      <div class="cta">
+        <a class="btn primary" href="https://docs.rs/svg-flat">Read the documentation</a>
+        <a class="btn" href="https://github.com/torocruzand/svg-flat">Source on GitHub</a>
+      </div>
+    </div>
+  </div>
+
+  <section id="overview">
+    <div class="wrap">
+      <h2>What it is</h2>
+      <p class="intro">svg-flat reads an SVG document and gives you either a resolved list of drawing commands or an RGBA image. It is meant for programs that load SVG files they did not write.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>No dependencies</h3>
+          <p><code>[dependencies]</code> is empty. The XML tokenizer, CSS resolver, path parser, stroker and rasterizer are all part of the crate.</p>
+        </div>
+        <div class="card">
+          <h3>No unsafe code</h3>
+          <p>The crate root declares <code>#![forbid(unsafe_code)]</code>, and library code is linted against <code>unwrap</code>, <code>expect</code> and <code>panic!</code>.</p>
+        </div>
+        <div class="card">
+          <h3>Bounded by design</h3>
+          <p>Every loop, allocation and recursion driven by the input has a limit. Errors come back as <code>SvgError</code> values.</p>
+        </div>
+        <div class="card">
+          <h3>Two outputs</h3>
+          <p>A flat <code>VectorScene</code> of fills, strokes, images and layers for GPU renderers, or straight-alpha <code>RGBA8</code> pixels from the built-in rasterizer.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="example">
+    <div class="wrap">
+      <h2>A first look</h2>
+      <p class="intro">Parse once, then rasterize, flatten into a scene, or both.</p>
+<pre><code><span class="k">use</span> svg_flat::{Color, SvgDocument};
+
+<span class="k">let</span> doc = SvgDocument::parse(<span class="s">r#"&lt;svg viewBox="0 0 24 24"&gt;
+    &lt;circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/&gt;
+&lt;/svg&gt;"#</span>)?;
+
+<span class="c">// CPU: straight-alpha RGBA8, 64×64, currentColor = teal.</span>
+<span class="k">let</span> pixmap = doc.render_rgba(<span class="s">64</span>, <span class="s">64</span>, Color::rgb(<span class="s">0</span>, <span class="s">128</span>, <span class="s">128</span>));
+<span class="k">let</span> png: Vec&lt;u8&gt; = pixmap.encode_png();
+
+<span class="c">// GPU: resolved paths, transforms, paints, layers and clips.</span>
+<span class="k">let</span> scene = doc.flatten(<span class="s">64</span>, <span class="s">64</span>, Color::BLACK);
+<span class="k">for</span> cmd <span class="k">in</span> scene.commands() {
+    <span class="c">// SceneCommand::{Fill, Stroke, Image, PushLayer, PopLayer}</span>
+}</code></pre>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>What it supports</h2>
+      <p class="intro">A summary. The <a href="https://docs.rs/svg-flat">documentation</a> has the complete lists.</p>
+      <div class="table-scroll">
+        <table>
+          <tr><th>Input</th><td>Plain <code>.svg</code> or gzip-compressed <code>.svgz</code>, in UTF-8, UTF-16, ISO-8859-1/2/15, Windows-1250/1251/1252 or KOI8-R.</td></tr>
+          <tr><th>Elements</th><td>Shapes and paths, <code>use</code>, <code>symbol</code>, nested <code>svg</code>, <code>switch</code>, markers, gradients, patterns, clip paths, masks, <code>data:</code> images, and text through a host-supplied outliner.</td></tr>
+          <tr><th>Styling</th><td>Presentation attributes, <code>&lt;style&gt;</code> sheets and inline styles with <code>!important</code>; type, class, id, attribute and structural selectors, <code>:not()</code>, <code>:is()</code>, <code>:where()</code>, all four combinators, and <code>@media</code> with <code>prefers-color-scheme</code>.</td></tr>
+          <tr><th>Colors</th><td>Hex, <code>rgb()</code>, <code>hsl()</code>, <code>hwb()</code>, <code>lab()</code>, <code>lch()</code>, <code>oklab()</code>, <code>oklch()</code>, <code>color()</code>, the named colors and <code>currentColor</code>.</td></tr>
+          <tr><th>Paint</th><td>Solid colors, linear and radial gradients with focal points and spread methods, and patterns.</td></tr>
+          <tr><th>Strokes</th><td>All joins and caps, miter limits, dashes, <code>paint-order</code> and non-scaling strokes.</td></tr>
+          <tr><th>Filters</th><td>The SVG filter primitives, including lighting, turbulence, convolution and <code>feImage</code>, plus the CSS filter functions.</td></tr>
+          <tr><th>Compositing</th><td>Group opacity, nested clips and masks, the CSS blend modes and <code>isolation</code>.</td></tr>
+          <tr><th>Rasterizer</th><td>Anti-aliased scanline fills with premultiplied 16-bit layers, and optional multithreading with identical output for every thread count.</td></tr>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="security">
+    <div class="wrap">
+      <h2>Untrusted input</h2>
+      <p class="intro">svg-flat treats every document as hostile. A panic, a hang, unbounded memory use or any access outside the document counts as a security bug.</p>
+      <div class="two">
+        <div>
+          <h3>What it guards against</h3>
+          <ul class="plain">
+            <li>Entity expansion: DOCTYPEs are skipped and entities never expand.</li>
+            <li>Reference fan-out and cycles, checked before anything renders.</li>
+            <li>Compression bombs: decompression stops at the input limit.</li>
+            <li>Oversized images, layers, paths and filters, each with a budget.</li>
+            <li>Long render times, bounded by a work budget and an optional cancel flag.</li>
+            <li>External resources: nothing outside the document is ever read.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Limits you can set</h3>
+          <ul class="plain">
+            <li><code>ParseOptions</code>: input size, node count, depth, attributes, reference expansion and stylesheet work.</li>
+            <li><code>RenderLimits</code>: scene commands, path edges, layer memory, image memory and pixel work.</li>
+            <li><code>RenderOptions::cancel</code>: an <code>AtomicBool</code> for wall-clock deadlines.</li>
+          </ul>
+          <p style="color:var(--ink-soft);font-size:0.95rem;margin-top:12px">The defaults suit a desktop or server; constrained hosts should lower them. See the <a href="https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md">security policy</a> for the full threat model.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="hosts">
+    <div class="wrap">
+      <h2>What the host provides</h2>
+      <p class="intro">Some work is left to the application on purpose, through small traits.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>Text</h3>
+          <p>No fonts or Unicode tables are bundled. Implement <code>GlyphOutliner</code> to shape text with your own font system; without one, text is skipped.</p>
+        </div>
+        <div class="card">
+          <h3>Other image formats</h3>
+          <p>PNG and SVG <code>data:</code> images are built in. Implement <code>ImageDecoder</code> for anything else.</p>
+        </div>
+        <div class="card">
+          <h3>Drawing</h3>
+          <p>Hand a <code>VectorScene</code> to your GPU renderer, keyed by stable <code>PathId</code> and <code>GradientId</code> values, or copy a <code>Pixmap</code> into a window.</p>
+        </div>
+      </div>
+      <p style="color:var(--ink-soft);margin:20px 0 0">Out of scope: scripts, SMIL animation, interactive pseudo-classes such as <code>:hover</code>, fetching external files, and writing SVG.</p>
+    </div>
+  </section>
+
+  <section id="about">
+    <div class="wrap">
+      <h2>About this release</h2>
+      <p class="note">svg-flat 0.1.0 is a first release. The code, tests and documentation were written with an AI coding assistant under the maintainer's direction, and are checked by unit, pixel, golden-image, adversarial and regression tests, fuzzing, Miri, sanitizers and Kani proofs. Review it as you would any new dependency.</p>
+      <p style="color:var(--ink-soft)">Requires Rust 1.100 or newer. See the <a href="https://github.com/torocruzand/svg-flat/blob/main/CHANGELOG.md">changelog</a>, the <a href="https://github.com/torocruzand/svg-flat/blob/main/CONTRIBUTING.md">contributing guide</a> and the <a href="https://github.com/torocruzand/svg-flat/releases/tag/v0.1.0">release notes</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>svg-flat is licensed under MIT or Apache-2.0, at your option.</span>
+    <span><a href="https://github.com/torocruzand/svg-flat">GitHub</a> · <a href="https://docs.rs/svg-flat">docs.rs</a> · <a href="https://crates.io/crates/svg-flat">crates.io</a></span>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var btn = document.getElementById("copy");
+    var cmd = document.getElementById("install-cmd");
+    if (!btn || !cmd) return;
+    btn.addEventListener("click", function () {
+      var done = function () {
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cmd.textContent).then(done, function () {});
+      }
+    });
+  })();
+</script>
+</body>
+</html>

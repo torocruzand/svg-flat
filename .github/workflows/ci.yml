@@ -13,12 +13,14 @@ on:
       - "**"
       - "!**.md"
       - "!docs/**"
+      - "!site/**"
       - README.md
   pull_request:
     paths:
       - "**"
       - "!**.md"
       - "!docs/**"
+      - "!site/**"
       - README.md
   # The release gate (release-gate.yml) runs every job here.
   workflow_call:
