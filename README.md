@@ -8,6 +8,10 @@
 A zero-dependency, 100% safe Rust SVG parser, vector scene emitter and
 anti-aliased software rasterizer.
 
+[Website](https://torocruzand.github.io/svg-flat/) ·
+[Documentation](https://docs.rs/svg-flat) ·
+[crates.io](https://crates.io/crates/svg-flat)
+
 > **How this crate was written.** The code, tests and documentation were
 > written with an AI coding assistant
 > ([Claude Code](https://claude.com/claude-code)) under the maintainer's
