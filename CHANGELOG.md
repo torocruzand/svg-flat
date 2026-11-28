@@ -6,12 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-11-28
 
-The first public release. It has not been tagged or published yet; see
-`RELEASING.md`. From this version on, breaking changes to the public API
-need a new minor version (while the version starts with 0) and a
-"Changed" entry.
+The first public release. From this version on, breaking changes to the
+public API need a new minor version (while the version starts with 0) and
+a "Changed" entry.
 
 ### Parsing
 
@@ -161,3 +160,6 @@ need a new minor version (while the version starts with 0) and a
 - External resources (files, URLs, non-`data:` images), scripting,
   animation (SMIL), interactive pseudo-classes and bundled fonts or
   Unicode tables are out of scope by design.
+
+[Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/torocruzand/svg-flat/releases/tag/v0.1.0
