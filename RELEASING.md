@@ -1,10 +1,6 @@
 # Releasing svg-flat
 
-> [!IMPORTANT]
-> **Not done yet.** svg-flat 0.1.0 is prepared but has **not** been
-> released: there is no git tag, no GitHub release, nothing on crates.io,
-> and the repository is still private. The steps below are for the
-> maintainer to run when the release is cut.
+The steps a maintainer follows to cut a release, written for 0.1.0.
 
 The public API was frozen for 0.1.0 (see `CHANGELOG.md`). From here on,
 every pull request is checked against that frozen API by the
