@@ -36,9 +36,10 @@ fn attr_scan_doc(elements: usize, attrs: usize, rules: usize) -> String {
     s
 }
 
-/// The original proof of concept: 1000 elements with 1000 attributes and 40 rules, a
-/// 64 KB `.svgz` (17.3 s before). It now stays within the default budget
-/// or reports it, in well under a second of matching in release builds.
+/// The worst shape found: 1000 elements with 1000 attributes and 40 rules,
+/// a 64 KB `.svgz` whose matching once took 17.3 s. It must stay within
+/// the default budget or report it, in well under a second of matching in
+/// release builds.
 #[test]
 fn wide_attribute_scans_stay_within_the_css_budget() {
     let bytes = data("tests/data/amplification/cssattr_1000_40.svgz");

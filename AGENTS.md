@@ -133,10 +133,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 (cd fuzz && cargo run --release -- 100000)   # after parser/renderer changes
 ```
 
-CI additionally builds for `wasm32-unknown-unknown`, runs a 20k-case fuzz
-smoke test and a short cargo-fuzz run of every libFuzzer target on every
-PR, reports coverage, and fuzzes 1.2M cases nightly. The heavier
-verification tools run weekly; see `docs/verification.md`. When you add a
+On every PR, CI also builds for `wasm32-unknown-unknown` and runs a
+20k-case fuzz smoke test; every merge to `main` adds a short cargo-fuzz run
+of each libFuzzer target and AddressSanitizer. The grammar fuzzer runs
+1.2M cases nightly, and the heavier tools (coverage included) run weekly;
+see `docs/verification.md`. When you add a
 parser, decoder or public entry point, add or extend a cargo-fuzz target
 for it.
 

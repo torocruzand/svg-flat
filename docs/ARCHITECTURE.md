@@ -36,7 +36,9 @@ cannot happen. Whitespace-only text is kept only inside text elements.
     once.
   * Matching work is charged against `max_css_work`, including value length.
 * **Validation** (`validate`): builds a reference graph from tree edges plus
-  `<use>` href, gradient href and `clip-path` url edges. An iterative DFS
+  every reference that pulls in content: `href` on `<use>`, gradients,
+  patterns and `feImage`, and `url()` in `clip-path`, `mask`, markers,
+  `filter` and pattern paints. An iterative DFS
   with three-color marking rejects cycles. It also memoizes the expanded
   weight of every node (1 plus 1 per 16 bytes of `d`/`points`) and the
   expanded depth, enforcing `max_expanded_nodes` and `max_depth`. External
@@ -48,8 +50,8 @@ An iterative walk over an explicit, heap-allocated task stack (render an
 element, render the children of an element from index *n*, close a layer,
 leave a `<use>`), so thread stack use does not grow with nesting. The
 bounding-box walk is iterative too, and cuts reference cycles kept in
-lenient mode. Paint servers, markers, masks and `feImage` content start a
-nested walk; each kind is capped by a small constant (`MAX_*_NESTING`),
+lenient mode. Clip paths, paint servers, markers, masks and `feImage`
+content start a nested walk; each kind is capped by a small constant,
 independent of `max_depth`, which bounds only the work stacks. Each element
 visit, bounding-box visit and gradient resolution spends from a shared
 `budget`.
@@ -162,8 +164,8 @@ svg-flat embeds no Unicode tables. Every answer is untrusted.
    * Cached per (stop list, opacity).
    * Two-point conical radial gradients, with the focal point clamped
      inside the end circle.
-6. **Cancellation.** The `cancel` flag is checked between commands and
-   every 32 rows.
+6. **Cancellation.** The `cancel` flag is checked between commands, every
+   32 rows of a fill and every 16 rows of a filter primitive.
 7. **Threads** (opt-in, `RasterOptions::threads`).
    * Commands still run in order on the calling thread; large fills, layer
      compositing and the final 8-bit conversion split their rows into

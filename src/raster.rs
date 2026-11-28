@@ -291,7 +291,9 @@ pub struct RasterOptions<'a> {
     /// clamped to [`MAX_THREADS`]. The output is identical for every
     /// thread count. Scratch memory of the extra threads counts against
     /// [`RenderLimits::max_layer_bytes`]; draws too small or too close to
-    /// the limit to gain from threads stay on the calling thread.
+    /// the limit to gain from threads stay on the calling thread, as does
+    /// everything on targets that cannot start threads
+    /// (`wasm32-unknown-unknown`).
     ///
     /// Default: 0 (the calling thread only).
     pub threads: usize,

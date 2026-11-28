@@ -11,10 +11,9 @@ every pull request is checked against that frozen API by the
 1. Make sure `main` is green: every CI job, including the API
    compatibility job, and the latest weekly verification and nightly fuzz
    runs.
-2. Confirm the version in `Cargo.toml` and the top section of
-   `CHANGELOG.md` agree (`0.1.0`), and replace "unreleased" in the
-   changelog heading with the release date (`YYYY-MM-DD`), and add link
-   references at the bottom of the changelog:
+2. Check that the version in `Cargo.toml` matches the newest section of
+   `CHANGELOG.md` (`0.1.0`). Date that heading (`YYYY-MM-DD`) and add the
+   link references at the bottom of the changelog:
 
    ```text
    [Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...HEAD
@@ -41,7 +40,7 @@ Run these in order; each one is hard or impossible to undo.
 1. **Make the repository public** (GitHub → Settings → General → Danger
    zone → Change visibility). Do this first so the README images, the
    `repository` link and docs.rs source links work from the start.
-2. **Tag the release** on the commit that updates the changelog date:
+2. **Tag the release** on the final commit of `main`:
 
    ```sh
    git tag -a v0.1.0 -m "svg-flat 0.1.0"

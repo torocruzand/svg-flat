@@ -103,9 +103,11 @@ a patch release, and every rise is recorded in the changelog.
 svg-flat has **no Cargo features** and no optional code: every build has
 the same parser, renderer and limits, on every target `std` supports
 (CI also builds `wasm32-unknown-unknown`). Multithreaded rasterizing is a
-run-time option (`RenderOptions::threads`) built on `std::thread::scope`.
-The only `cfg` is `kani`, set by the Kani verifier for the proofs in
-`docs/verification.md`; it never changes normal builds.
+run-time option (`RenderOptions::threads`) built on `std::thread::scope`;
+on targets that cannot start threads (`wasm32-unknown-unknown`) it renders
+on the calling thread. The only custom `cfg` is `kani`, set by the Kani
+verifier for the proofs in `docs/verification.md`; it never changes normal
+builds.
 
 ## API stability
 
@@ -164,7 +166,7 @@ text use typical em fractions, and `textPath` text is always horizontal.
 | Entity expansion ("billion laughs" via `<!ENTITY>`) | DOCTYPE is skipped. Only the five predefined entities and numeric references are decoded. |
 | Reference expansion (`<use>` fan-out) | The expanded size of the reference graph is computed exactly (memoized) and capped by `max_expanded_nodes`. |
 | Cycles (`<use>`, `clip-path`, `mask`, markers, patterns, filters, `feImage`, gradient `href`) | Detected at parse time: `SvgError::CyclicReference`. Opt-in `ParseOptions::reject_cyclic_references(false)` renders them instead, cutting each cycle where it closes. |
-| Stack overflow | The XML parser, validator and renderer don't recurse per nesting level, so deep documents render on small thread stacks. Nesting depth, including through references, is capped by `max_depth` as a resource bound. |
+| Stack overflow | The XML parser, validator and scene walk don't recurse per nesting level (nested clips, masks, patterns and markers recurse only to small fixed depths), so deep documents render on small thread stacks. Nesting depth, including through references, is capped by `max_depth` as a resource bound. |
 | External resources | Nothing is ever fetched. External `href` / `url()` values are rejected (`SvgError::ExternalReference`) or ignored, depending on `reject_external_references`. |
 | Zip bombs (`.svgz`) | Decompression stops at `max_input_bytes`. CRC-32 is verified and Huffman tables are validated strictly. |
 | Attribute and CSS floods | `max_attributes`, indexed selector matching, a name index on elements with many attributes, `max_css_work` (every compound tried costs a unit, including those inside `:is()` / `:not()`, and every attribute lookup is charged by the names it compares), a 16 KiB value cap |
@@ -174,7 +176,7 @@ text use typical em fractions, and `textPath` text is always horizontal.
 | Hand-built scenes | `push_*` methods count draws and layers against `max_scene_commands` and cap nesting at `MAX_LAYER_NESTING`; the rasterizer enforces `max_scene_commands` on any command list |
 | Namespace floods | Each distinct namespace URI is stored once per parse, within fixed count and byte caps, so a name's size does not depend on its URI |
 | Render time | `RenderLimits::max_pixel_work` bounds the work of a render approximately (draws and clip shapes by area and edges, layers by area, filters by area times a measured per-primitive weight) without any host help; cooperative cancellation (`RenderOptions::cancel`) is checked while building the scene, between draws, every 32 rows of a fill and every 16 rows of a filter primitive, and stops every rasterizer thread. Parsing has no cancel flag: its limits bound it (stylesheet matching about half a second at the default `max_css_work`, on the worst shapes measured). |
-| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. Grammar-based, mutation and coverage-guided (libFuzzer) fuzzing run on every change. |
+| Malformed numbers / geometry | Non-finite values are rejected or skipped everywhere. A grammar-based and mutation fuzzer runs on every pull request, coverage-guided (libFuzzer) targets on every merge to `main`, and 1.2M fuzz cases nightly. |
 
 All limits are configurable through `ParseOptions` and `RenderLimits`. See
 [SECURITY.md](https://github.com/torocruzand/svg-flat/blob/main/SECURITY.md) for the full threat model.

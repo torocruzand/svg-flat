@@ -83,9 +83,8 @@ a "Changed" entry.
   element, gradient stops and decoded images are cached per document
   (shared by clones and threads). `PathId` and `GradientId` identify the
   shared allocations, stable across frames, so hosts can key GPU uploads
-  by them, and
-  `SvgDocument::flatten_into` refills an existing scene without
-  reallocating.
+  by them, and `SvgDocument::flatten_into` refills an existing scene
+  without reallocating.
 - Programmatic scenes: `VectorScene::push_fill`, `push_stroke`,
   `push_image`, `push_layer`, `pop_layer`, and `push_document` to embed a
   parsed document at a transform, all under the same limits as documents
@@ -112,7 +111,8 @@ a "Changed" entry.
 - Opt-in multithreading (`RenderOptions::threads`, `RasterOptions::threads`)
   on `std::thread::scope`: output is byte-identical for every thread
   count, and every thread shares the same limits and cancel flag.
-- Builds for `wasm32-unknown-unknown` (single-threaded there).
+- Builds for `wasm32-unknown-unknown`, where rendering stays on the
+  calling thread.
 
 ### Security and resource limits
 
@@ -120,9 +120,10 @@ a "Changed" entry.
   panics on input: `unwrap`, `expect`, `panic!` and friends are denied by
   lints, `f32::clamp` / `f64::clamp` are banned in favour of a panic-free
   helper, and non-finite numbers are rejected or mapped everywhere.
-- Nothing recurses per nesting level (XML, validation, scene building,
-  filter-space copies), so deep documents and hand-built scenes run on
-  small thread stacks.
+- XML parsing, validation, scene building and filter-space copies don't
+  recurse per nesting level (nested clips, masks, patterns and markers
+  recurse only to small fixed depths), so deep documents and hand-built
+  scenes run on small thread stacks.
 - Every input-driven loop, allocation and recursion is bounded:
   - `ParseOptions`: `max_input_bytes` (also caps decompressed `.svgz`),
     `max_nodes`, `max_depth` (clamped to `MAX_DEPTH_CEILING`),
@@ -133,8 +134,9 @@ a "Changed" entry.
   - `RenderLimits`: `max_scene_commands` (draws and layers),
     `max_path_edges` (flattening stops early), `max_layer_depth`,
     `max_layer_bytes` (layers, clips, filter buffers, cached pattern tiles
-    and a `Rasterizer`'s spare buffers), `max_image_bytes` (decoded pixels and nested SVG
-    documents per build, sized from headers before decoding) and
+    and a `Rasterizer`'s spare buffers), `max_image_bytes` (decoded pixels
+    and nested SVG documents per build, sized from headers before
+    decoding) and
     `max_pixel_work` (draws by area and edges, layers and clips by area,
     filters by area times a measured per-primitive cost).
   - Fixed caps on output size, image size, filter area, primitives and
@@ -149,9 +151,10 @@ a "Changed" entry.
   or clamped, non-finite advances count as zero, and oversized decoded
   images are discarded.
 - Verification: unit, analytic pixel, golden-image, adversarial and
-  regression tests; a grammar-based fuzzer and cargo-fuzz targets on every
-  change; Miri, sanitizers, Kani proofs, cargo-geiger and mutation testing
-  in CI (see `docs/verification.md`). Rendering is compared against the
+  regression tests; a grammar-based fuzzer on every pull request,
+  cargo-fuzz targets on every merge to `main`; Miri, sanitizers, Kani
+  proofs, cargo-geiger and mutation testing in CI (see
+  `docs/verification.md`). Rendering is compared against the
   resvg reference suite and, differentially, against resvg itself
   (`tools/compare-resvg`).
 
