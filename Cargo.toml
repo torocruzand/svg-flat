@@ -10,10 +10,11 @@ documentation = "https://docs.rs/svg-flat"
 readme = "README.md"
 keywords = ["svg", "vector", "rasterizer", "render", "graphics"]
 categories = ["graphics", "rendering", "parser-implementations", "multimedia::images"]
-# Ship only what building and reading the library needs. Tests, golden
-# images, examples, tools, fuzzers and CI stay in the repository (the
-# README links to them, and to its logo, by absolute URL).
-include = ["/src/", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+# Ship the library with its tests, examples and the fixtures they read, so
+# they run from the published crate. Tools, fuzzers, docs and CI stay in
+# the repository (the README links to them, and to its logo, by absolute
+# URL).
+include = ["/src/", "/tests/", "/examples/", "/assets/", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 # Intentionally empty: svg-flat is built on `std` only.

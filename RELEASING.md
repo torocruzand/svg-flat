@@ -26,7 +26,7 @@ every pull request is checked against that frozen API by the
    `main`, then inspect the package:
 
    ```sh
-   cargo package --list   # src/, Cargo.toml, README, CHANGELOG, SECURITY.md, licenses
+   cargo package --list   # src/, tests/, examples/, assets/, Cargo.toml, README, CHANGELOG, SECURITY.md, licenses
    cargo package          # builds the crate from the packaged tarball
    ```
 
