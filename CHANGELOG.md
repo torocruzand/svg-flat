@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Text without a document ([#25](https://github.com/torocruzand/svg-flat/issues/25)):
+  `TextRequest::new` with `weight`, `italic`, `rtl` and `orientation`
+  builders; `TextRequest::layout` lays a request out through a
+  `GlyphOutliner` (bidi runs, `TextAnchor`) for measuring; and
+  `VectorScene::push_text` appends it to a scene. Both match a `<text>`
+  element with the same text and properties, and stay within
+  `MAX_TEXT_CHARS` (now public, `SvgError::TextTooLong` past it) and
+  `max_scene_commands`.
+
 ## [0.1.0] - 2026-11-28
 
 The first public release. From this version on, breaking changes to the

@@ -52,7 +52,7 @@ pub use raster::{Pixmap, RasterOptions, Rasterizer, RenderLimits, render_scene, 
 pub use scene::{
     BlendMode, ClipPath, ClipShape, FillCommand, GlyphOutliner, GradientId, GradientStop, ImageCommand, ImageDecoder,
     LayerCommand, LinearGradient, Mask, MaskKind, Paint, PathId, PatternPaint, RadialGradient, SceneCommand,
-    SpreadMethod, StrokeCommand, TextOrientation, TextOutline, TextRequest, VectorScene,
+    SpreadMethod, StrokeCommand, TextAnchor, TextOrientation, TextOutline, TextRequest, VectorScene,
 };
 pub use stroke::{LineCap, LineJoin, StrokeStyle};
 pub use style::{Color, FillRule};
@@ -167,6 +167,12 @@ pub enum SvgError {
     },
     /// [`VectorScene::pop_layer`] was called with no layer open.
     UnbalancedLayer,
+    /// Text given to [`TextRequest::layout`] or [`VectorScene::push_text`]
+    /// has more than [`scene::MAX_TEXT_CHARS`] characters.
+    TextTooLong {
+        /// The character limit.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for SvgError {
@@ -192,6 +198,7 @@ impl fmt::Display for SvgError {
             SvgError::SceneCommandLimit { limit } => write!(f, "scene exceeds {limit} commands"),
             SvgError::LayerNesting { limit } => write!(f, "scene layers nest deeper than {limit}"),
             SvgError::UnbalancedLayer => write!(f, "pop_layer without an open layer"),
+            SvgError::TextTooLong { limit } => write!(f, "text exceeds {limit} characters"),
         }
     }
 }

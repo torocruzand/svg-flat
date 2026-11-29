@@ -179,8 +179,42 @@
 //!
 //! Outliner answers are treated as untrusted: out-of-range or unsorted
 //! cluster boundaries are dropped, bidi levels are clamped, non-finite
-//! advances count as zero, and at most `MAX_TEXT_CHARS` characters per
+//! advances count as zero, and at most [`MAX_TEXT_CHARS`] characters per
 //! `<text>` are laid out, which also bounds the number of calls.
+//!
+//! ## Text without a document
+//!
+//! Code that draws its own labels (charts, UI) can use the outliner
+//! directly. [`TextRequest::new`] builds a request, [`TextRequest::layout`]
+//! lays it out (bidi runs, `text-anchor`) and returns its outline and
+//! advance for measuring, and [`VectorScene::push_text`] appends it to a
+//! scene at a transform with a paint. Both give the same outlines and
+//! fills as a `<text>` element with the same text and properties.
+//!
+//! ```
+//! use svg_flat::{Color, GlyphOutliner, Path, TextAnchor, TextOutline, TextRequest, Transform, VectorScene};
+//!
+//! # struct TofuFont;
+//! # impl GlyphOutliner for TofuFont {
+//! #     fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+//! #         let w = req.text.chars().count() as f32 * req.font_size * 0.6;
+//! #         let mut out = TextOutline::default();
+//! #         out.path = Path::rect(0.0, -req.font_size * 0.7, w, req.font_size * 0.7, 0.0, 0.0);
+//! #         out.advance = w;
+//! #         Some(out)
+//! #     }
+//! # }
+//! let fonts = TofuFont;
+//! let label = TextRequest::new("Revenue", "Inter, sans-serif", 12.0).weight(600);
+//! // Measure during layout...
+//! let width = label.layout(&fonts, TextAnchor::Start)?.advance;
+//! assert!(width > 0.0);
+//! // ...then draw it centred under a tick at x = 120.
+//! let mut scene = VectorScene::new(240, 160, Vec::new());
+//! let at = Transform::translate(120.0, 150.0);
+//! scene.push_text(&fonts, &label, TextAnchor::Middle, at, Color::BLACK.into())?;
+//! # Ok::<(), svg_flat::SvgError>(())
+//! ```
 //!
 //! # Images (`ImageDecoder`)
 //!
@@ -569,6 +603,10 @@
 //! [`GlyphOutliner`]: crate::GlyphOutliner
 //! [`GlyphOutliner::outline`]: crate::GlyphOutliner::outline
 //! [`TextRequest`]: crate::TextRequest
+//! [`TextRequest::new`]: crate::TextRequest::new
+//! [`TextRequest::layout`]: crate::TextRequest::layout
+//! [`VectorScene::push_text`]: crate::VectorScene::push_text
+//! [`MAX_TEXT_CHARS`]: crate::scene::MAX_TEXT_CHARS
 //! [`TextOutline`]: crate::TextOutline
 //! [`TextOrientation::Mixed`]: crate::TextOrientation::Mixed
 //! [`TextOrientation::Upright`]: crate::TextOrientation::Upright

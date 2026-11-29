@@ -44,18 +44,8 @@ impl Builder<'_, '_> {
         let text: String = chars.iter().map(|c| c.ch).collect();
         let levels = paragraph_levels(outliner, &text, chars.len(), &controls, style.rtl);
         let clusters = text_clusters(outliner, &text, &chars, &levels);
-        let shape = |text: &str, st: &Style, rtl: bool, orientation: TextOrientation| -> Option<(Path, f32)> {
-            let req = TextRequest {
-                text,
-                font_family: &st.font_family,
-                font_size: st.font_size,
-                font_weight: st.font_weight,
-                italic: st.italic,
-                rtl,
-                orientation,
-            };
-            let o = outliner.outline(&req)?;
-            Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
+        let shape = |text: &str, st: &Style, rtl: bool, orientation: TextOrientation| {
+            shape_run(outliner, text, st, rtl, orientation)
         };
         let ctx = LayoutCtx {
             runs: &runs,
@@ -320,8 +310,109 @@ impl Builder<'_, '_> {
 /// The flag asks for right-to-left shaping.
 type ShapeFn<'a> = dyn Fn(&str, &Style, bool, TextOrientation) -> Option<(Path, f32)> + 'a;
 
-/// Maximum characters laid out per `<text>` element.
-const MAX_TEXT_CHARS: usize = 1 << 20;
+/// Asks the host to outline one run; a non-finite advance counts as zero.
+fn shape_run(
+    outliner: &dyn GlyphOutliner,
+    text: &str,
+    st: &Style,
+    rtl: bool,
+    orientation: TextOrientation,
+) -> Option<(Path, f32)> {
+    let req = TextRequest {
+        text,
+        font_family: &st.font_family,
+        font_size: st.font_size,
+        font_weight: st.font_weight,
+        italic: st.italic,
+        rtl,
+        orientation,
+    };
+    let o = outliner.outline(&req)?;
+    Some((o.path, if o.advance.is_finite() { o.advance } else { 0.0 }))
+}
+
+/// Lays out a [`TextRequest`] as one `<text>` element holding its text,
+/// with its font, direction and orientation and `anchor`, at the origin
+/// (see [`TextRequest::layout`]). Returns the outline of each shaped run
+/// in painting order and the laid-out advance.
+pub(super) fn layout_request(
+    outliner: &dyn GlyphOutliner,
+    req: &TextRequest<'_>,
+    anchor: TextAnchor,
+) -> Result<(Vec<Path>, f32), SvgError> {
+    if !(req.font_size.is_finite() && req.font_size > 0.0) {
+        return Ok((Vec::new(), 0.0));
+    }
+    // Whitespace as in `<text>` without `xml:space="preserve"`.
+    let mut text = String::new();
+    let mut chars: Vec<TextChar> = Vec::new();
+    let mut prev_space = true;
+    for ch in req.text.chars() {
+        let ch = if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if chars.len() >= MAX_TEXT_CHARS {
+            return Err(SvgError::TextTooLong { limit: MAX_TEXT_CHARS });
+        }
+        text.push(ch);
+        chars.push(TextChar {
+            ch,
+            run: 0,
+            x: None,
+            y: None,
+            dx: 0.0,
+            dy: 0.0,
+            rotate: 0.0,
+        });
+    }
+    while chars.last().is_some_and(|c| c.ch == ' ') {
+        chars.pop();
+        text.pop();
+    }
+    let mut style = Style::initial(Color::BLACK);
+    style.font_family = Arc::from(req.font_family);
+    style.font_size = req.font_size;
+    style.font_weight = req.font_weight.clamp(100, 900);
+    style.italic = req.italic;
+    style.rtl = req.rtl;
+    style.anchor = match anchor {
+        TextAnchor::Start => Anchor::Start,
+        TextAnchor::Middle => Anchor::Middle,
+        TextAnchor::End => Anchor::End,
+    };
+    (style.vertical, style.orientation) = match req.orientation {
+        TextOrientation::Horizontal => (false, style.orientation),
+        TextOrientation::Mixed => (true, GlyphOrientation::Mixed),
+        TextOrientation::Upright => (true, GlyphOrientation::Upright),
+    };
+    let levels = paragraph_levels(outliner, &text, chars.len(), &[], req.rtl);
+    let clusters = text_clusters(outliner, &text, &chars, &levels);
+    let runs = [TextRun {
+        style: style.clone(),
+        path: None,
+    }];
+    let shape = |text: &str, st: &Style, rtl: bool, orientation: TextOrientation| {
+        shape_run(outliner, text, st, rtl, orientation)
+    };
+    let ctx = LayoutCtx {
+        runs: &runs,
+        chars: &chars,
+        text: &text,
+        shape: &shape,
+        rtl: req.rtl,
+        vertical: style.vertical,
+    };
+    let mut out = TextOut::default();
+    let (x, y) = ctx.layout_chunk(&clusters, (0.0, 0.0), &mut out);
+    let advance = if style.vertical { y } else { x };
+    Ok((out.glyphs.into_iter().map(|(p, _)| p).collect(), advance))
+}
 
 /// A run of characters sharing a style (one text node).
 struct TextRun {
