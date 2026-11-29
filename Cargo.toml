@@ -17,6 +17,16 @@ categories = ["graphics", "rendering", "parser-implementations", "multimedia::im
 # URL).
 include = ["/src/", "/tests/", "/examples/", "/assets/", "/Cargo.toml", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
+# svg-flat has no platform-specific code; list one target per major
+# platform so docs.rs shows that it builds everywhere.
+[package.metadata.docs.rs]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "wasm32-unknown-unknown",
+]
+
 [dependencies]
 # Intentionally empty: svg-flat is built on `std` only.
 

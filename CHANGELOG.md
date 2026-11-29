@@ -17,6 +17,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `MAX_TEXT_CHARS` (now public, `SvgError::TextTooLong` past it) and
   `max_scene_commands`.
 
+### Documentation
+
+- docs.rs builds the documentation for `x86_64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` and
+  `wasm32-unknown-unknown` ([#27](https://github.com/torocruzand/svg-flat/issues/27)),
+  and the README states that svg-flat is platform- and GUI-agnostic.
+
 ## [0.1.0] - 2026-11-28
 
 The first public release. From this version on, breaking changes to the
