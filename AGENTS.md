@@ -83,6 +83,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tests/security.rs` | Malformed / cyclic / external-reference input |
 | `tests/adversarial.rs` | Regression tests for every DoS vector ever found |
 | `tests/regressions.rs` | Replays `tests/data/regressions/*.svg`: every input that ever crashed or hung |
+| `tests/text_api.rs` | `TextRequest::layout` / `VectorScene::push_text`: identical to `<text>`, limits, hostile outliners |
 | `tests/formats.rs` | `.svgz`, zip bombs, text encodings |
 | `tests/*_budgets.rs`, `tests/xml_namespaces.rs` | Regression tests for CSS, filter, image and rasterizer work budgets and namespace interning |
 | `examples/` | `render` (SVG → PNG), `gpu_scene`, `hybrid_scene` and `host_plugins` (integration patterns), `bench`, `reference_suite`, `amplification` (CI) |

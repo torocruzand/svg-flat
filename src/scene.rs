@@ -314,6 +314,85 @@ impl VectorScene {
         Ok(())
     }
 
+    /// Lays `request` out with [`TextRequest::layout`] and appends it,
+    /// mapped into the scene by `transform` (the anchor point is the
+    /// origin of `transform`'s space), as the fills a `<text>` element with
+    /// that `fill` would emit: one non-zero, anti-aliased fill per shaped
+    /// run. Returns the layout, for its advance and ink bounds.
+    ///
+    /// Either every fill fits in [`RenderLimits::max_scene_commands`] or
+    /// the scene is left unchanged. As with any fill, the rasterizer skips
+    /// an outline that flattens to more than
+    /// [`RenderLimits::max_path_edges`] edges.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::TextTooLong`] as in [`TextRequest::layout`], and
+    /// [`SvgError::SceneCommandLimit`] when the fills do not fit.
+    ///
+    /// ```
+    /// use svg_flat::{Color, GlyphOutliner, Path, TextAnchor, TextOutline, TextRequest, Transform, VectorScene};
+    ///
+    /// struct Boxes;
+    /// impl GlyphOutliner for Boxes {
+    ///     fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+    ///         let w = req.text.chars().count() as f32 * req.font_size / 2.0;
+    ///         let mut out = TextOutline::default();
+    ///         out.path = Path::rect(0.0, -req.font_size * 0.7, w, req.font_size * 0.7, 0.0, 0.0);
+    ///         out.advance = w;
+    ///         Some(out)
+    ///     }
+    /// }
+    ///
+    /// let mut scene = VectorScene::new(100, 40, Vec::new());
+    /// let req = TextRequest::new("Q3", "sans-serif", 20.0);
+    /// // Centred on (50, 30), rotated 90° clockwise around that point.
+    /// let at = Transform::translate(50.0, 30.0) * Transform::rotate(90.0);
+    /// let label = scene.push_text(&Boxes, &req, TextAnchor::Middle, at, Color::BLACK.into())?;
+    /// assert_eq!(label.advance, 20.0);
+    /// assert_eq!(scene.commands().len(), 1);
+    /// # Ok::<(), svg_flat::SvgError>(())
+    /// ```
+    pub fn push_text(
+        &mut self,
+        outliner: &dyn GlyphOutliner,
+        request: &TextRequest<'_>,
+        anchor: TextAnchor,
+        transform: Transform,
+        mut paint: Paint,
+    ) -> Result<TextOutline, SvgError> {
+        let limit = self.limits.max_scene_commands;
+        if self.used >= limit {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        let (runs, advance) = text::layout_request(outliner, request, anchor)?;
+        // `<text>` emits no fill for an empty run.
+        let fills = runs.iter().filter(|p| !p.is_empty()).count();
+        if fills > limit - self.used {
+            return Err(SvgError::SceneCommandLimit { limit });
+        }
+        let path = concat_paths(&runs);
+        self.commands.reserve(fills);
+        // The paint is cloned for every fill but the last, which takes it.
+        let mut left = fills;
+        for run in runs.into_iter().filter(|p| !p.is_empty()) {
+            left -= 1;
+            let paint = if left == 0 {
+                std::mem::replace(&mut paint, Paint::Solid(Color::TRANSPARENT))
+            } else {
+                paint.clone()
+            };
+            self.commands.push(SceneCommand::Fill(FillCommand::new(
+                run,
+                transform,
+                paint,
+                FillRule::NonZero,
+            )));
+        }
+        self.used += fills;
+        Ok(TextOutline { path, advance })
+    }
+
     /// Layers opened by [`push_layer`](Self::push_layer) (or a command
     /// list) and not yet closed. The rasterizer closes any left open.
     #[must_use]
@@ -1283,6 +1362,150 @@ pub struct TextRequest<'a> {
     /// Horizontal, or vertical (`writing-mode: vertical-rl` and friends)
     /// with the glyph orientation to use.
     pub orientation: TextOrientation,
+}
+
+/// Maximum characters laid out for one `<text>` element (more are dropped)
+/// or one [`TextRequest::layout`] / [`VectorScene::push_text`] call (more
+/// are an [`SvgError::TextTooLong`]), counted after whitespace collapsing.
+pub const MAX_TEXT_CHARS: usize = 1 << 20;
+
+impl<'a> TextRequest<'a> {
+    /// A request for `text` in `font_family` at `font_size` user units,
+    /// with weight 400, upright, left-to-right and horizontal.
+    ///
+    /// ```
+    /// use svg_flat::{TextOrientation, TextRequest};
+    ///
+    /// let req = TextRequest::new("Revenue", "Inter, sans-serif", 12.0).weight(700);
+    /// assert_eq!(req.font_weight, 700);
+    /// assert!(!req.italic && !req.rtl);
+    /// assert_eq!(req.orientation, TextOrientation::Horizontal);
+    /// ```
+    #[must_use]
+    pub fn new(text: &'a str, font_family: &'a str, font_size: f32) -> Self {
+        TextRequest {
+            text,
+            font_family,
+            font_size,
+            font_weight: 400,
+            italic: false,
+            rtl: false,
+            orientation: TextOrientation::Horizontal,
+        }
+    }
+
+    /// Sets the numeric font weight, clamped to 100..=900.
+    #[must_use]
+    pub fn weight(mut self, weight: u16) -> Self {
+        self.font_weight = weight.clamp(100, 900);
+        self
+    }
+
+    /// Sets italic / oblique.
+    #[must_use]
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+
+    /// Sets right-to-left. For [`layout`](Self::layout) and
+    /// [`VectorScene::push_text`] this is the paragraph's base direction
+    /// (`direction: rtl`); the outliner then gets one request per bidi run.
+    #[must_use]
+    pub fn rtl(mut self, rtl: bool) -> Self {
+        self.rtl = rtl;
+        self
+    }
+
+    /// Sets the orientation. For [`layout`](Self::layout) and
+    /// [`VectorScene::push_text`], `Mixed` and `Upright` lay the text out
+    /// vertically (`writing-mode: vertical-rl`) along +y.
+    #[must_use]
+    pub fn orientation(mut self, orientation: TextOrientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    /// Lays the text out through `outliner` exactly as a `<text>` element
+    /// with the same font properties, `direction`, `writing-mode` and
+    /// `text-anchor` (at x = y = 0) would be, without parsing a document.
+    /// Use it to measure labels: `advance` is the laid-out width (height
+    /// for vertical text) and `path.bounds()` the ink box.
+    ///
+    /// As in `<text>`, tabs and line breaks become spaces, runs of spaces
+    /// collapse to one and leading and trailing spaces are dropped; the
+    /// paragraph is split into bidi runs with
+    /// [`GlyphOutliner::bidi_levels`], each run is outlined on its own
+    /// (in logical order, with its direction) and the runs are placed in
+    /// visual order. A run the outliner can't shape is skipped, and a
+    /// non-finite advance counts as zero. A `font_size` that is not finite
+    /// and positive gives an empty outline without calling the outliner.
+    ///
+    /// The outline's path is in user units with the anchor point at the
+    /// origin and y pointing down.
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::TextTooLong`] when the collapsed text has more than
+    /// [`MAX_TEXT_CHARS`] characters.
+    ///
+    /// ```
+    /// use svg_flat::{GlyphOutliner, Path, TextAnchor, TextOutline, TextRequest};
+    ///
+    /// /// Every character is a box half an em wide.
+    /// struct Boxes;
+    /// impl GlyphOutliner for Boxes {
+    ///     fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+    ///         let em = req.font_size;
+    ///         let mut path = Path::new();
+    ///         for i in 0..req.text.chars().count() {
+    ///             path.extend(&Path::rect(i as f32 * em / 2.0, -em * 0.7, em * 0.4, em * 0.7, 0.0, 0.0));
+    ///         }
+    ///         let mut out = TextOutline::default();
+    ///         out.advance = req.text.chars().count() as f32 * em / 2.0;
+    ///         out.path = path;
+    ///         Some(out)
+    ///     }
+    /// }
+    ///
+    /// let req = TextRequest::new("  1,250  ", "sans-serif", 10.0);
+    /// let start = req.layout(&Boxes, TextAnchor::Start)?;
+    /// assert_eq!(start.advance, 25.0); // "1,250": five boxes of 5 units
+    /// let end = req.layout(&Boxes, TextAnchor::End)?;
+    /// assert_eq!(end.path.bounds().map(|r| r.x0), Some(-25.0));
+    /// # Ok::<(), svg_flat::SvgError>(())
+    /// ```
+    pub fn layout(&self, outliner: &dyn GlyphOutliner, anchor: TextAnchor) -> Result<TextOutline, SvgError> {
+        let (runs, advance) = text::layout_request(outliner, self, anchor)?;
+        Ok(TextOutline {
+            path: concat_paths(&runs),
+            advance,
+        })
+    }
+}
+
+/// The paths joined into one.
+fn concat_paths(paths: &[Path]) -> Path {
+    let mut out = Path::new();
+    for p in paths {
+        out.extend(p);
+    }
+    out
+}
+
+/// Where laid-out text sits relative to its anchor point (SVG
+/// `text-anchor`): in left-to-right text, `Start` puts the point at the
+/// left end, in right-to-left text at the right end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextAnchor {
+    /// The text starts at the anchor point.
+    #[default]
+    Start,
+    /// The text is centred on the anchor point.
+    Middle,
+    /// The text ends at the anchor point.
+    End,
 }
 
 /// How a [`TextRequest`] is laid out.
