@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-29
+
 ### Added
 
 - Text without a document ([#25](https://github.com/torocruzand/svg-flat/issues/25)):
@@ -16,6 +18,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   element with the same text and properties, and stay within
   `MAX_TEXT_CHARS` (now public, `SvgError::TextTooLong` past it) and
   `max_scene_commands`.
+
+### Documentation
+
+- docs.rs builds the documentation for `x86_64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` and
+  `wasm32-unknown-unknown` ([#27](https://github.com/torocruzand/svg-flat/issues/27)),
+  and the README states that svg-flat is platform- and GUI-agnostic.
 
 ## [0.1.0] - 2026-11-28
 
@@ -175,5 +184,6 @@ a "Changed" entry.
   animation (SMIL), interactive pseudo-classes and bundled fonts or
   Unicode tables are out of scope by design.
 
-[Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/torocruzand/svg-flat/releases/tag/v0.1.0

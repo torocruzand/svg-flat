@@ -25,6 +25,9 @@ anti-aliased software rasterizer.
   color/style resolver, path parser, affine math, Bézier flattening, stroker
   and rasterizer are all written against `std`.
 - **No unsafe code.** The crate root has `#![forbid(unsafe_code)]`.
+- **Platform- and GUI-agnostic.** Pure safe Rust with no platform, windowing
+  or GPU API code: it runs on Linux, macOS, Windows, iOS, Android and
+  `wasm32`, under any GUI toolkit or none.
 - **Every SVG input format.** Plain or gzip-compressed `.svgz`, in UTF-8,
   UTF-16 (LE/BE), ISO-8859-1/2/15, Windows-1250/1251/1252 or KOI8-R.
 - **Hardened against malicious input.** No entity expansion, cyclic-reference
@@ -105,8 +108,10 @@ a patch release, and every rise is recorded in the changelog.
 ## Cargo features and `cfg`s
 
 svg-flat has **no Cargo features** and no optional code: every build has
-the same parser, renderer and limits, on every target `std` supports
-(CI also builds `wasm32-unknown-unknown`). Multithreaded rasterizing is a
+the same parser, renderer and limits, on every target `std` supports:
+Linux, macOS, Windows, iOS, Android and `wasm32-unknown-unknown` (CI
+tests Linux, macOS and Windows and builds `wasm32-unknown-unknown`;
+docs.rs documents one target per platform). Multithreaded rasterizing is a
 run-time option (`RenderOptions::threads`) built on `std::thread::scope`;
 on targets that cannot start threads (`wasm32-unknown-unknown`) it renders
 on the calling thread. The only custom `cfg` is `kani`, set by the Kani
