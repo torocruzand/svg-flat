@@ -97,7 +97,7 @@ jobs:
         working-directory: fuzz
         run: cargo run --release -- 20000 "${{ github.run_id }}" findings
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-smoke-findings
           path: fuzz/findings

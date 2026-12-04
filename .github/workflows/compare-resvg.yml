@@ -55,7 +55,7 @@ jobs:
             ../../tests/data/settings.svg ../../tests/data/settings.svgz ../../tests/data/regressions
           test -s "$RUNNER_TEMP/compare/comparison-report.md"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compare-resvg-smoke
           path: ${{ runner.temp }}/compare
@@ -88,7 +88,7 @@ jobs:
           awk '/^## Summary/ { p = 1 } /^## / && !/^## Summary/ { p = 0 } p' \
             "$RUNNER_TEMP/compare/comparison-report.md" >> "$GITHUB_STEP_SUMMARY"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compare-resvg-report
           path: ${{ runner.temp }}/compare
