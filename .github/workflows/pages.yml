@@ -1,5 +1,6 @@
 # Publishes the project website (site/) to GitHub Pages, with the logo
-# files from assets/ copied next to it.
+# files from assets/ copied next to it. site/build.sh renders the PNG
+# images (link preview card, favicon fallbacks) with svg-flat itself.
 name: Pages
 
 on:
@@ -8,6 +9,7 @@ on:
     paths:
       - "site/**"
       - "assets/**"
+      - "examples/render.rs"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -28,11 +30,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
+      # rust-toolchain.toml pins Rust 1.100.0; rustup installs it here.
+      - run: rustup show active-toolchain
       - name: Assemble the site
-        run: |
-          mkdir -p _site/assets
-          cp site/index.html _site/
-          cp assets/*.svg _site/assets/
+        run: sh site/build.sh _site
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
