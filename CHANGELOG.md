@@ -25,6 +25,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` and
   `wasm32-unknown-unknown` ([#27](https://github.com/torocruzand/svg-flat/issues/27)),
   and the README states that svg-flat is platform- and GUI-agnostic.
+- Pre-release polish ([#29](https://github.com/torocruzand/svg-flat/issues/29)):
+  the README gains a "When to use `svg-flat` (and when not to)" section
+  and an example of the text API; `RELEASING.md` covers any version, not
+  only the first release; doc comments and docs were reviewed for
+  accuracy and consistent style.
+
+### Website
+
+- The site has a description, canonical URL, Open Graph and Twitter Card
+  tags, JSON-LD `SoftwareSourceCode` data, `robots.txt` and `sitemap.xml`
+  ([#29](https://github.com/torocruzand/svg-flat/issues/29)).
+- The favicon is a relative `./favicon.svg` next to `index.html`, so it
+  also works when the page is opened as a local file, with PNG fallbacks.
+  The PNG favicons and the 1200 × 630 link-preview image are rendered
+  from SVG by svg-flat itself when the site is built (`site/build.sh`).
 
 ## [0.1.0] - 2026-11-28
 

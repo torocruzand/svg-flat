@@ -3,9 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>svg-flat</title>
-<meta name="description" content="An SVG parser, vector scene emitter and anti-aliased software rasterizer for Rust, written against the standard library alone.">
-<link rel="icon" href="assets/svg-flat-icon-auto.svg" type="image/svg+xml">
+<title>svg-flat: a safe, zero-dependency SVG parser and rasterizer for Rust</title>
+<meta name="description" content="A zero-dependency, 100% safe Rust library that parses untrusted SVG and SVGZ, resolves it into a flat vector scene for GPU renderers, and rasterizes it to RGBA8 on the CPU.">
+<link rel="canonical" href="https://torocruzand.github.io/svg-flat/">
+<!-- Relative URLs, so the favicon also works when the file is opened locally. -->
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="icon" href="./favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17191c" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="svg-flat">
+<meta property="og:title" content="svg-flat: a safe, zero-dependency SVG parser and rasterizer for Rust">
+<meta property="og:description" content="A zero-dependency, 100% safe Rust library that parses untrusted SVG and SVGZ, resolves it into a flat vector scene for GPU renderers, and rasterizes it to RGBA8 on the CPU.">
+<meta property="og:url" content="https://torocruzand.github.io/svg-flat/">
+<meta property="og:image" content="https://torocruzand.github.io/svg-flat/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The svg-flat logo: a gear around a Bézier curve, next to the name svg-flat.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="svg-flat: a safe, zero-dependency SVG parser and rasterizer for Rust">
+<meta name="twitter:description" content="A zero-dependency, 100% safe Rust library that parses untrusted SVG and SVGZ, resolves it into a flat vector scene for GPU renderers, and rasterizes it to RGBA8 on the CPU.">
+<meta name="twitter:image" content="https://torocruzand.github.io/svg-flat/og-image.png">
+<meta name="twitter:image:alt" content="The svg-flat logo: a gear around a Bézier curve, next to the name svg-flat.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "svg-flat",
+  "description": "A zero-dependency, 100% safe Rust library that parses untrusted SVG and SVGZ, resolves it into a flat vector scene for GPU renderers, and rasterizes it to RGBA8 on the CPU.",
+  "url": "https://torocruzand.github.io/svg-flat/",
+  "codeRepository": "https://github.com/torocruzand/svg-flat",
+  "programmingLanguage": { "@type": "ComputerLanguage", "name": "Rust" },
+  "runtimePlatform": "Rust 1.100 or newer",
+  "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
+  "version": "0.1.2",
+  "keywords": ["svg", "svgz", "vector graphics", "rasterizer", "rendering", "rust"],
+  "image": "https://torocruzand.github.io/svg-flat/og-image.png",
+  "sameAs": ["https://crates.io/crates/svg-flat", "https://docs.rs/svg-flat"]
+}
+</script>
 <style>
   :root {
     --bg: #ffffff;
@@ -142,7 +180,7 @@
 <header class="top">
   <div class="wrap">
     <a class="brand" href="#">
-      <img src="assets/svg-flat-icon-auto.svg" alt="" width="28" height="28">
+      <img src="./favicon.svg" alt="" width="28" height="28">
       svg-flat
     </a>
     <nav class="links" aria-label="Project links">
@@ -275,7 +313,7 @@
       <div class="grid">
         <div class="card">
           <h3>Text</h3>
-          <p>No fonts or Unicode tables are bundled. Implement <code>GlyphOutliner</code> to shape text with your own font system; without one, text is skipped.</p>
+          <p>No fonts or Unicode tables are bundled. Implement <code>GlyphOutliner</code> to shape text with your own font system; without one, text is skipped. <code>TextRequest::layout</code> and <code>VectorScene::push_text</code> use the same outliner for text outside a document, such as labels.</p>
         </div>
         <div class="card">
           <h3>Other image formats</h3>
@@ -293,8 +331,8 @@
   <section id="about">
     <div class="wrap">
       <h2>About this release</h2>
-      <p class="note">svg-flat 0.1.0 is a first release. The code, tests and documentation were written with an AI coding assistant under the maintainer's direction, and are checked by unit, pixel, golden-image, adversarial and regression tests, fuzzing, Miri, sanitizers and Kani proofs. Review it as you would any new dependency.</p>
-      <p style="color:var(--ink-soft)">Requires Rust 1.100 or newer. See the <a href="https://github.com/torocruzand/svg-flat/blob/main/CHANGELOG.md">changelog</a>, the <a href="https://github.com/torocruzand/svg-flat/blob/main/CONTRIBUTING.md">contributing guide</a> and the <a href="https://github.com/torocruzand/svg-flat/releases/tag/v0.1.0">release notes</a>.</p>
+      <p class="note">svg-flat 0.1.2 is an early release. The code, tests and documentation were written with an AI coding assistant under the maintainer's direction, and are checked by unit, pixel, golden-image, adversarial and regression tests, fuzzing, Miri, sanitizers and Kani proofs. Review it as you would any new dependency.</p>
+      <p style="color:var(--ink-soft)">Requires Rust 1.100 or newer. See the <a href="https://github.com/torocruzand/svg-flat/blob/main/CHANGELOG.md">changelog</a>, the <a href="https://github.com/torocruzand/svg-flat/blob/main/CONTRIBUTING.md">contributing guide</a> and the <a href="https://github.com/torocruzand/svg-flat/releases">releases</a>.</p>
     </div>
   </section>
 </main>
