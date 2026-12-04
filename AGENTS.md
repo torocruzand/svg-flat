@@ -92,6 +92,7 @@ A faster or more feature-complete change that weakens 1 or 2 is rejected.
 | `tools/gpu-scene-bench/` | Frame-reuse benchmarks (criterion, stats_alloc; standalone crate, never a library dependency) and `baseline.md` |
 | `fuzz/` | Grammar-based fuzzer (separate unpublished crate); run it after changing parsing or rendering |
 | `fuzz-libfuzzer/` | cargo-fuzz (libFuzzer) targets: standalone nightly-only crate, never a library dependency |
+| `site/` | Project website (GitHub Pages): `index.html`, favicon, `robots.txt`, `sitemap.xml`; `build.sh` assembles it and renders its PNG images with the `render` example |
 | `docs/verification.md` | Fuzzing, Miri, sanitizers, unsafe audit, Kani proofs, mutation testing: how to run them and what they found |
 
 ## Resource limits (where the bounds live)

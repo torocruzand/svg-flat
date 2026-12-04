@@ -1,9 +1,10 @@
 //! Resolved vector draw list ([`VectorScene`]) and the document → scene builder.
 //!
-//! A scene is a flat list of commands: fills, strokes and layers (for group
-//! opacity and clip paths). All styles, `<use>` references, gradients and
-//! units are resolved; each path carries the full user-space → device-pixel
-//! transform, so GPU renderers can consume it directly.
+//! A scene is a flat list of commands: fills, strokes, images and layers
+//! (for group opacity, clip paths, masks, filters and blend modes). All
+//! styles, `<use>` references, gradients and units are resolved; each path
+//! carries the full user-space → device-pixel transform, so GPU renderers
+//! can consume it directly.
 
 use crate::filter::{CompositeOp, EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive, LightSource, TransferFn};
 use crate::geometry::{Point, Rect};

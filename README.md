@@ -58,6 +58,51 @@ for cmd in scene.commands() {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## When to use `svg-flat` (and when not to)
+
+`svg-flat` is a good fit when:
+
+- **You load SVG you did not write**: user uploads, themes, third-party
+  icon sets. Every resource it uses is bounded, nothing outside the
+  document is read, and malformed or hostile input comes back as an
+  `SvgError` instead of a panic, a hang or unbounded memory use.
+- **You want few moving parts in your build.** It depends on nothing but
+  `std`, has no Cargo features, contains no `unsafe` and builds for
+  `wasm32-unknown-unknown`.
+- **You draw SVG yourself.** `VectorScene` hands a GPU or custom renderer
+  resolved paths, paints, transforms, clips and layers, with stable ids
+  for caching; nothing about your renderer is assumed.
+- **You need pixels without a graphics stack**: thumbnails, icons, chart
+  or diagram exports, server-side previews, or frames redrawn many times
+  a second with reused buffers.
+- **You already have a font system** and want SVG text, and labels you
+  lay out yourself, to go through it.
+
+Consider something else when:
+
+- **You need text with no font code of your own.** `svg-flat` bundles no
+  fonts, shaping or Unicode tables; without a `GlyphOutliner`, text is
+  skipped.
+- **You need every document to look exactly as it does in a browser.**
+  It matches 1294 of the 1754 reference-suite tests it is checked against
+  (see [Testing](#testing)); the known differences are listed in
+  [docs/ARCHITECTURE.md](https://github.com/torocruzand/svg-flat/blob/main/docs/ARCHITECTURE.md).
+  Try it on your own files first.
+- **You need animation, scripting or interactivity** (SMIL, `<script>`,
+  `:hover`), `<foreignObject>`, or external resources such as linked
+  images, URLs or web fonts. These are out of scope by design.
+- **You need to edit or write SVG.** It reads and renders; it has no
+  serializer.
+- **You need JPEG, GIF or WebP images without extra code.** Only PNG and
+  SVG `data:` images are decoded built in; other formats need an
+  `ImageDecoder`.
+- **You need GPU rasterization built in.** The built-in rasterizer runs
+  on the CPU; on the GPU you draw the `VectorScene` with your own
+  renderer.
+- **You need an older compiler or a long track record.** It requires
+  Rust 1.100, and it is a new 0.1 crate: review it as you would any new
+  dependency.
+
 ## What it does, and what it does not
 
 | svg-flat does | svg-flat does not, by design |
@@ -91,7 +136,7 @@ Complete programs are in [`examples/`](https://github.com/torocruzand/svg-flat/t
 | Filters | `filter` with `url()` chains and CSS functions (`blur`, `drop-shadow`, `grayscale`, `sepia`, `saturate`, `hue-rotate`, `invert`, `opacity`, `brightness`, `contrast`); `feGaussianBlur`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite` (incl. `arithmetic`), `feMerge`, `feBlend`, `feMorphology`, `feTile`, `feDropShadow`, `feTurbulence`, `feConvolveMatrix`, `feDisplacementMap`, `feDiffuseLighting`, `feSpecularLighting` (`feDistantLight`, `fePointLight`, `feSpotLight`), `feImage` (local elements and `data:` images); `filterUnits`, `primitiveUnits`, subregions, named results, `color-interpolation-filters` |
 | Compositing | `mix-blend-mode` (all 16 blend modes and `plus-lighter`), `isolation`, `paint-order`, `vector-effect: non-scaling-stroke`, `shape-rendering` (aliased `crispEdges`), isolated group opacity, nested clip paths, `clipPathUnits`, masks (luminance / alpha, `maskUnits`, `maskContentUnits`, nested) |
 | Rasterizer | Anti-aliased scanline fills, premultiplied 16-bit layers. Opt-in multithreading on `std` only (`RenderOptions::threads`): bands of rows, output identical for every thread count, limits shared by all threads. |
-| Scenes and frames | Build a `VectorScene` by hand (`push_fill`, `push_stroke`, `push_layer`, `pop_layer`, `push_document` to embed an SVG at a transform) under the same limits as documents. For animation or GPU hosts: per-document geometry, gradient and decoded-image caches with stable `PathId` / `GradientId`, `flatten_into` and `Rasterizer::render_into` reuse memory every frame. `Color::oklch` / `Color::oklab`. |
+| Scenes and frames | Build a `VectorScene` by hand (`push_fill`, `push_stroke`, `push_layer`, `pop_layer`, `push_document` to embed an SVG at a transform, `push_text` for text laid out through the host outliner) under the same limits as documents. For animation or GPU hosts: per-document geometry, gradient and decoded-image caches with stable `PathId` / `GradientId`, `flatten_into` and `Rasterizer::render_into` reuse memory every frame. `Color::oklch` / `Color::oklab`. |
 
 **Not supported:** external (non-`data:`) images (by design: nothing is
 fetched), scripting and SMIL animation, and interactive CSS
@@ -159,6 +204,35 @@ let opts = RenderOptions::default().glyph_outliner(Some(&MyFonts));
 ```
 
 Without an outliner, text is skipped.
+
+The same outliner lays out text outside a document, such as chart labels
+or captions: `TextRequest::layout` returns the outline and advance for
+measuring, and `VectorScene::push_text` adds the text to a scene as fills.
+Both give the same result as a `<text>` element with the same properties.
+
+```rust
+use svg_flat::{Color, GlyphOutliner, Path, TextAnchor, TextOutline, TextRequest, Transform, VectorScene};
+
+/// A stand-in font: every character is a box half an em wide.
+struct Boxes;
+impl GlyphOutliner for Boxes {
+    fn outline(&self, req: &TextRequest<'_>) -> Option<TextOutline> {
+        let width = req.text.chars().count() as f32 * req.font_size / 2.0;
+        let mut out = TextOutline::default();
+        out.path = Path::rect(0.0, -req.font_size * 0.7, width, req.font_size * 0.7, 0.0, 0.0);
+        out.advance = width;
+        Some(out)
+    }
+}
+
+let label = TextRequest::new("Revenue", "sans-serif", 12.0).weight(700);
+assert_eq!(label.layout(&Boxes, TextAnchor::Start)?.advance, 42.0);
+
+let mut scene = VectorScene::new(200, 100, Vec::new());
+scene.push_text(&Boxes, &label, TextAnchor::Middle, Transform::translate(100.0, 90.0), Color::BLACK.into())?;
+assert_eq!(scene.commands().len(), 1);
+# Ok::<(), svg_flat::SvgError>(())
+```
 
 The trait docs describe implementing `grapheme_boundaries` with
 `unicode-segmentation` and `bidi_levels` with `unicode-bidi` (both already

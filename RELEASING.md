@@ -1,9 +1,10 @@
 # Releasing svg-flat
 
-The steps a maintainer follows to cut a release, written for 0.1.0.
+The steps a maintainer follows to cut a release. The commands use `0.1.2`
+as the example version; substitute the version being released.
 
-The public API was frozen for 0.1.0 (see `CHANGELOG.md`). From here on,
-every pull request is checked against that frozen API by the
+The public API was frozen for 0.1.0 (see `CHANGELOG.md`). Every pull
+request is checked against that frozen API by the
 "API compatibility (informational)" CI job.
 
 ## Before releasing
@@ -12,60 +13,54 @@ every pull request is checked against that frozen API by the
    compatibility job, and the latest weekly verification and nightly fuzz
    runs.
 2. Check that the version in `Cargo.toml` matches the newest section of
-   `CHANGELOG.md` (`0.1.0`). Date that heading (`YYYY-MM-DD`) and add the
-   link references at the bottom of the changelog:
+   `CHANGELOG.md`. Date that heading (`YYYY-MM-DD`) and update the link
+   references at the bottom of the changelog:
 
    ```text
-   [Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...HEAD
-   [0.1.0]: https://github.com/torocruzand/svg-flat/releases/tag/v0.1.0
+   [Unreleased]: https://github.com/torocruzand/svg-flat/compare/v0.1.2...HEAD
+   [0.1.2]: https://github.com/torocruzand/svg-flat/compare/v0.1.0...v0.1.2
    ```
-3. Check the name is still free: `cargo search svg-flat` (it was free on
-   2026-11-22).
-4. Run the definition of done from `AGENTS.md` on a clean checkout of
+3. Run the definition of done from `AGENTS.md` on a clean checkout of
    `main`, then inspect the package:
 
    ```sh
    cargo package --list   # src/, tests/, examples/, assets/, Cargo.toml, README, CHANGELOG, SECURITY.md, licenses
-   cargo package          # builds the crate from the packaged tarball
+   cargo publish --dry-run
    ```
 
-5. Read the rendered README (it is also the crate documentation on
-   docs.rs): the logo and links use absolute GitHub URLs, so they only
-   resolve once the repository is public.
+4. Read the rendered README (it is also the crate documentation on
+   docs.rs and the crates.io page): images and links use absolute GitHub
+   URLs, so check they resolve from `main`.
 
 ## Releasing
 
 Run these in order; each one is hard or impossible to undo.
 
-1. **Make the repository public** (GitHub → Settings → General → Danger
-   zone → Change visibility). Do this first so the README images, the
-   `repository` link and docs.rs source links work from the start.
-2. **Tag the release** on the final commit of `main`:
+1. **Tag the release** on the final commit of `main`:
 
    ```sh
-   git tag -a v0.1.0 -m "svg-flat 0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.1.2 -m "svg-flat 0.1.2"
+   git push origin v0.1.2
    ```
 
-3. **Publish to crates.io** (a published version can be yanked but never
+2. **Publish to crates.io** (a published version can be yanked but never
    deleted or overwritten):
 
    ```sh
-   cargo publish --dry-run
    cargo publish
    ```
 
-4. **Create the GitHub release** from the tag, with the 0.1.0 changelog
-   section as its notes:
+3. **Create the GitHub release** from the tag, with the version's
+   changelog section as its notes:
 
    ```sh
-   gh release create v0.1.0 --title "svg-flat 0.1.0" --notes-file <notes.md>
+   gh release create v0.1.2 --title "svg-flat 0.1.2" --notes-file <notes.md>
    ```
 
-5. Check that docs.rs built the documentation
-   (<https://docs.rs/svg-flat>).
+4. Check that docs.rs built the documentation for every target listed in
+   `[package.metadata.docs.rs]` (<https://docs.rs/svg-flat>).
 
-## After the first release
+## Pending since the first release
 
 - Switch the API compatibility job from the recorded git baseline
   (`.github/semver-baseline`) to the published crate: replace
@@ -73,6 +68,9 @@ Run these in order; each one is hard or impossible to undo.
   `--baseline-version 0.1.0` (or drop the flag to compare against the
   latest crates.io release), and delete `.github/semver-baseline`.
 - Make the API compatibility job required (remove `continue-on-error`).
-- Follow semantic versioning: while the version is `0.x`, a breaking
-  change bumps the minor version (`0.2.0`) and everything else bumps the
-  patch version.
+
+## Versioning
+
+Follow semantic versioning: while the version is `0.x`, a breaking change
+bumps the minor version (`0.2.0`) and everything else bumps the patch
+version.
