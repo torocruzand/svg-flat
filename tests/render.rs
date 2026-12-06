@@ -2741,3 +2741,186 @@ fn zero_size_svg_image_draws_nothing() {
     );
     assert_eq!(px(&pm, 4, 4), [255, 0, 0, 255]);
 }
+
+// ----- scaled rasterization (RasterOptions::scale) ---------------------------
+
+/// A 10×6 scene with an opaque red rectangle over [2, 6) × [2, 4).
+fn scale_scene() -> svg_flat::VectorScene {
+    use svg_flat::{FillCommand, FillRule, Transform, VectorScene};
+    let mut scene = VectorScene::new(10, 6, Vec::new());
+    scene
+        .push_fill(FillCommand::new(
+            Path::rect(2.0, 2.0, 4.0, 2.0, 0.0, 0.0),
+            Transform::IDENTITY,
+            Paint::Solid(Color::rgb(255, 0, 0)),
+            FillRule::NonZero,
+        ))
+        .expect("push_fill");
+    scene
+}
+
+#[test]
+fn scaled_raster_output_size_and_pixels() {
+    use svg_flat::{RasterOptions, render_scene_with_options};
+    let scene = scale_scene();
+    for (scale, (w, h), (x0, y0, x1, y1)) in [
+        (1.0f32, (10u32, 6u32), (2u32, 2u32, 6u32, 4u32)),
+        (1.5, (15, 9), (3, 3, 9, 6)),
+        (2.0, (20, 12), (4, 4, 12, 8)),
+    ] {
+        let pm = render_scene_with_options(&scene, &RasterOptions::default().scale(scale)).expect("render");
+        assert_eq!((pm.width(), pm.height()), (w, h), "scale {scale}");
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                let want = if inside { [255, 0, 0, 255] } else { [0, 0, 0, 0] };
+                assert_eq!(px(&pm, x, y), want, "scale {scale} at ({x}, {y})");
+            }
+        }
+        // Exact coverage: the rectangle's area times scale².
+        let area = 8.0 * f64::from(scale) * f64::from(scale);
+        assert!((alpha_sum(&pm) - area).abs() < 1e-3, "scale {scale}");
+    }
+}
+
+#[test]
+fn scaled_raster_rounds_size_up() {
+    use svg_flat::{RasterOptions, SvgError, VectorScene, render_scene_with_options};
+    let opts = RasterOptions::default();
+    // Fractions round up; float error near a whole number does not.
+    assert_eq!(opts.scale(1.5).output_size(15, 7), Ok((23, 11)));
+    assert_eq!(opts.scale(1.1).output_size(100, 10), Ok((110, 11)));
+    assert_eq!(opts.scale(0.3).output_size(10, 10), Ok((3, 3)));
+    assert_eq!(opts.scale(1.0 / 3.0).output_size(3, 6), Ok((1, 2)));
+    // A tiny scale still gives at least one pixel.
+    assert_eq!(opts.scale(1e-30).output_size(10, 10), Ok((1, 1)));
+    assert_eq!(opts.scale(f32::MIN_POSITIVE / 2.0).output_size(10, 10), Ok((1, 1)));
+    let pm = render_scene_with_options(&scale_scene(), &opts.scale(1e-30)).expect("render");
+    assert_eq!((pm.width(), pm.height()), (1, 1));
+    // An empty scene stays empty at any scale.
+    assert!(matches!(
+        opts.scale(2.0).output_size(0, 10),
+        Err(SvgError::InvalidSize { width: 0, height: 20 })
+    ));
+    assert!(render_scene_with_options(&VectorScene::new(0, 4, Vec::new()), &opts.scale(4.0)).is_err());
+}
+
+#[test]
+fn scaled_raster_rejects_bad_scales_and_oversized_output() {
+    use svg_flat::{Pixmap, RasterOptions, Rasterizer, SvgError};
+    let scene = scale_scene();
+    let mut r = Rasterizer::new();
+    let mut target = Pixmap::new(3, 3).expect("pixmap");
+    for bad in [0.0f32, -0.0, -1.0, -1e-30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let opts = RasterOptions::default().scale(bad);
+        assert_eq!(
+            r.render_into(&scene, &mut target, &opts),
+            Err(SvgError::InvalidScale),
+            "{bad}"
+        );
+        assert_eq!((target.width(), target.height()), (3, 3), "target unchanged for {bad}");
+    }
+    // Past MAX_PIXELS (8192²): 10×6 at 1500 is 15000×9000.
+    for big in [1500.0f32, 1e20, f32::MAX] {
+        let opts = RasterOptions::default().scale(big);
+        assert!(
+            matches!(
+                r.render_into(&scene, &mut target, &opts),
+                Err(SvgError::InvalidSize { .. })
+            ),
+            "{big}"
+        );
+        assert_eq!((target.width(), target.height()), (3, 3));
+    }
+    // The largest scale that fits renders.
+    let opts = RasterOptions::default().scale(800.0);
+    r.render_into(&scene, &mut target, &opts).expect("8000×4800 fits");
+    assert_eq!((target.width(), target.height()), (8000, 4800));
+    assert_eq!(target.pixel(2000, 2000), Some(Color::rgb(255, 0, 0)));
+}
+
+#[test]
+fn scaled_raster_respects_render_limits() {
+    use svg_flat::{RasterOptions, RenderLimits, render_scene_with_options};
+    // The 8 px² rectangle scans more than 64 pixels at scale 4: the work
+    // budget applies to the scaled draw, which is skipped.
+    let limits = RenderLimits::default().max_pixel_work(64);
+    let pm = render_scene_with_options(&scale_scene(), &RasterOptions::default().limits(limits)).expect("1×");
+    assert_eq!(px(&pm, 3, 3), [255, 0, 0, 255]);
+    let pm =
+        render_scene_with_options(&scale_scene(), &RasterOptions::default().limits(limits).scale(4.0)).expect("4×");
+    assert_eq!((pm.width(), pm.height()), (40, 24));
+    assert_eq!(alpha_sum(&pm), 0.0);
+}
+
+#[test]
+fn scaled_raster_matches_a_document_flattened_at_that_size() {
+    use svg_flat::{RasterOptions, render_scene_with_options};
+    // Strokes, gradients, clips, opacity groups and a blur all scale with
+    // the device transform, as if the document had been flattened larger.
+    let doc = SvgDocument::parse(&format!(
+        r##"<svg {SVG} width="40" height="24">
+            <defs>
+                <linearGradient id="g"><stop offset="0" stop-color="#00f"/><stop offset="1" stop-color="#0f0"/></linearGradient>
+                <clipPath id="c"><circle cx="20" cy="12" r="10"/></clipPath>
+                <filter id="b" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.5"/></filter>
+            </defs>
+            <rect x="1" y="1" width="38" height="22" fill="url(#g)"/>
+            <g clip-path="url(#c)" opacity="0.7"><rect width="40" height="24" fill="red"/><path d="M0 0L40 24" stroke="#fff" stroke-width="2"/></g>
+            <circle cx="8" cy="18" r="4" fill="#000" filter="url(#b)"/>
+            <path d="M3 3 Q20 30 37 3" fill="none" stroke="#ff0" stroke-width="1.5" stroke-dasharray="3 2"/>
+        </svg>"##
+    ))
+    .expect("parse");
+    let scene = doc.flatten(40, 24, Color::BLACK);
+    for scale in [1.0f32, 1.5, 2.0] {
+        let scaled = render_scene_with_options(&scene, &RasterOptions::default().scale(scale)).expect("scaled");
+        let (w, h) = ((40.0 * scale) as u32, (24.0 * scale) as u32);
+        let direct = doc.try_render_rgba(w, h, Color::BLACK).expect("direct");
+        assert_eq!((scaled.width(), scaled.height()), (w, h));
+        let worst = scaled
+            .data()
+            .iter()
+            .zip(direct.data())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 2, "scale {scale}: max channel difference {worst}");
+    }
+}
+
+#[test]
+fn raster_transform_shifts_content_after_scale() {
+    use svg_flat::{RasterOptions, Transform, render_scene_with_options};
+    // At scale 2 the rectangle covers [4, 12) × [4, 8); translating by
+    // (-4, -4) device pixels moves it to [0, 8) × [0, 4).
+    let opts = RasterOptions::default()
+        .scale(2.0)
+        .transform(Transform::translate(-4.0, -4.0));
+    let pm = render_scene_with_options(&scale_scene(), &opts).expect("render");
+    assert_eq!((pm.width(), pm.height()), (20, 12));
+    assert_eq!(px(&pm, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 7, 3), [255, 0, 0, 255]);
+    assert_eq!(px(&pm, 8, 3), [0, 0, 0, 0]);
+    assert_eq!(px(&pm, 0, 4), [0, 0, 0, 0]);
+    assert!((alpha_sum(&pm) - 32.0).abs() < 1e-3);
+    // A degenerate or non-finite transform draws nothing, without error.
+    for t in [Transform::scale(0.0, 0.0), Transform::scale(f32::NAN, 1.0)] {
+        let pm = render_scene_with_options(&scale_scene(), &RasterOptions::default().transform(t)).expect("render");
+        assert_eq!(alpha_sum(&pm), 0.0);
+    }
+}
+
+#[test]
+fn rasterizer_reuse_across_scales() {
+    use svg_flat::{Pixmap, RasterOptions, Rasterizer};
+    let scene = scale_scene();
+    let mut r = Rasterizer::new();
+    let mut pm = Pixmap::empty();
+    for scale in [2.0f32, 1.0, 1.5, 2.0, 1.0] {
+        r.render_into(&scene, &mut pm, &RasterOptions::default().scale(scale))
+            .expect("render");
+        let fresh = svg_flat::render_scene_with_options(&scene, &RasterOptions::default().scale(scale)).expect("fresh");
+        assert_eq!(pm, fresh, "scale {scale}");
+    }
+}

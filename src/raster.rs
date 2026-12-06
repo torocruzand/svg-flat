@@ -267,9 +267,13 @@ setters!(RenderLimits {
 /// let opts = RasterOptions::default().tolerance(0.25).threads(2).limits(RenderLimits::default());
 /// let pixmap = render_scene_with_options(&VectorScene::new(8, 8, Vec::new()), &opts)?;
 /// assert_eq!((pixmap.width(), pixmap.height()), (8, 8));
+///
+/// // A scene laid out in logical pixels, rasterized for a 1.5× display.
+/// let pixmap = render_scene_with_options(&VectorScene::new(15, 10, Vec::new()), &opts.scale(1.5))?;
+/// assert_eq!((pixmap.width(), pixmap.height()), (23, 15));
 /// # Ok::<(), svg_flat::SvgError>(())
 /// ```
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct RasterOptions<'a> {
     /// Curve flattening tolerance in device pixels (clamped to `0.01..=10`;
@@ -297,6 +301,40 @@ pub struct RasterOptions<'a> {
     ///
     /// Default: 0 (the calling thread only).
     pub threads: usize,
+    /// Device pixels per scene pixel. The output [`Pixmap`] is the scene
+    /// size times `scale`, rounded up to whole pixels (a product within
+    /// 0.001 of a whole number is taken as that number, so float error
+    /// never adds a column), and the content is drawn scaled by exactly
+    /// `scale`, so a scene laid out in logical pixels renders sharply on a
+    /// HiDPI display without being rebuilt. The tolerance stays in device
+    /// pixels; the output size is checked against [`MAX_PIXELS`] and every
+    /// [`RenderLimits`] budget applies to the scaled draws.
+    ///
+    /// A non-finite, zero or negative scale is rejected with
+    /// [`SvgError::InvalidScale`].
+    ///
+    /// Default: 1.0.
+    pub scale: f32,
+    /// An extra transform applied in device pixels, after
+    /// [`scale`](Self::scale): device = `transform` × scale × scene. It
+    /// does not change the output size; a translation, for example, shifts
+    /// the content to render one part of a scene into the pixmap.
+    ///
+    /// Default: [`Transform::IDENTITY`].
+    pub transform: Transform,
+}
+
+impl Default for RasterOptions<'_> {
+    fn default() -> Self {
+        RasterOptions {
+            tolerance: 0.0,
+            limits: RenderLimits::default(),
+            cancel: None,
+            threads: 0,
+            scale: 1.0,
+            transform: Transform::IDENTITY,
+        }
+    }
 }
 
 setters!(RasterOptions<'a> {
@@ -304,7 +342,60 @@ setters!(RasterOptions<'a> {
     limits: RenderLimits,
     cancel: Option<&'a AtomicBool>,
     threads: usize,
+    scale: f32,
+    transform: Transform,
 });
+
+impl RasterOptions<'_> {
+    /// The output size for a `width` × `height` scene: the scaled size,
+    /// rounded up (see [`scale`](Self::scale)).
+    ///
+    /// # Errors
+    ///
+    /// [`SvgError::InvalidScale`] for a non-finite, zero or negative scale,
+    /// [`SvgError::InvalidSize`] when the output is empty or exceeds
+    /// [`MAX_PIXELS`].
+    ///
+    /// ```
+    /// use svg_flat::{RasterOptions, SvgError};
+    ///
+    /// assert_eq!(RasterOptions::default().output_size(100, 40), Ok((100, 40)));
+    /// assert_eq!(RasterOptions::default().scale(1.1).output_size(100, 40), Ok((110, 44)));
+    /// assert_eq!(RasterOptions::default().scale(0.0).output_size(100, 40), Err(SvgError::InvalidScale));
+    /// ```
+    pub fn output_size(&self, width: u32, height: u32) -> Result<(u32, u32), SvgError> {
+        let s = self.scale;
+        if !(s.is_finite() && s > 0.0) {
+            return Err(SvgError::InvalidScale);
+        }
+        let (w, h) = if s == 1.0 {
+            (width, height)
+        } else {
+            (scaled_dim(width, s), scaled_dim(height, s))
+        };
+        let n = u64::from(w) * u64::from(h);
+        if n == 0 || n > MAX_PIXELS {
+            return Err(SvgError::InvalidSize { width: w, height: h });
+        }
+        Ok((w, h))
+    }
+
+    /// The scene → device transform the options add (identity by default).
+    fn device_transform(&self) -> Transform {
+        self.transform * Transform::scale(self.scale, self.scale)
+    }
+}
+
+/// `n × s` rounded up to whole pixels, ignoring float error up to 0.001
+/// pixel; saturates at `u32::MAX` (`s` is finite and positive).
+fn scaled_dim(n: u32, s: f32) -> u32 {
+    let v = f64::from(n) * f64::from(s);
+    let r = v.round();
+    // Snapping never reaches zero: a non-empty scene keeps a pixel.
+    let v = if r >= 1.0 && (v - r).abs() <= 1e-3 { r } else { v.ceil() };
+    // `as` saturates (and the value is finite and non-negative).
+    v as u32
+}
 
 /// Maximum number of rasterizer threads ([`RasterOptions::threads`]).
 pub const MAX_THREADS: usize = 64;
@@ -328,8 +419,9 @@ pub fn render_scene(scene: &VectorScene, tolerance: f32) -> Pixmap {
 ///
 /// # Errors
 ///
-/// As [`Rasterizer::render_into`]: [`SvgError::InvalidSize`] for an empty
-/// or oversized scene and [`SvgError::Cancelled`] when the cancel flag is
+/// As [`Rasterizer::render_into`]: [`SvgError::InvalidScale`] for an
+/// invalid [`RasterOptions::scale`], [`SvgError::InvalidSize`] for an empty
+/// or oversized output and [`SvgError::Cancelled`] when the cancel flag is
 /// set. Draws past [`RenderLimits::max_scene_commands`] are skipped, not
 /// reported.
 pub fn render_scene_with_options(scene: &VectorScene, opts: &RasterOptions<'_>) -> Result<Pixmap, SvgError> {
@@ -393,29 +485,38 @@ impl Rasterizer {
             + s.luts.map.len() * LUT_SIZE * 16
     }
 
-    /// Renders `scene` into `target`, resizing it to the scene's size and
-    /// reusing its allocation when the size is unchanged.
+    /// Renders `scene` into `target`, resizing it to the scene's size
+    /// (times [`RasterOptions::scale`], see
+    /// [`RasterOptions::output_size`]) and reusing its allocation when the
+    /// size is unchanged.
     ///
     /// # Errors
     ///
-    /// [`SvgError::InvalidSize`] when the scene size is zero or exceeds
-    /// [`MAX_PIXELS`] (`target` is left unchanged), and
-    /// [`SvgError::Cancelled`] when the cancel flag is set.
+    /// [`SvgError::InvalidScale`] for a non-finite, zero or negative
+    /// [`RasterOptions::scale`], [`SvgError::InvalidSize`] when the output
+    /// size is zero or exceeds [`MAX_PIXELS`] (in both cases `target` is
+    /// left unchanged), and [`SvgError::Cancelled`] when the cancel flag is
+    /// set.
     pub fn render_into(
         &mut self,
         scene: &VectorScene,
         target: &mut Pixmap,
         opts: &RasterOptions<'_>,
     ) -> Result<(), SvgError> {
-        let n = scene.width as u64 * scene.height as u64;
-        if n == 0 || n > MAX_PIXELS {
-            return Err(SvgError::InvalidSize {
-                width: scene.width,
-                height: scene.height,
-            });
-        }
-        target.width = scene.width;
-        target.height = scene.height;
+        let (w, h) = opts.output_size(scene.width, scene.height)?;
+        let n = u64::from(w) * u64::from(h);
+        // Scaled or transformed: draw a copy of the commands mapped into
+        // device pixels (paths are shared, so this copies only commands).
+        let device = opts.device_transform();
+        let mapped;
+        let commands = if device.is_identity() {
+            scene.commands()
+        } else {
+            mapped = prefix_transform(scene.commands(), &device);
+            &mapped
+        };
+        target.width = w;
+        target.height = h;
         // A reused buffer of the right size keeps its old pixels, which the
         // conversion overwrites; otherwise start from allocator zeros.
         let dirty = target.data.len() == n as usize * 4;
@@ -423,7 +524,7 @@ impl Rasterizer {
             target.data = vec![0; n as usize * 4];
         }
         let mut r = Renderer::new(opts, core::mem::take(&mut self.scratch));
-        let result = r.render_frame(scene, &mut target.data, dirty);
+        let result = r.render_frame(commands, (w as usize, h as usize), &mut target.data, dirty);
         self.scratch = r.into_scratch();
         result
     }
@@ -493,18 +594,23 @@ impl<'a> Renderer<'a> {
 
     /// Renders a whole scene into straight RGBA8 `out` (`width × height × 4`).
     /// `out` may hold an old frame when `dirty`.
-    fn render_frame(&mut self, scene: &VectorScene, out: &mut [u8], dirty: bool) -> Result<(), SvgError> {
-        let (w, h) = (scene.width as usize, scene.height as usize);
+    fn render_frame(
+        &mut self,
+        commands: &[SceneCommand],
+        (w, h): (usize, usize),
+        out: &mut [u8],
+        dirty: bool,
+    ) -> Result<(), SvgError> {
         // Filters near an edge must see content just outside the canvas: shift
         // the scene so the canvas sits inside a larger "world" whose margins
         // only filtered layers may use. The base layer stays canvas-sized.
-        let [left, top, right, bottom] = filter_bleed(scene.commands(), w, h);
+        let [left, top, right, bottom] = filter_bleed(commands, w, h);
         let shifted;
         let commands = if left > 0 || top > 0 {
-            shifted = prefix_transform(scene.commands(), &Transform::translate(left as f32, top as f32));
+            shifted = prefix_transform(commands, &Transform::translate(left as f32, top as f32));
             &shifted
         } else {
-            scene.commands()
+            commands
         };
         let view = IRect {
             x0: left,
