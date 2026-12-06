@@ -1224,7 +1224,9 @@ fn filtered_rect(
 /// union of its content, intersected with its clip and the viewport.
 ///
 /// Layers are limited to `view`, except that filtered layers (and what
-/// they contain) may extend up to `world` (see [`filtered_rect`]).
+/// they contain) may extend up to `world` (see [`filtered_rect`]). Layers
+/// nested in a clipped or masked layer are also limited to its clip and
+/// mask region bounds, unless it is filtered.
 fn layer_bounds(
     commands: &[SceneCommand],
     view: IRect,
@@ -1278,7 +1280,19 @@ fn layer_bounds(
                     };
                     filtered_rect(r, parent_view, view, world, max_layer_bytes)
                 });
-                let own_view = fixed.flatten().map_or(parent_view, |b| b.rect);
+                let own_view = match (fixed, limit) {
+                    (Some(fixed), _) => fixed.map_or(parent_view, |b| b.rect),
+                    // A clip or mask region hides everything outside it, so
+                    // nested layers need not extend (or rasterize) past it.
+                    // Filtered layers are excluded above: their filter may
+                    // pull content from outside the clip into it.
+                    (None, Some(limit)) => limit.and_then(|r| IRect::from_rect(&r, parent_view)).unwrap_or(IRect {
+                        x1: parent_view.x0,
+                        y1: parent_view.y0,
+                        ..parent_view
+                    }),
+                    (None, None) => parent_view,
+                };
                 stack.push(OpenLayer {
                     index: out.len(),
                     content: None,

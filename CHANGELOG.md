@@ -20,6 +20,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Layers nested in a clipped or masked layer are limited to its clip and
+  mask region bounds ([#33](https://github.com/torocruzand/svg-flat/issues/33)):
+  a group inside a small clip no longer allocates, rasterizes and
+  charges `max_pixel_work` / `max_layer_bytes` for its whole on-canvas
+  content. Output is unchanged; filtered layers keep their region-based
+  rectangle, since a filter can pull content from outside the clip.
+
 - A root `<svg>` with `width="0"` or `height="0"` no longer renders its
   content ([#31](https://github.com/torocruzand/svg-flat/issues/31)):
   SVG 2 §8.2 says a zero size disables rendering. `SvgDocument::size`
