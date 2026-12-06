@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A root `<svg>` with `width="0"` or `height="0"` no longer renders its
+  content ([#31](https://github.com/torocruzand/svg-flat/issues/31)):
+  SVG 2 §8.2 says a zero size disables rendering. `SvgDocument::size`
+  reports 0 on that axis, the new `SvgDocument::is_empty_viewport` is
+  `true`, `try_render_rgba`, `render_rgba_with_options` and
+  `try_flatten_with_options` return the new `SvgError::EmptyViewport`,
+  `render_rgba` returns an empty pixmap, `flatten` returns a scene
+  without commands, and `VectorScene::push_document` and `<image>`
+  elements add nothing. Negative, non-finite and percentage values keep
+  falling back to the `viewBox` size (or 100).
+
 ## [0.1.2] - 2026-11-29
 
 ### Added

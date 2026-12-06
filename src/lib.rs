@@ -173,6 +173,10 @@ pub enum SvgError {
         /// The character limit.
         limit: usize,
     },
+    /// The root `<svg>` has `width="0"` or `height="0"`, which disables
+    /// its rendering (SVG 2 §8.2): [`SvgDocument::size`] is zero on that
+    /// axis and there is nothing to draw.
+    EmptyViewport,
 }
 
 impl fmt::Display for SvgError {
@@ -199,6 +203,7 @@ impl fmt::Display for SvgError {
             SvgError::LayerNesting { limit } => write!(f, "scene layers nest deeper than {limit}"),
             SvgError::UnbalancedLayer => write!(f, "pop_layer without an open layer"),
             SvgError::TextTooLong { limit } => write!(f, "text exceeds {limit} characters"),
+            SvgError::EmptyViewport => write!(f, "width or height of the root <svg> is zero"),
         }
     }
 }
@@ -467,7 +472,8 @@ impl fmt::Debug for RenderOptions<'_> {
 /// Parsing checks every limit in [`ParseOptions`] and the reference graph
 /// (cycles, external references, expansion size) up front, so a document
 /// that parses can be rendered at any size without further errors other
-/// than an invalid output size or cancellation.
+/// than an invalid output size, cancellation, or a root `width` or
+/// `height` of zero ([`SvgError::EmptyViewport`]).
 ///
 /// `SvgDocument` is `Send + Sync`. Clones are cheap to flatten: they share
 /// the cache of parsed geometry and gradient stops, as do several threads
@@ -610,7 +616,15 @@ impl SvgDocument {
             match doc.attr(root, name).and_then(style::Length::parse) {
                 Some(l) if l.unit != style::Unit::Percent => {
                     let v = l.resolve(16.0, fallback);
-                    if v > 0.0 && v.is_finite() { v } else { fallback }
+                    // SVG 2 §8.2: zero disables rendering; a negative or
+                    // non-finite value is an error, which falls back.
+                    if v == 0.0 {
+                        0.0
+                    } else if v > 0.0 && v.is_finite() {
+                        v
+                    } else {
+                        fallback
+                    }
                 }
                 _ => fallback,
             }
@@ -622,9 +636,38 @@ impl SvgDocument {
     }
 
     /// Intrinsic size in CSS pixels (from `width`/`height`, else the `viewBox`, else 100×100).
+    ///
+    /// An explicit `width="0"` or `height="0"` (in any absolute unit) gives
+    /// 0 on that axis: SVG 2 §8.2 says a zero size disables rendering, so
+    /// [`is_empty_viewport`](Self::is_empty_viewport) is then `true` and
+    /// the document draws nothing. A negative, non-finite, percentage or
+    /// unparsable value falls back to the `viewBox` size (or 100), as if
+    /// the attribute were absent.
+    ///
+    /// ```
+    /// use svg_flat::{Color, SvgDocument, SvgError};
+    ///
+    /// let doc = SvgDocument::parse(r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" viewBox="0 0 8 8"><rect width="8" height="8"/></svg>"#)?;
+    /// assert_eq!(doc.size(), (0.0, 8.0));
+    /// assert!(doc.is_empty_viewport());
+    /// assert_eq!(doc.try_render_rgba(8, 8, Color::BLACK), Err(SvgError::EmptyViewport));
+    /// # Ok::<(), SvgError>(())
+    /// ```
     #[must_use]
     pub fn size(&self) -> (f32, f32) {
         (self.width, self.height)
+    }
+
+    /// Whether the root `width` or `height` is zero, which disables
+    /// rendering (SVG 2 §8.2). Such a document flattens to a scene without
+    /// commands, [`render_rgba`](Self::render_rgba) returns an empty
+    /// (0×0) pixmap, the fallible render and flatten methods return
+    /// [`SvgError::EmptyViewport`], and
+    /// [`VectorScene::push_document`] and SVG `<image>` elements that
+    /// reference it add nothing.
+    #[must_use]
+    pub fn is_empty_viewport(&self) -> bool {
+        self.width == 0.0 || self.height == 0.0
     }
 
     /// The root `viewBox`, if any.
@@ -684,6 +727,8 @@ impl SvgDocument {
     ///
     /// # Errors
     ///
+    /// [`SvgError::EmptyViewport`] when the root `width` or `height` is
+    /// zero ([`is_empty_viewport`](Self::is_empty_viewport)), and
     /// [`SvgError::Cancelled`] when the cancel flag is set.
     pub fn try_flatten_with_options(
         &self,
@@ -692,6 +737,9 @@ impl SvgDocument {
         current_color: Color,
         options: &RenderOptions<'_>,
     ) -> Result<VectorScene, SvgError> {
+        if self.is_empty_viewport() {
+            return Err(SvgError::EmptyViewport);
+        }
         let scene = self.flatten_with_options(target_width, target_height, current_color, options);
         if options
             .cancel
@@ -705,8 +753,9 @@ impl SvgDocument {
     /// Renders the document into a straight-alpha `RGBA8` [`Pixmap`].
     ///
     /// Returns an empty (0×0) pixmap when the size is zero or exceeds
-    /// [`raster::MAX_PIXELS`]; use [`try_render_rgba`](Self::try_render_rgba)
-    /// to get an error instead.
+    /// [`raster::MAX_PIXELS`], or when the root `width` or `height` is zero
+    /// ([`is_empty_viewport`](Self::is_empty_viewport)); use
+    /// [`try_render_rgba`](Self::try_render_rgba) to get an error instead.
     #[must_use]
     pub fn render_rgba(&self, width: u32, height: u32, current_color: Color) -> Pixmap {
         self.try_render_rgba(width, height, current_color)
@@ -718,7 +767,8 @@ impl SvgDocument {
     /// # Errors
     ///
     /// [`SvgError::InvalidSize`] when `width × height` is zero or exceeds
-    /// [`raster::MAX_PIXELS`].
+    /// [`raster::MAX_PIXELS`], and [`SvgError::EmptyViewport`] when the
+    /// root `width` or `height` is zero.
     pub fn try_render_rgba(&self, width: u32, height: u32, current_color: Color) -> Result<Pixmap, SvgError> {
         self.render_rgba_with_options(width, height, current_color, &RenderOptions::default())
     }
@@ -728,8 +778,11 @@ impl SvgDocument {
     /// # Errors
     ///
     /// [`SvgError::InvalidSize`] when `width × height` is zero or exceeds
-    /// [`raster::MAX_PIXELS`], and [`SvgError::Cancelled`] when
-    /// [`RenderOptions::cancel`] is set before rendering finishes.
+    /// [`raster::MAX_PIXELS`] (checked first), [`SvgError::EmptyViewport`]
+    /// when the root `width` or `height` is zero
+    /// ([`is_empty_viewport`](Self::is_empty_viewport)), and
+    /// [`SvgError::Cancelled`] when [`RenderOptions::cancel`] is set before
+    /// rendering finishes.
     ///
     /// ```
     /// use std::sync::atomic::AtomicBool;
@@ -752,6 +805,9 @@ impl SvgDocument {
         let n = width as u64 * height as u64;
         if n == 0 || n > raster::MAX_PIXELS {
             return Err(SvgError::InvalidSize { width, height });
+        }
+        if self.is_empty_viewport() {
+            return Err(SvgError::EmptyViewport);
         }
         let scene = self.flatten_with_options(width, height, current_color, options);
         if options

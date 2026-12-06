@@ -241,7 +241,9 @@ impl VectorScene {
     /// decoder and cancellation flag apply), and its commands count against
     /// this scene's limits: either it fits whole, or the scene is left
     /// unchanged. As when flattening, content beyond `options`' own
-    /// `max_scene_commands` is dropped.
+    /// `max_scene_commands` is dropped. A document whose root `width` or
+    /// `height` is zero ([`SvgDocument::is_empty_viewport`]) adds nothing
+    /// and returns `Ok`.
     ///
     /// # Errors
     ///
@@ -260,6 +262,10 @@ impl VectorScene {
         // build may emit one draw more than fits, which reveals overflow
         // without building anything larger.
         let room = limit.saturating_sub(self.used).saturating_sub(1);
+        if doc.is_empty_viewport() {
+            // Rendering disabled (SVG 2 §8.2): nothing to add.
+            return Ok(());
+        }
         if self.used >= limit {
             return Err(SvgError::SceneCommandLimit { limit });
         }
@@ -2450,7 +2456,8 @@ fn build_commands(
         draw_budget: options.limits.max_scene_commands,
         max_depth: doc.max_depth() + 8,
     };
-    if width > 0 && height > 0 {
+    // A zero root `width` or `height` disables rendering (SVG 2 §8.2).
+    if width > 0 && height > 0 && !doc.is_empty_viewport() {
         b.render_root(width as f32, height as f32, current_color);
     }
     if b.cancelled.get()
