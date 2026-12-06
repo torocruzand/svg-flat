@@ -1435,3 +1435,29 @@ fn shared_png_bomb_decodes_once() {
     assert_eq!((a.len(), b.len()), (8, 8));
     assert!(a.iter().chain(&b).all(|p| std::sync::Arc::ptr_eq(p, &a[0])));
 }
+
+#[test]
+fn hostile_raster_scales_are_bounded() {
+    use svg_flat::{FillCommand, FillRule, Path, RasterOptions, Transform, VectorScene, render_scene_with_options};
+    // Many full-scene fills at the largest scale that fits MAX_PIXELS: the
+    // work budget, not the scale, bounds the time.
+    let mut scene = VectorScene::new(64, 64, Vec::new());
+    for i in 0..2_000 {
+        scene
+            .push_fill(FillCommand::new(
+                Path::rect(0.0, 0.0, 64.0, 64.0, 0.0, 0.0),
+                Transform::rotate(i as f32),
+                Paint::Solid(Color::BLACK),
+                FillRule::NonZero,
+            ))
+            .unwrap();
+    }
+    let limits = RenderLimits::default().max_pixel_work(1 << 24);
+    timed(|| render_scene_with_options(&scene, &RasterOptions::default().scale(128.0).limits(limits)).unwrap());
+    // Extreme scales and transforms are rejected or draw nothing.
+    for s in [f32::MAX, 1e30, f32::NAN, -1.0, 0.0] {
+        assert!(render_scene_with_options(&scene, &RasterOptions::default().scale(s)).is_err());
+    }
+    let t = Transform::scale(1e30, 1e30);
+    timed(|| render_scene_with_options(&scene, &RasterOptions::default().transform(t).limits(limits)).unwrap());
+}

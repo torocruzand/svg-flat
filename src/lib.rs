@@ -177,6 +177,8 @@ pub enum SvgError {
     /// its rendering (SVG 2 §8.2): [`SvgDocument::size`] is zero on that
     /// axis and there is nothing to draw.
     EmptyViewport,
+    /// [`RasterOptions::scale`] is not finite and positive.
+    InvalidScale,
 }
 
 impl fmt::Display for SvgError {
@@ -204,6 +206,7 @@ impl fmt::Display for SvgError {
             SvgError::UnbalancedLayer => write!(f, "pop_layer without an open layer"),
             SvgError::TextTooLong { limit } => write!(f, "text exceeds {limit} characters"),
             SvgError::EmptyViewport => write!(f, "width or height of the root <svg> is zero"),
+            SvgError::InvalidScale => write!(f, "raster scale is not finite and positive"),
         }
     }
 }
@@ -821,6 +824,7 @@ impl SvgDocument {
             limits: options.limits,
             cancel: options.cancel,
             threads: options.threads,
+            ..RasterOptions::default()
         };
         render_scene_with_options(&scene, &raster)
     }

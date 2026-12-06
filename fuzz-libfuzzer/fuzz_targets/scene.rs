@@ -127,7 +127,15 @@ fuzz_target!(|data: &[u8]| {
         for c in scene.commands() {
             let _ = c.device_bounds();
         }
-        let opts = RasterOptions::default().limits(limits).threads(usize::from(b.below(3)) + 1);
+        // Mostly 1×; sometimes another scale (hostile ones included) or
+        // an extra device transform.
+        const SCALES: [f32; 8] = [1.0, 1.0, 0.5, 1.5, 2.0, 1e-30, 0.0, f32::NAN];
+        let scale = SCALES.get(usize::from(b.below(8))).copied().unwrap_or(1.0);
+        let opts = RasterOptions::default()
+            .limits(limits)
+            .threads(usize::from(b.below(3)) + 1)
+            .scale(scale)
+            .transform(transform(&mut b));
         let _ = raster.render_into(&scene, &mut pm, &opts);
         scene.clear();
     }

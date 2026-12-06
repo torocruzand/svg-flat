@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Scaled rasterization ([#32](https://github.com/torocruzand/svg-flat/issues/32)):
+  `RasterOptions::scale` draws a `VectorScene` into a pixmap of
+  `ceil(scene size × scale)` pixels, scaled by exactly that factor, so a
+  scene laid out in logical pixels renders sharply on HiDPI displays
+  without being rebuilt; `RasterOptions::transform` adds a device-space
+  transform after the scale; `RasterOptions::output_size` reports the
+  resulting size. A non-finite, zero or negative scale is rejected with
+  the new `SvgError::InvalidScale`; `MAX_PIXELS` and every
+  `RenderLimits` budget apply to the scaled output.
+
 ### Fixed
 
 - A root `<svg>` with `width="0"` or `height="0"` no longer renders its

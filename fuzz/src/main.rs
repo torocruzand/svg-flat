@@ -11,30 +11,140 @@
 //! ```
 use std::fmt::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use svg_flat::filter::{EdgeMode, Filter, FilterInput, FilterKind, FilterPrimitive};
 use svg_flat::{
     BlendMode, ClipPath, ClipShape, Color, FillCommand, FillRule, GradientStop, LayerCommand, LinearGradient, Paint,
-    ParseOptions, Path, Pixmap, RadialGradient, RasterOptions, Rasterizer, RenderLimits, RenderOptions, StrokeCommand,
-    Rect, StrokeStyle, SvgDocument, Transform, VectorScene,
+    ParseOptions, Path, Pixmap, RadialGradient, RasterOptions, Rasterizer, Rect, RenderLimits, RenderOptions,
+    StrokeCommand, StrokeStyle, SvgDocument, Transform, VectorScene,
 };
 
 struct Rng(u64);
 impl Rng {
-    fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
-    fn below(&mut self, n: usize) -> usize { (self.next() % n.max(1) as u64) as usize }
-    fn chance(&mut self, p: u32) -> bool { self.below(100) < p as usize }
-    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str { xs[self.below(xs.len())] }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+    fn chance(&mut self, p: u32) -> bool {
+        self.below(100) < p as usize
+    }
+    fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+        xs[self.below(xs.len())]
+    }
 }
 
-const NUMS: &[&str] = &["0", "1", "-1", "0.5", ".5", "1e38", "-1e38", "3.4e39", "1e-40", "NaN", "inf", "-0", "1e", "+.e1", "99999999999999999999", "50%", "10px", "2em", "1in", "-5mm", "", " ", "1,2", "1 2 3"];
-const COLORS: &[&str] = &["red", "#f00", "#ff000080", "rgb(1,2,3)", "rgba(1,2,3,.5)", "hsl(120 100% 50% / 50%)", "currentColor", "none", "url(#g)", "url(#c) red", "url(#missing)", "url(#p)", "transparent", "#ggg", "rgb(", "url(", "inherit"];
-const TAGS: &[&str] = &["g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "svg", "symbol", "defs", "clipPath", "linearGradient", "radialGradient", "stop", "text", "tspan", "textPath", "a", "switch", "style", "mask", "pattern", "marker", "image", "filter", "feGaussianBlur", "feOffset", "feFlood", "feColorMatrix", "feComponentTransfer", "feFuncR", "feFuncA", "feComposite", "feMerge", "feMergeNode", "feBlend", "feMorphology", "feTile", "feDropShadow", "feTurbulence", "feConvolveMatrix", "feDisplacementMap", "feDiffuseLighting", "feSpecularLighting", "feDistantLight", "fePointLight", "feSpotLight", "feImage", "foo"];
+const NUMS: &[&str] = &[
+    "0",
+    "1",
+    "-1",
+    "0.5",
+    ".5",
+    "1e38",
+    "-1e38",
+    "3.4e39",
+    "1e-40",
+    "NaN",
+    "inf",
+    "-0",
+    "1e",
+    "+.e1",
+    "99999999999999999999",
+    "50%",
+    "10px",
+    "2em",
+    "1in",
+    "-5mm",
+    "",
+    " ",
+    "1,2",
+    "1 2 3",
+];
+const COLORS: &[&str] = &[
+    "red",
+    "#f00",
+    "#ff000080",
+    "rgb(1,2,3)",
+    "rgba(1,2,3,.5)",
+    "hsl(120 100% 50% / 50%)",
+    "currentColor",
+    "none",
+    "url(#g)",
+    "url(#c) red",
+    "url(#missing)",
+    "url(#p)",
+    "transparent",
+    "#ggg",
+    "rgb(",
+    "url(",
+    "inherit",
+];
+const TAGS: &[&str] = &[
+    "g",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "use",
+    "svg",
+    "symbol",
+    "defs",
+    "clipPath",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "text",
+    "tspan",
+    "textPath",
+    "a",
+    "switch",
+    "style",
+    "mask",
+    "pattern",
+    "marker",
+    "image",
+    "filter",
+    "feGaussianBlur",
+    "feOffset",
+    "feFlood",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feFuncR",
+    "feFuncA",
+    "feComposite",
+    "feMerge",
+    "feMergeNode",
+    "feBlend",
+    "feMorphology",
+    "feTile",
+    "feDropShadow",
+    "feTurbulence",
+    "feConvolveMatrix",
+    "feDisplacementMap",
+    "feDiffuseLighting",
+    "feSpecularLighting",
+    "feDistantLight",
+    "fePointLight",
+    "feSpotLight",
+    "feImage",
+    "foo",
+];
 const IDS: &[&str] = &["g", "c", "p", "s", "u", "x"];
 
 fn num(r: &mut Rng) -> String {
-    if r.chance(70) { format!("{}", (r.next() % 2000) as f32 / 10.0 - 50.0) } else { r.pick(NUMS).to_string() }
+    if r.chance(70) {
+        format!("{}", (r.next() % 2000) as f32 / 10.0 - 50.0)
+    } else {
+        r.pick(NUMS).to_string()
+    }
 }
 
 /// A `kernelMatrix` of `n` entries, often all extreme: a single huge entry
@@ -43,8 +153,14 @@ fn kernel_list(r: &mut Rng, n: usize) -> String {
     let v = r.pick(&["3e38", "-3e38", "3.4e38", "1e-45", "0", "1"]);
     match r.below(3) {
         0 => vec![v; n].join(" "),
-        1 => (0..n).map(|i| if i % 2 == 0 { v.to_string() } else { format!("-{v}") }).collect::<Vec<_>>().join(" "),
-        _ => (0..n).map(|i| if i % 2 == 0 { v.to_string() } else { num(r) }).collect::<Vec<_>>().join(" "),
+        1 => (0..n)
+            .map(|i| if i % 2 == 0 { v.to_string() } else { format!("-{v}") })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => (0..n)
+            .map(|i| if i % 2 == 0 { v.to_string() } else { num(r) })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -63,30 +179,173 @@ fn convolve_filter(r: &mut Rng) -> String {
             let _ = write!(attrs, r#" {name}="{v}""#);
         }
     }
-    format!(r#"<filter id="cm"><feConvolveMatrix{attrs}/></filter><rect width="60" height="60" fill="{}" filter="url(#cm)"/>"#, r.pick(COLORS))
+    format!(
+        r#"<filter id="cm"><feConvolveMatrix{attrs}/></filter><rect width="60" height="60" fill="{}" filter="url(#cm)"/>"#,
+        r.pick(COLORS)
+    )
 }
 
 /// Attributes that take number lists (all-extreme lists are generated for
 /// them, see `attrs`).
 const LIST_ATTRS: &[&str] = &[
-    "values", "tableValues", "kernelMatrix", "stroke-dasharray", "viewBox", "rotate", "dx", "dy", "x", "y",
-    "stdDeviation", "baseFrequency", "radius", "order", "scale", "k1", "k4", "surfaceScale", "specularExponent",
+    "values",
+    "tableValues",
+    "kernelMatrix",
+    "stroke-dasharray",
+    "viewBox",
+    "rotate",
+    "dx",
+    "dy",
+    "x",
+    "y",
+    "stdDeviation",
+    "baseFrequency",
+    "radius",
+    "order",
+    "scale",
+    "k1",
+    "k4",
+    "surfaceScale",
+    "specularExponent",
 ];
 
 fn path_data(r: &mut Rng) -> String {
     let mut d = String::from("M");
     for _ in 0..r.below(12) {
-        let c = r.pick(&["M", "m", "L", "l", "H", "h", "V", "v", "C", "c", "S", "s", "Q", "q", "T", "t", "A", "a", "Z", "z", ",", " "]);
+        let c = r.pick(&[
+            "M", "m", "L", "l", "H", "h", "V", "v", "C", "c", "S", "s", "Q", "q", "T", "t", "A", "a", "Z", "z", ",",
+            " ",
+        ]);
         d.push_str(c);
-        for _ in 0..r.below(8) { let _ = write!(d, "{} ", num(r)); }
-        if r.chance(10) { d.push_str(r.pick(&["0", "1", "2", "01"])); }
+        for _ in 0..r.below(8) {
+            let _ = write!(d, "{} ", num(r));
+        }
+        if r.chance(10) {
+            d.push_str(r.pick(&["0", "1", "2", "01"]));
+        }
     }
     d
 }
 
 fn attrs(r: &mut Rng, tag: &str) -> String {
     let mut a = String::new();
-    let pool = ["mask", "filter", "marker-start", "marker-mid", "marker-end", "paint-order", "vector-effect", "shape-rendering", "mix-blend-mode", "isolation", "letter-spacing", "rotate", "dx", "stdDeviation", "in", "in2", "result", "operator", "k1", "k4", "radius", "values", "type", "baseFrequency", "numOctaves", "stitchTiles", "order", "kernelMatrix", "scale", "tableValues", "patternUnits", "patternContentUnits", "maskUnits", "maskContentUnits", "mask-type", "orient", "markerUnits", "refX", "markerWidth", "startOffset", "systemLanguage", "image-rendering", "transform-origin", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r", "fx", "fy", "fr", "x1", "y1", "x2", "y2", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linejoin", "stroke-linecap", "stroke-miterlimit", "opacity", "fill-opacity", "fill-rule", "clip-path", "clip-rule", "display", "visibility", "color", "offset", "stop-color", "stop-opacity", "gradientUnits", "gradientTransform", "spreadMethod", "clipPathUnits", "preserveAspectRatio", "font-size", "text-anchor", "style", "class", "overflow", "surfaceScale", "diffuseConstant", "specularConstant", "specularExponent", "azimuth", "elevation", "z", "pointsAtX", "pointsAtZ", "limitingConeAngle", "lighting-color", "color-interpolation", "divisor", "bias", "preserveAlpha", "targetX", "word-spacing", "direction", "unicode-bidi", "writing-mode", "glyph-orientation-vertical", "baseline-shift", "text-decoration", "dy", "xml:space"];
+    let pool = [
+        "mask",
+        "filter",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "paint-order",
+        "vector-effect",
+        "shape-rendering",
+        "mix-blend-mode",
+        "isolation",
+        "letter-spacing",
+        "rotate",
+        "dx",
+        "stdDeviation",
+        "in",
+        "in2",
+        "result",
+        "operator",
+        "k1",
+        "k4",
+        "radius",
+        "values",
+        "type",
+        "baseFrequency",
+        "numOctaves",
+        "stitchTiles",
+        "order",
+        "kernelMatrix",
+        "scale",
+        "tableValues",
+        "patternUnits",
+        "patternContentUnits",
+        "maskUnits",
+        "maskContentUnits",
+        "mask-type",
+        "orient",
+        "markerUnits",
+        "refX",
+        "markerWidth",
+        "startOffset",
+        "systemLanguage",
+        "image-rendering",
+        "transform-origin",
+        "x",
+        "y",
+        "width",
+        "height",
+        "rx",
+        "ry",
+        "cx",
+        "cy",
+        "r",
+        "fx",
+        "fy",
+        "fr",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "viewBox",
+        "transform",
+        "fill",
+        "stroke",
+        "stroke-width",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "stroke-linejoin",
+        "stroke-linecap",
+        "stroke-miterlimit",
+        "opacity",
+        "fill-opacity",
+        "fill-rule",
+        "clip-path",
+        "clip-rule",
+        "display",
+        "visibility",
+        "color",
+        "offset",
+        "stop-color",
+        "stop-opacity",
+        "gradientUnits",
+        "gradientTransform",
+        "spreadMethod",
+        "clipPathUnits",
+        "preserveAspectRatio",
+        "font-size",
+        "text-anchor",
+        "style",
+        "class",
+        "overflow",
+        "surfaceScale",
+        "diffuseConstant",
+        "specularConstant",
+        "specularExponent",
+        "azimuth",
+        "elevation",
+        "z",
+        "pointsAtX",
+        "pointsAtZ",
+        "limitingConeAngle",
+        "lighting-color",
+        "color-interpolation",
+        "divisor",
+        "bias",
+        "preserveAlpha",
+        "targetX",
+        "word-spacing",
+        "direction",
+        "unicode-bidi",
+        "writing-mode",
+        "glyph-orientation-vertical",
+        "baseline-shift",
+        "text-decoration",
+        "dy",
+        "xml:space",
+    ];
     for _ in 0..r.below(6) {
         let name = pool[r.below(pool.len())];
         // Number lists where every entry is extreme:
@@ -103,17 +362,54 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
         }
         let val = match name {
             "fill" | "stroke" | "color" | "stop-color" => r.pick(COLORS).to_string(),
-            "transform" | "gradientTransform" => format!("{}({} {} {})", r.pick(&["translate", "scale", "rotate", "skewX", "skewY", "matrix", "bogus"]), num(r), num(r), num(r)),
+            "transform" | "gradientTransform" => format!(
+                "{}({} {} {})",
+                r.pick(&["translate", "scale", "rotate", "skewX", "skewY", "matrix", "bogus"]),
+                num(r),
+                num(r),
+                num(r)
+            ),
             "viewBox" => format!("{} {} {} {}", num(r), num(r), num(r), num(r)),
             "clip-path" | "mask" | "marker-start" | "marker-mid" | "marker-end" => format!("url(#{})", r.pick(IDS)),
-            "filter" => r.pick(&["url(#f)", "url(#g) blur(2px)", "drop-shadow(1px 2px 3px red)", "grayscale(1) invert(50%)", "url(#missing)", "blur(1e30px)", "hue-rotate(1turn) sepia(2)"]).to_string(),
-            "in" | "in2" => r.pick(&["SourceGraphic", "SourceAlpha", "r1", "r2", "BackgroundImage", ""]).to_string(),
+            "filter" => r
+                .pick(&[
+                    "url(#f)",
+                    "url(#g) blur(2px)",
+                    "drop-shadow(1px 2px 3px red)",
+                    "grayscale(1) invert(50%)",
+                    "url(#missing)",
+                    "blur(1e30px)",
+                    "hue-rotate(1turn) sepia(2)",
+                ])
+                .to_string(),
+            "in" | "in2" => r
+                .pick(&["SourceGraphic", "SourceAlpha", "r1", "r2", "BackgroundImage", ""])
+                .to_string(),
             "result" => r.pick(&["r1", "r2"]).to_string(),
-            "operator" => r.pick(&["over", "in", "out", "atop", "xor", "arithmetic", "erode", "dilate"]).to_string(),
-            "type" => r.pick(&["matrix", "saturate", "hueRotate", "luminanceToAlpha", "table", "discrete", "linear", "gamma", "fractalNoise", "turbulence"]).to_string(),
-            "orient" => r.pick(&["auto", "auto-start-reverse", "45deg", "1turn", "x"]).to_string(),
+            "operator" => r
+                .pick(&["over", "in", "out", "atop", "xor", "arithmetic", "erode", "dilate"])
+                .to_string(),
+            "type" => r
+                .pick(&[
+                    "matrix",
+                    "saturate",
+                    "hueRotate",
+                    "luminanceToAlpha",
+                    "table",
+                    "discrete",
+                    "linear",
+                    "gamma",
+                    "fractalNoise",
+                    "turbulence",
+                ])
+                .to_string(),
+            "orient" => r
+                .pick(&["auto", "auto-start-reverse", "45deg", "1turn", "x"])
+                .to_string(),
             "paint-order" => r.pick(&["stroke", "markers fill", "normal", "fill fill"]).to_string(),
-            "mix-blend-mode" => r.pick(&["multiply", "hue", "color-burn", "soft-light", "x"]).to_string(),
+            "mix-blend-mode" => r
+                .pick(&["multiply", "hue", "color-burn", "soft-light", "x"])
+                .to_string(),
             "systemLanguage" => r.pick(&["en", "fr, en-US", ""]).to_string(),
             "style" => format!("fill:{};stroke-width:{};opacity:{}", r.pick(COLORS), num(r), num(r)),
             "stroke-dasharray" => format!("{} {} {}", num(r), num(r), num(r)),
@@ -123,11 +419,22 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
             "spreadMethod" => r.pick(&["pad", "reflect", "repeat"]).to_string(),
             "class" => r.pick(&["a", "b", "a b", ""]).to_string(),
             "direction" => r.pick(&["rtl", "ltr", "x"]).to_string(),
-            "unicode-bidi" => r.pick(&["embed", "isolate", "bidi-override", "isolate-override", "plaintext", "normal"]).to_string(),
+            "unicode-bidi" => r
+                .pick(&[
+                    "embed",
+                    "isolate",
+                    "bidi-override",
+                    "isolate-override",
+                    "plaintext",
+                    "normal",
+                ])
+                .to_string(),
             "writing-mode" => r.pick(&["tb", "vertical-rl", "vertical-lr", "lr"]).to_string(),
             "glyph-orientation-vertical" => r.pick(&["0", "90", "auto", "45"]).to_string(),
             "baseline-shift" => r.pick(&["sub", "super", "50%", "-1e38", "3em"]).to_string(),
-            "text-decoration" => r.pick(&["underline", "overline line-through", "none", "blink"]).to_string(),
+            "text-decoration" => r
+                .pick(&["underline", "overline line-through", "none", "blink"])
+                .to_string(),
             "xml:space" => "preserve".to_string(),
             // Whole lists of extreme values: a single huge entry cannot make
             // the kernel sum overflow.
@@ -138,22 +445,53 @@ fn attrs(r: &mut Rng, tag: &str) -> String {
         let _ = write!(a, " {name}=\"{}\"", val.replace('"', "'"));
     }
     match tag {
-        "path" => { let _ = write!(a, " d=\"{}\"", path_data(r)); }
-        "polyline" | "polygon" => { let _ = write!(a, " points=\"{} {} {} {} {} {}\"", num(r), num(r), num(r), num(r), num(r), num(r)); }
-        "use" | "textPath" => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
-        "image" => { let _ = write!(a, " href=\"{}\"", r.pick(&["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'/%3E%3C/svg%3E", "data:image/png;base64,iVBOR", "data:,x", "http://x/y.png"])); }
-        "linearGradient" | "radialGradient" if r.chance(30) => { let _ = write!(a, " href=\"#{}\"", r.pick(IDS)); }
-        "feImage" => { let _ = write!(a, " href=\"{}\"", r.pick(&["#g", "#u", "#x", "data:,x", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'%20filter='url(%23f)'/%3E%3C/svg%3E", "x.png"])); }
+        "path" => {
+            let _ = write!(a, " d=\"{}\"", path_data(r));
+        }
+        "polyline" | "polygon" => {
+            let _ = write!(
+                a,
+                " points=\"{} {} {} {} {} {}\"",
+                num(r),
+                num(r),
+                num(r),
+                num(r),
+                num(r),
+                num(r)
+            );
+        }
+        "use" | "textPath" => {
+            let _ = write!(a, " href=\"#{}\"", r.pick(IDS));
+        }
+        "image" => {
+            let _ = write!(a, " href=\"{}\"", r.pick(&["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'/%3E%3C/svg%3E", "data:image/png;base64,iVBOR", "data:,x", "http://x/y.png"]));
+        }
+        "linearGradient" | "radialGradient" if r.chance(30) => {
+            let _ = write!(a, " href=\"#{}\"", r.pick(IDS));
+        }
+        "feImage" => {
+            let _ = write!(a, " href=\"{}\"", r.pick(&["#g", "#u", "#x", "data:,x", "data:image/svg+xml;utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Crect%20width='5'%20height='5'%20filter='url(%23f)'/%3E%3C/svg%3E", "x.png"]));
+        }
         _ => {}
     }
-    if r.chance(30) { let _ = write!(a, " id=\"{}\"", r.pick(IDS)); }
+    if r.chance(30) {
+        let _ = write!(a, " id=\"{}\"", r.pick(IDS));
+    }
     a
 }
 
 fn element(r: &mut Rng, out: &mut String, depth: usize) {
     let tag = r.pick(TAGS);
     if tag == "style" {
-        let _ = write!(out, "<style>.a{{fill:{}}} #{} {{stroke:{} !important}} g > rect.b + circle, * ~ [x^='1'], :first-child:empty {{ opacity: {}; transform: rotate({}deg) }} g g g g g g * {{ filter: blur(1px) }} @media x {{ g {{ }} }} :not(.a, :nth-child(2n+1)):is(rect, g):nth-last-of-type(-n+3) {{ fill: blue }} @media (prefers-color-scheme: dark) {{ @media screen {{ * {{ opacity: .5 }} }} }}</style>", r.pick(COLORS), r.pick(IDS), r.pick(COLORS), num(r), num(r));
+        let _ = write!(
+            out,
+            "<style>.a{{fill:{}}} #{} {{stroke:{} !important}} g > rect.b + circle, * ~ [x^='1'], :first-child:empty {{ opacity: {}; transform: rotate({}deg) }} g g g g g g * {{ filter: blur(1px) }} @media x {{ g {{ }} }} :not(.a, :nth-child(2n+1)):is(rect, g):nth-last-of-type(-n+3) {{ fill: blue }} @media (prefers-color-scheme: dark) {{ @media screen {{ * {{ opacity: .5 }} }} }}</style>",
+            r.pick(COLORS),
+            r.pick(IDS),
+            r.pick(COLORS),
+            num(r),
+            num(r)
+        );
         return;
     }
     let a = attrs(r, tag);
@@ -163,7 +501,18 @@ fn element(r: &mut Rng, out: &mut String, depth: usize) {
     }
     let _ = write!(out, "<{tag}{a}>");
     for _ in 0..r.below(5) {
-        if r.chance(15) { out.push_str(r.pick(&["text &amp; ", "\u{5d0}\u{5d1} a\u{301}", "\u{1f469}\u{200d}\u{1f4bb}\u{a0}x", "&#x41;", "&#0;", "&bogus;", "<![CDATA[x]]>", "<!-- c -->"])); }
+        if r.chance(15) {
+            out.push_str(r.pick(&[
+                "text &amp; ",
+                "\u{5d0}\u{5d1} a\u{301}",
+                "\u{1f469}\u{200d}\u{1f4bb}\u{a0}x",
+                "&#x41;",
+                "&#0;",
+                "&bogus;",
+                "<![CDATA[x]]>",
+                "<!-- c -->",
+            ]));
+        }
         element(r, out, depth + 1);
     }
     let _ = write!(out, "</{tag}>");
@@ -171,8 +520,12 @@ fn element(r: &mut Rng, out: &mut String, depth: usize) {
 
 fn generate(r: &mut Rng) -> String {
     let mut s = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">"#);
-    for _ in 0..r.below(8) + 1 { element(r, &mut s, 0); }
-    if r.chance(10) { s.push_str(&convolve_filter(r)); }
+    for _ in 0..r.below(8) + 1 {
+        element(r, &mut s, 0);
+    }
+    if r.chance(10) {
+        s.push_str(&convolve_filter(r));
+    }
     s.push_str("</svg>");
     s
 }
@@ -181,13 +534,24 @@ fn mutate(r: &mut Rng, s: &str) -> Vec<u8> {
     let mut b = s.as_bytes().to_vec();
     let alphabet = b"<>/=\"' #-.0123456789eEMmLlCcAaZz(),;:%&!?[]";
     for _ in 0..r.below(8) + 1 {
-        if b.is_empty() { break; }
+        if b.is_empty() {
+            break;
+        }
         let pos = r.below(b.len());
         match r.below(5) {
             0 => b[pos] = alphabet[r.below(alphabet.len())],
-            1 => { b.remove(pos); }
+            1 => {
+                b.remove(pos);
+            }
             2 => b.insert(pos, alphabet[r.below(alphabet.len())]),
-            3 => { let end = (pos + r.below(16)).min(b.len()); let chunk = b[pos..end].to_vec(); let at = r.below(b.len()); for (i, c) in chunk.into_iter().enumerate() { b.insert(at + i, c); } }
+            3 => {
+                let end = (pos + r.below(16)).min(b.len());
+                let chunk = b[pos..end].to_vec();
+                let at = r.below(b.len());
+                for (i, c) in chunk.into_iter().enumerate() {
+                    b.insert(at + i, c);
+                }
+            }
             _ => b[pos] = r.next() as u8,
         }
     }
@@ -197,10 +561,32 @@ fn mutate(r: &mut Rng, s: &str) -> Vec<u8> {
 /// Inputs slower than this are saved and fail the run.
 const SLOW: Duration = Duration::from_secs(2);
 
-const FLOATS: &[f32] = &[0.0, 1.0, -1.0, 0.5, 2.0, 7.5, 33.0, -0.0, 1e-30, 1e9, -1e9, 1e38, f32::MAX, f32::MIN_POSITIVE, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+const FLOATS: &[f32] = &[
+    0.0,
+    1.0,
+    -1.0,
+    0.5,
+    2.0,
+    7.5,
+    33.0,
+    -0.0,
+    1e-30,
+    1e9,
+    -1e9,
+    1e38,
+    f32::MAX,
+    f32::MIN_POSITIVE,
+    f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+];
 
 fn float(r: &mut Rng) -> f32 {
-    if r.chance(70) { (r.below(4000) as f32 - 1000.0) / 31.0 } else { FLOATS[r.below(FLOATS.len())] }
+    if r.chance(70) {
+        (r.below(4000) as f32 - 1000.0) / 31.0
+    } else {
+        FLOATS[r.below(FLOATS.len())]
+    }
 }
 
 fn transform(r: &mut Rng) -> Transform {
@@ -214,7 +600,12 @@ fn transform(r: &mut Rng) -> Transform {
 
 fn color(r: &mut Rng) -> Color {
     match r.below(3) {
-        0 => Color::rgba(r.below(256) as u8, r.below(256) as u8, r.below(256) as u8, r.below(256) as u8),
+        0 => Color::rgba(
+            r.below(256) as u8,
+            r.below(256) as u8,
+            r.below(256) as u8,
+            r.below(256) as u8,
+        ),
         1 => Color::oklch(float(r), float(r), float(r), float(r)),
         _ => Color::oklab(float(r), float(r), float(r), float(r)),
     }
@@ -250,7 +641,10 @@ fn paint(r: &mut Rng) -> Paint {
 /// scene, rasterizer and pixmap across cases (as an animation host does).
 fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene, Rasterizer, Pixmap)) {
     let (scene, raster, pm) = frame;
-    let limits = RenderLimits::default().max_scene_commands(1 + r.below(64)).max_layer_depth(r.below(8)).max_layer_bytes(r.below(1 << 20));
+    let limits = RenderLimits::default()
+        .max_scene_commands(1 + r.below(64))
+        .max_layer_depth(r.below(8))
+        .max_layer_bytes(r.below(1 << 20));
     let size = 1 + r.below(48) as u32;
     let opts = RenderOptions::default().limits(limits);
     match doc {
@@ -264,7 +658,16 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
     }
     for _ in 0..r.below(40) {
         let _ = match r.below(7) {
-            0 => scene.push_fill(FillCommand::new(path(r), transform(r), paint(r), if r.chance(50) { FillRule::NonZero } else { FillRule::EvenOdd })),
+            0 => scene.push_fill(FillCommand::new(
+                path(r),
+                transform(r),
+                paint(r),
+                if r.chance(50) {
+                    FillRule::NonZero
+                } else {
+                    FillRule::EvenOdd
+                },
+            )),
             1 => {
                 let mut style = StrokeStyle::new(float(r));
                 style.miter_limit = float(r);
@@ -274,7 +677,11 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
             2 | 3 => {
                 let mut layer = LayerCommand::new(float(r));
                 if r.chance(30) {
-                    layer.clip = Some(ClipPath::new(vec![ClipShape::new(path(r), transform(r), FillRule::NonZero)]));
+                    layer.clip = Some(ClipPath::new(vec![ClipShape::new(
+                        path(r),
+                        transform(r),
+                        FillRule::NonZero,
+                    )]));
                 }
                 if r.chance(20) {
                     layer.blend = BlendMode::Multiply;
@@ -286,7 +693,12 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
             }
             4 | 5 => scene.pop_layer(),
             _ => match doc {
-                Some(d) => scene.push_document(d, transform(r), color(r), &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner))),
+                Some(d) => scene.push_document(
+                    d,
+                    transform(r),
+                    color(r),
+                    &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner)),
+                ),
                 None => Ok(()),
             },
         };
@@ -294,7 +706,13 @@ fn programmatic(r: &mut Rng, doc: Option<&SvgDocument>, frame: &mut (VectorScene
     for c in scene.commands() {
         let _ = c.device_bounds();
     }
-    let raster_opts = RasterOptions::default().limits(limits).threads(1 + r.below(3));
+    // Mostly 1×; sometimes another scale, hostile ones included.
+    const SCALES: [f32; 8] = [1.0, 1.0, 0.5, 1.5, 2.0, 1e-30, 0.0, f32::NAN];
+    let scale = SCALES.get(r.below(8)).copied().unwrap_or(1.0);
+    let raster_opts = RasterOptions::default()
+        .limits(limits)
+        .threads(1 + r.below(3))
+        .scale(scale);
     let _ = raster.render_into(scene, pm, &raster_opts);
 }
 
@@ -329,7 +747,10 @@ impl svg_flat::GlyphOutliner for FuzzOutliner {
         let n = req.text.chars().count() as f32;
         let fs = req.font_size;
         let advance = if req.text.contains('x') { f32::NAN } else { n * fs / 2.0 };
-        Some(svg_flat::TextOutline::new(svg_flat::Path::rect(0.0, -fs, n * fs / 2.0, fs, 0.0, 0.0), advance))
+        Some(svg_flat::TextOutline::new(
+            svg_flat::Path::rect(0.0, -fs, n * fs / 2.0, fs, 0.0, 0.0),
+            advance,
+        ))
     }
 
     fn grapheme_boundaries(&self, text: &str) -> Vec<usize> {
@@ -351,7 +772,11 @@ impl svg_flat::GlyphOutliner for FuzzOutliner {
             '\u{2066}'..='\u{2069}' | '\u{202a}'..='\u{202e}' => 200,
             _ => u8::from(rtl) * 2,
         });
-        if text.len().is_multiple_of(5) { levels.skip(1).collect() } else { levels.collect() }
+        if text.len().is_multiple_of(5) {
+            levels.skip(1).collect()
+        } else {
+            levels.collect()
+        }
     }
 }
 
@@ -362,13 +787,19 @@ fn main() {
     let outdir = args.get(3).cloned().unwrap_or_else(|| "fuzz-findings".to_string());
     std::fs::create_dir_all(&outdir).expect("create output directory");
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    if std::env::var_os("FUZZ_VERBOSE").is_none() { std::panic::set_hook(Box::new(|_| {})); }
+    if std::env::var_os("FUZZ_VERBOSE").is_none() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
     let (mut crashes, mut slow, mut parsed_ok) = (0u64, 0u64, 0u64);
     let mut slowest = Duration::ZERO;
     let mut frame = (VectorScene::default(), Rasterizer::new(), Pixmap::empty());
     for i in 0..iters {
         let base = generate(&mut r);
-        let input: Vec<u8> = if r.chance(50) { base.into_bytes() } else { mutate(&mut r, &base) };
+        let input: Vec<u8> = if r.chance(50) {
+            base.into_bytes()
+        } else {
+            mutate(&mut r, &base)
+        };
         let size = [1u32, 7, 32, 64][r.below(4)];
         // Half the cases render cyclic documents instead of rejecting them.
         let opts = ParseOptions::default().reject_cyclic_references(r.chance(50));
@@ -376,7 +807,12 @@ fn main() {
         let res = catch_unwind(AssertUnwindSafe(|| {
             if let Ok(doc) = SvgDocument::from_bytes_with_options(&input, &opts) {
                 let _ = doc.flatten(size, size, Color::BLACK);
-                let _ = doc.render_rgba_with_options(size, size, Color::rgb(9, 9, 9), &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner)));
+                let _ = doc.render_rgba_with_options(
+                    size,
+                    size,
+                    Color::rgb(9, 9, 9),
+                    &RenderOptions::default().glyph_outliner(Some(&FuzzOutliner)),
+                );
                 if r.chance(25) {
                     programmatic(&mut r, Some(&doc), &mut frame);
                 }
@@ -403,7 +839,9 @@ fn main() {
             }
         }
     }
-    println!("seed {seed}: iterations {iters}, parsed {parsed_ok}, crashes {crashes}, slow {slow}, slowest {slowest:?}");
+    println!(
+        "seed {seed}: iterations {iters}, parsed {parsed_ok}, crashes {crashes}, slow {slow}, slowest {slowest:?}"
+    );
     if crashes > 0 || slow > 0 {
         std::process::exit(1);
     }
