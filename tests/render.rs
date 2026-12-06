@@ -2629,3 +2629,115 @@ fn filters_past_the_filter_pixel_cap_render_at_reduced_resolution() {
         assert_eq!(px(&pm, 400, 400)[3], 0, "{label}");
     }
 }
+
+// ----- root width / height of zero (SVG 2 §8.2) ------------------------------
+
+/// A document whose content would cover its whole 8×8 viewport red.
+fn zero_dim_doc(attrs: &str) -> SvgDocument {
+    SvgDocument::parse(&format!(
+        r##"<svg {SVG} {attrs}><rect x="-100" y="-100" width="300" height="300" fill="red"/></svg>"##
+    ))
+    .expect("parse")
+}
+
+#[test]
+fn zero_root_dimension_disables_rendering() {
+    use svg_flat::{SvgError, Transform, VectorScene};
+    let cases = [
+        // (attributes, expected size)
+        (r#"width="0""#, (0.0, 100.0)),
+        (r#"width="0" viewBox="0 0 8 4""#, (0.0, 4.0)),
+        (r#"height="0""#, (100.0, 0.0)),
+        (r#"height="0" viewBox="0 0 8 4""#, (8.0, 0.0)),
+        (r#"width="0" height="0""#, (0.0, 0.0)),
+        (r#"width="0" height="0" viewBox="0 0 8 4""#, (0.0, 0.0)),
+        (r#"width="0px" height="8""#, (0.0, 8.0)),
+        (r#"width="8" height="0in""#, (8.0, 0.0)),
+        (r#"width="0em" height="0.0e0""#, (0.0, 0.0)),
+        (r#"width="-0" height="8""#, (0.0, 8.0)),
+    ];
+    for (attrs, size) in cases {
+        let doc = zero_dim_doc(attrs);
+        assert_eq!(doc.size(), size, "{attrs}");
+        assert!(doc.is_empty_viewport(), "{attrs}");
+        assert_eq!(
+            doc.try_render_rgba(8, 8, Color::BLACK),
+            Err(SvgError::EmptyViewport),
+            "{attrs}"
+        );
+        assert_eq!(
+            doc.render_rgba_with_options(8, 8, Color::BLACK, &RenderOptions::default()),
+            Err(SvgError::EmptyViewport),
+            "{attrs}"
+        );
+        assert_eq!(
+            doc.try_flatten_with_options(8, 8, Color::BLACK, &RenderOptions::default()),
+            Err(SvgError::EmptyViewport),
+            "{attrs}"
+        );
+        let pm = doc.render_rgba(8, 8, Color::BLACK);
+        assert_eq!((pm.width(), pm.height()), (0, 0), "{attrs}");
+        let scene = doc.flatten(8, 8, Color::BLACK);
+        assert_eq!((scene.width, scene.height), (8, 8), "{attrs}");
+        assert!(scene.commands().is_empty(), "{attrs}");
+        // Placing it in a hand-built scene adds nothing, without error.
+        let mut host = VectorScene::new(8, 8, Vec::new());
+        host.push_document(&doc, Transform::IDENTITY, Color::BLACK, &RenderOptions::default())
+            .expect("push_document");
+        assert!(host.commands().is_empty(), "{attrs}");
+    }
+    // An invalid output size is still reported first.
+    let doc = zero_dim_doc(r#"width="0""#);
+    assert!(matches!(
+        doc.try_render_rgba(0, 8, Color::BLACK),
+        Err(SvgError::InvalidSize { .. })
+    ));
+}
+
+#[test]
+fn negative_or_invalid_root_dimension_keeps_fallback() {
+    let cases = [
+        (r#"width="-5""#, (100.0, 100.0)),
+        (r#"width="-5" viewBox="0 0 8 4""#, (8.0, 4.0)),
+        (r#"height="-1e-9""#, (100.0, 100.0)),
+        (r#"height="-3px" viewBox="0 0 8 4""#, (8.0, 4.0)),
+        (r#"width="-1" height="-1""#, (100.0, 100.0)),
+        (r#"width="-1" height="-1" viewBox="0 0 8 4""#, (8.0, 4.0)),
+        (r#"width="1e40" height="nan" viewBox="0 0 8 4""#, (8.0, 4.0)),
+        (r#"width="0%" height="0%" viewBox="0 0 8 4""#, (8.0, 4.0)),
+        (r#"width="" height="zero" viewBox="0 0 8 4""#, (8.0, 4.0)),
+    ];
+    for (attrs, size) in cases {
+        let doc = zero_dim_doc(attrs);
+        assert_eq!(doc.size(), size, "{attrs}");
+        assert!(!doc.is_empty_viewport(), "{attrs}");
+        // The content still renders: the red rect covers the viewport.
+        let pm = doc.try_render_rgba(8, 8, Color::BLACK).expect(attrs);
+        assert_eq!(px(&pm, 4, 4), [255, 0, 0, 255], "{attrs}");
+    }
+}
+
+#[test]
+fn zero_size_svg_image_draws_nothing() {
+    // An `<image>` of a document with `width="0"` draws nothing, even with
+    // an explicit size on the `<image>`.
+    let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="8" viewBox="0 0 8 8"><rect width="8" height="8" fill="red"/></svg>"#;
+    let uri = format!(
+        "data:image/svg+xml;utf8,{}",
+        inner.replace('"', "'").replace('<', "%3C").replace('>', "%3E")
+    );
+    let pm = render(
+        &format!(r##"<svg {SVG} width="8" height="8"><image width="8" height="8" href="{uri}"/></svg>"##),
+        8,
+        8,
+    );
+    assert_eq!(px(&pm, 4, 4), [0, 0, 0, 0]);
+    // The same image with a non-zero width renders.
+    let shown = uri.replace("width='0'", "width='8'");
+    let pm = render(
+        &format!(r##"<svg {SVG} width="8" height="8"><image width="8" height="8" href="{shown}"/></svg>"##),
+        8,
+        8,
+    );
+    assert_eq!(px(&pm, 4, 4), [255, 0, 0, 255]);
+}
